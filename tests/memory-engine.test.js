@@ -591,6 +591,26 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
       'triggerBackgroundMemoryPush must emit structured stderr JSON when pushProjectMemory rejects'
     );
 
+    // recordNudgeFeedback must return isError: true when persistence cannot succeed
+    const failedFeedback = await recordNudgeFeedback({
+      rule_id: 'nonexistent-rule-id',
+      feedback: 'helpful',
+      project: ctxProject,
+      getDbFn: async () => {
+        throw new Error('Synthetic DB unavailable');
+      }
+    });
+    assert.equal(failedFeedback.isError, true);
+    assert.match(failedFeedback.content[0].text, /Failed to record.*Synthetic DB unavailable/);
+
+    const nullDbFeedback = await recordNudgeFeedback({
+      rule_id: 'nonexistent-rule-id',
+      feedback: 'helpful',
+      project: ctxProject,
+      getDbFn: async () => null
+    });
+    assert.equal(nullDbFeedback.isError, true);
+
     try {
       fs.rmSync(projRoot, { recursive: true, force: true });
     } catch {}

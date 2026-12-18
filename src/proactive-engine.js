@@ -449,7 +449,7 @@ export function scoreRuleRelevance(rule, queryCtx, idfMap = new Map()) {
  * Record developer feedback on an auditor nudge.
  * Feedback adjusts rule weights to prevent repeated false positives.
  */
-export async function recordNudgeFeedback({ rule_id, feedback, project }) {
+export async function recordNudgeFeedback({ rule_id, feedback, project, getDbFn = getProjectDb }) {
     if (!rule_id || !feedback) {
         throw new McpError(ErrorCode.InvalidParams, "Missing rule_id or feedback");
     }
@@ -460,9 +460,11 @@ export async function recordNudgeFeedback({ rule_id, feedback, project }) {
     else if (feedback === 'false_positive') weightDelta = -0.6;
 
     // Record in SQLite
+    let persisted = false;
+    let persistError = null;
     if (targetProject) {
         try {
-            const db = await getProjectDb(targetProject);
+            const db = await getDbFn(targetProject);
             if (db) {
                 const existing = db.prepare(`SELECT weight FROM auditor_feedback WHERE project = ? AND rule_id = ? ORDER BY id DESC LIMIT 1`).get(targetProject, String(rule_id));
                 const newWeight = existing ? Math.max(0.0, existing.weight + weightDelta) : Math.max(0.0, 1.0 + weightDelta);
@@ -470,10 +472,22 @@ export async function recordNudgeFeedback({ rule_id, feedback, project }) {
                     INSERT INTO auditor_feedback (project, rule_id, feedback, weight)
                     VALUES (?, ?, ?, ?)
                 `).run(targetProject, String(rule_id), feedback, newWeight);
+                persisted = true;
             }
         } catch (e) {
+            persistError = e.message;
             console.warn(`[proactive-engine] SQLite feedback warning: ${e.message}`);
         }
+    }
+
+    if (!persisted) {
+        return {
+            isError: true,
+            content: [{
+                type: "text",
+                text: `[krusch-context] ❌ Failed to record '${feedback}' feedback for rule #${rule_id}: ${persistError || 'project SQLite database unavailable'}.`
+            }]
+        };
     }
 
     return {
