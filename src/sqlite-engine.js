@@ -1,23 +1,16 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync as NodeSqliteDriver } from 'node:sqlite';
 import { pool } from '../db/pool.js';
 import { detectCurrentProject } from './project-helper.js';
+import { importToolkitModule } from './text-utils.js';
 
 import { fileURLToPath } from 'node:url';
 
-let openSqliteDb = null;
+const sqliteToolkit = await importToolkitModule('@krusch/toolkit/sqlite', '../../../lib/sqlite.js', import.meta.url);
+const openSqliteDb = typeof sqliteToolkit?.openSqliteDb === 'function' ? sqliteToolkit.openSqliteDb : null;
 let createHydraDbClient = null;
-try {
-    const siblingSqliteUrl = new URL('../../../lib/sqlite.js', import.meta.url);
-    if (fs.existsSync(siblingSqliteUrl)) {
-        ({ openSqliteDb } = await import(siblingSqliteUrl.href));
-    } else {
-        ({ openSqliteDb } = await import('@krusch/toolkit/sqlite'));
-    }
-} catch {
-    openSqliteDb = null;
-}
 
 function createStandaloneHydraFallbackClient({
     apiKey = '',
@@ -100,15 +93,106 @@ function createStandaloneHydraFallbackClient({
     };
 }
 
-try {
-    const siblingHydraUrl = new URL('../../../lib/hydradb.js', import.meta.url);
-    if (fs.existsSync(siblingHydraUrl)) {
-        ({ createHydraDbClient } = await import(siblingHydraUrl.href));
-    } else {
-        ({ createHydraDbClient } = await import('@krusch/toolkit/hydradb'));
+const hydraToolkit = await importToolkitModule('@krusch/toolkit/hydradb', '../../../lib/hydradb.js', import.meta.url);
+createHydraDbClient = typeof hydraToolkit?.createHydraDbClient === 'function'
+    ? hydraToolkit.createHydraDbClient
+    : createStandaloneHydraFallbackClient;
+
+const TRANSIENT_SQLITE_CODES = new Set([
+    'SQLITE_BUSY',
+    'SQLITE_LOCKED',
+    'SQLITE_NOMEM',
+    'SQLITE_IOERR',
+    'SQLITE_FULL',
+    'SQLITE_CANTOPEN',
+    'SQLITE_PERM',
+    'SQLITE_READONLY',
+    'ENOSPC',
+    'ENOMEM',
+    'EIO',
+    'EACCES',
+    'EPERM',
+    'EBUSY',
+    'EMFILE',
+    'ENFILE',
+    'EROFS'
+]);
+const TRANSIENT_SQLITE_ERRCODES = new Set([3, 5, 6, 7, 8, 10, 13, 14]);
+const TRANSIENT_SQLITE_MSG_RE =
+    /\b(out of memory|not enough memory|database is locked|database table is locked|disk i\/o error|database or disk is full|no space left on device|permission denied|read[- ]?only|too many open files|unable to open database file)\b/i;
+const CORRUPTION_SQLITE_MSG_RE =
+    /file is not a database|database disk image is malformed|sqlite quick_check failed:|quick_check failed:/i;
+
+function _extractSqliteErrFields(err) {
+    const code = typeof err === 'object' && typeof err?.code === 'string'
+        ? err.code.trim().toUpperCase()
+        : '';
+    const rawErrcode = typeof err === 'object' && Number.isInteger(err?.errcode) ? err.errcode : null;
+    const primaryErrcode = rawErrcode !== null ? rawErrcode & 0xff : null;
+    const errstr = typeof err === 'object' && typeof err?.errstr === 'string' ? err.errstr : '';
+    const message = typeof err === 'string' ? err : (typeof err?.message === 'string' ? err.message : '');
+    return { code, rawErrcode, primaryErrcode, combinedText: `${message} ${errstr}`.trim() };
+}
+
+function _isTransientSqliteErr(code, primaryErrcode, combinedText) {
+    if (code) {
+        if (TRANSIENT_SQLITE_CODES.has(code)) return true;
+        if (
+            code.startsWith('SQLITE_BUSY_') ||
+            code.startsWith('SQLITE_LOCKED_') ||
+            code.startsWith('SQLITE_IOERR_') ||
+            code.startsWith('SQLITE_CANTOPEN_') ||
+            code.startsWith('SQLITE_READONLY_')
+        ) {
+            return true;
+        }
     }
-} catch {
-    createHydraDbClient = createStandaloneHydraFallbackClient;
+    if (primaryErrcode !== null && TRANSIENT_SQLITE_ERRCODES.has(primaryErrcode)) {
+        return true;
+    }
+    return TRANSIENT_SQLITE_MSG_RE.test(combinedText);
+}
+
+/**
+ * Strictly classifies genuine structural SQLite file corruption
+ * (SQLITE_CORRUPT=11, SQLITE_NOTADB=26, malformed disk image, failed quick_check)
+ * while returning false for transient lock, permission, read-only, or I/O faults.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function isSqliteCorruptionError(err) {
+    if (!err || (typeof err !== 'object' && typeof err !== 'string')) {
+        return false;
+    }
+    if (typeof err === 'object' && err.cause) {
+        const cause = _extractSqliteErrFields(err.cause);
+        if (_isTransientSqliteErr(cause.code, cause.primaryErrcode, cause.combinedText)) {
+            return false;
+        }
+    }
+    const { code, rawErrcode, primaryErrcode, combinedText } = _extractSqliteErrFields(err);
+    if (_isTransientSqliteErr(code, primaryErrcode, combinedText)) {
+        return false;
+    }
+    if (code === 'SQLITE_CORRUPT' || code.startsWith('SQLITE_CORRUPT_') || code === 'SQLITE_NOTADB') {
+        return true;
+    }
+    if (rawErrcode === 11 || rawErrcode === 26 || primaryErrcode === 11 || primaryErrcode === 26) {
+        return true;
+    }
+    return CORRUPTION_SQLITE_MSG_RE.test(combinedText);
+}
+
+function isReadOnlyOrPermError(err) {
+    if (!err || typeof err !== 'object') return false;
+    const code = typeof err.code === 'string' ? err.code.trim().toUpperCase() : '';
+    if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM' || code === 'SQLITE_READONLY' || code.startsWith('SQLITE_READONLY_')) {
+        return true;
+    }
+    const primaryErrcode = Number.isInteger(err.errcode) ? err.errcode & 0xff : null;
+    if (primaryErrcode === 3 || primaryErrcode === 8) return true;
+    const msg = `${err.message || ''} ${err.errstr || ''}`;
+    return /\b(read[- ]?only|permission denied|EACCES|EROFS)\b/i.test(msg);
 }
 
 function openEngineSqlite(dbPath) {
@@ -135,30 +219,84 @@ function openEngineSqlite(dbPath) {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const MAX_OPEN_DBS = 32;
+let _dbCacheGeneration = 0;
+const _txDepthMap = new WeakMap();
+
 const dbCache = new Map();
 const dbMetaCache = new Map();
 
+function _silenceThenableRejection(thenable) {
+    void (async () => {
+        try {
+            await thenable;
+        } catch {
+            // Ignored: withTransaction throws synchronously on async callbacks.
+        }
+    })();
+}
+
 /**
- * Execute a transaction on SQLite handle.
+ * Execute a synchronous transaction on a SQLite handle.
+ * Uses BEGIN IMMEDIATE for top-level transactions and SAVEPOINTs for nested calls.
+ * Rejects async/thenable return values with a TypeError.
  */
 export function withTransaction(db, fn) {
-    db.exec('BEGIN');
+    const depth = _txDepthMap.get(db) || 0;
+    const isTop = depth === 0;
+    const spName = `sp_${depth}`;
+    if (isTop) {
+        db.exec('BEGIN IMMEDIATE');
+    } else {
+        db.exec(`SAVEPOINT ${spName}`);
+    }
+    _txDepthMap.set(db, depth + 1);
     try {
         const result = fn();
-        db.exec('COMMIT');
+        if (result !== null && (typeof result === 'object' || typeof result === 'function') && typeof result.then === 'function') {
+            _silenceThenableRejection(result);
+            throw new TypeError('withTransaction callback must be synchronous; received a Promise/thenable');
+        }
+        if (isTop) {
+            db.exec('COMMIT');
+        } else {
+            db.exec(`RELEASE SAVEPOINT ${spName}`);
+        }
         return result;
     } catch (e) {
-        try { db.exec('ROLLBACK'); } catch {}
+        try {
+            if (isTop) {
+                db.exec('ROLLBACK');
+            } else {
+                db.exec(`ROLLBACK TO SAVEPOINT ${spName}; RELEASE SAVEPOINT ${spName}`);
+            }
+        } catch {}
         throw e;
+    } finally {
+        if (depth === 0) {
+            _txDepthMap.delete(db);
+        } else {
+            _txDepthMap.set(db, depth);
+        }
     }
 }
 
 const parsedVectorCache = new Map();
 const MAX_PARSED_VECTOR_CACHE = 2048;
 
+function _areAllFiniteNumbers(vec) {
+    for (let i = 0; i < vec.length; i++) {
+        if (typeof vec[i] !== 'number' || !Number.isFinite(vec[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
  * Encodes a numeric vector (or JSON vector string) into a compact IEEE-754 Float32Array byte buffer (4 bytes/dim)
  * suitable for SQLite BLOB persistence without JSON serialization overhead.
+ * Rejects empty vectors and non-finite (NaN / Infinity) floats cleanly by returning null.
  * @param {Array<number>|Float32Array|Float64Array|string|null} vec
  * @returns {Uint8Array|null}
  */
@@ -173,18 +311,22 @@ export function encodeEmbeddingBlob(vec) {
         }
     }
     if (Array.isArray(source)) {
-        if (source.length === 0) return null;
+        if (source.length === 0 || !_areAllFiniteNumbers(source)) return null;
         const f32 = Float32Array.from(source);
-        return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+        return _areAllFiniteNumbers(f32)
+            ? new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength)
+            : null;
     }
     if (source instanceof Float32Array) {
-        if (source.length === 0) return null;
+        if (source.length === 0 || !_areAllFiniteNumbers(source)) return null;
         return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
     }
     if (source instanceof Float64Array) {
-        if (source.length === 0) return null;
+        if (source.length === 0 || !_areAllFiniteNumbers(source)) return null;
         const f32 = Float32Array.from(source);
-        return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+        return _areAllFiniteNumbers(f32)
+            ? new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength)
+            : null;
     }
     return null;
 }
@@ -192,25 +334,31 @@ export function encodeEmbeddingBlob(vec) {
 /**
  * Decodes a SQLite BLOB (Uint8Array / Buffer / ArrayBuffer) back into a Float32Array in O(1) time,
  * copying only when the underlying Buffer slice is not 4-byte aligned.
+ * Rejects non-finite (NaN / Infinity) floats cleanly by returning null.
  * @param {Uint8Array|ArrayBuffer|Float32Array|Float64Array|null} blob
  * @returns {Float32Array|Float64Array|null}
  */
 export function decodeEmbeddingBlob(blob) {
     if (!blob) return null;
     if (blob instanceof Float32Array || blob instanceof Float64Array) {
-        return blob.length > 0 ? blob : null;
+        if (blob.length === 0 || !_areAllFiniteNumbers(blob)) return null;
+        return blob;
     }
     if (ArrayBuffer.isView(blob)) {
         if (blob.byteLength === 0 || blob.byteLength % 4 !== 0) return null;
+        let f32;
         if (blob.byteOffset % 4 === 0) {
-            return new Float32Array(blob.buffer, blob.byteOffset, blob.byteLength / 4);
+            f32 = new Float32Array(blob.buffer, blob.byteOffset, blob.byteLength / 4);
+        } else {
+            const alignedCopy = Uint8Array.from(blob);
+            f32 = new Float32Array(alignedCopy.buffer, alignedCopy.byteOffset, alignedCopy.byteLength / 4);
         }
-        const alignedCopy = Uint8Array.from(blob);
-        return new Float32Array(alignedCopy.buffer, alignedCopy.byteOffset, alignedCopy.byteLength / 4);
+        return _areAllFiniteNumbers(f32) ? f32 : null;
     }
     if (blob instanceof ArrayBuffer) {
         if (blob.byteLength === 0 || blob.byteLength % 4 !== 0) return null;
-        return new Float32Array(blob);
+        const f32 = new Float32Array(blob);
+        return _areAllFiniteNumbers(f32) ? f32 : null;
     }
     return null;
 }
@@ -226,7 +374,7 @@ export function getParsedEmbedding(embeddingField, embeddingBlob = null) {
     }
     if (!embeddingField) return null;
     if (Array.isArray(embeddingField) || embeddingField instanceof Float32Array || embeddingField instanceof Float64Array) {
-        return embeddingField.length > 0 ? embeddingField : null;
+        return (embeddingField.length > 0 && _areAllFiniteNumbers(embeddingField)) ? embeddingField : null;
     }
     if (ArrayBuffer.isView(embeddingField) || embeddingField instanceof ArrayBuffer) {
         return decodeEmbeddingBlob(embeddingField);
@@ -238,8 +386,9 @@ export function getParsedEmbedding(embeddingField, embeddingBlob = null) {
 
     try {
         const arr = JSON.parse(embeddingField);
-        if (!Array.isArray(arr) || arr.length === 0) return null;
+        if (!Array.isArray(arr) || arr.length === 0 || !_areAllFiniteNumbers(arr)) return null;
         const typed = Float64Array.from(arr);
+        if (!_areAllFiniteNumbers(typed)) return null;
         if (parsedVectorCache.size >= MAX_PARSED_VECTOR_CACHE) {
             const oldestKey = parsedVectorCache.keys().next().value;
             parsedVectorCache.delete(oldestKey);
@@ -252,49 +401,132 @@ export function getParsedEmbedding(embeddingField, embeddingBlob = null) {
 }
 
 /**
- * Helper to compute cosine similarity between two numeric arrays or Float64Arrays.
+ * Helper to compute cosine similarity between two equal-length numeric arrays or TypedArrays.
+ * Returns 0 on empty, mismatched-length, or non-finite inputs.
  */
 export function cosineSimilarity(vecA, vecB) {
     if (!vecA || !vecB || !vecA.length || !vecB.length) return 0;
+    if (vecA.length !== vecB.length) return 0;
     let dotProduct = 0;
     let normA = 0;
     let normB = 0;
-    const len = Math.min(vecA.length, vecB.length);
-    for (let i = 0; i < len; i++) {
+    for (let i = 0; i < vecA.length; i++) {
         const a = vecA[i];
         const b = vecB[i];
+        if (typeof a !== 'number' || typeof b !== 'number' || !Number.isFinite(a) || !Number.isFinite(b)) {
+            return 0;
+        }
         dotProduct += a * b;
         normA += a * a;
         normB += b * b;
     }
-    if (normA === 0 || normB === 0) return 0;
-    return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+    if (normA === 0 || normB === 0 || !Number.isFinite(normA) || !Number.isFinite(normB)) return 0;
+    const sim = dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+    return Number.isFinite(sim) ? sim : 0;
+}
+
+function _evictOldestOpenDbIfNeeded() {
+    if (dbCache.size <= MAX_OPEN_DBS) return;
+    for (const [key, entry] of dbCache.entries()) {
+        if (dbCache.size <= MAX_OPEN_DBS) break;
+        if (entry && typeof entry.then === 'function') {
+            continue; // Never evict in-flight initialization promises
+        }
+        try {
+            if (entry && typeof entry.close === 'function') {
+                entry.close();
+            }
+        } catch {}
+        dbCache.delete(key);
+        dbMetaCache.delete(key);
+    }
+}
+
+/**
+ * Resolves and validates an explicit `process.env.SQLITE_PATH` override if configured.
+ * Returns null when unset/empty.
+ * @returns {string|null}
+ */
+export function resolveSqlitePathOverride() {
+    const raw = process.env.SQLITE_PATH;
+    if (raw === undefined || raw === null) return null;
+    const trimmed = String(raw).trim();
+    if (!trimmed) return null;
+    if (trimmed.includes('\0')) {
+        throw new Error('Invalid SQLITE_PATH: contains null byte');
+    }
+    const resolved = path.resolve(trimmed);
+    try {
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+            throw new Error(`Invalid SQLITE_PATH: points to a directory (${path.basename(resolved)})`);
+        }
+    } catch (err) {
+        if (err && typeof err.message === 'string' && err.message.startsWith('Invalid SQLITE_PATH:')) {
+            throw err;
+        }
+    }
+    return resolved;
+}
+
+/**
+ * Resolves the fallback `.agent/context.db` directory under `~/.krusch-context/projects/<slug>`.
+ * @param {string} [projectName='default']
+ * @returns {string}
+ */
+export function resolveFallbackAgentDir(projectName = 'default') {
+    const homeDir = process.env.HOME || process.env.USERPROFILE || os.tmpdir();
+    const safeSlug = path.basename(String(projectName || 'default')).replace(/[^a-zA-Z0-9_\-\.]/g, '') || 'default';
+    return path.join(homeDir, '.krusch-context', 'projects', safeSlug, '.agent');
+}
+
+/**
+ * Resolves the target SQLite database file path for a project, honoring `SQLITE_PATH` when set.
+ * @param {string} [projectName]
+ * @returns {string}
+ */
+export function resolveProjectDbPath(projectName) {
+    const override = resolveSqlitePathOverride();
+    if (override) return override;
+    const repoPath = resolveProjectPath(projectName);
+    return path.join(repoPath, '.agent', 'context.db');
 }
 
 /**
  * Get or initialize a per-project SQLite database connection.
- * Stores a Promise in dbCache to prevent the pull race condition, and verifies
- * the underlying file inode on cache hits to self-heal rotated or unlinked DBs.
+ * Stores a Promise in dbCache to prevent the pull race condition, verifies
+ * the underlying file path & inode on cache hits to self-heal rotated/unlinked DBs,
+ * enforces LRU eviction, and closes late-resolving handles after closeAllDatabases().
  */
 export async function getProjectDb(projectName) {
     if (!projectName) {
         projectName = detectCurrentProject() || 'default';
     }
+
+    const overridePath = resolveSqlitePathOverride();
     
     if (dbCache.has(projectName)) {
         const cached = dbCache.get(projectName);
         if (cached && typeof cached.then !== 'function' && dbMetaCache.has(projectName)) {
             const meta = dbMetaCache.get(projectName);
             let isStale = false;
-            try {
-                const st = fs.statSync(meta.dbPath);
-                if (st.ino !== meta.ino) {
+            if (overridePath && meta.dbPath !== overridePath) {
+                isStale = true;
+            } else if (!overridePath && meta.fromOverride) {
+                isStale = true;
+            } else {
+                try {
+                    const st = fs.statSync(meta.dbPath);
+                    if (st.ino !== meta.ino) {
+                        isStale = true;
+                    }
+                } catch {
                     isStale = true;
                 }
-            } catch {
-                isStale = true;
             }
             if (!isStale) {
+                // Refresh LRU order
+                dbCache.delete(projectName);
+                dbCache.set(projectName, cached);
                 return cached;
             }
             try { cached.close(); } catch {}
@@ -305,21 +537,35 @@ export async function getProjectDb(projectName) {
         }
     }
     
+    const initGen = _dbCacheGeneration;
     const initPromise = _initProjectDb(projectName);
     dbCache.set(projectName, initPromise);
     
     try {
         const db = await initPromise;
+        if (_dbCacheGeneration !== initGen) {
+            if (db && typeof db.close === 'function') {
+                try { db.close(); } catch {}
+            }
+            if (dbCache.get(projectName) === initPromise) {
+                dbCache.delete(projectName);
+                dbMetaCache.delete(projectName);
+            }
+            return null;
+        }
         if (db) {
             dbCache.set(projectName, db);
-        } else {
+            _evictOldestOpenDbIfNeeded();
+        } else if (dbCache.get(projectName) === initPromise) {
             dbCache.delete(projectName);
             dbMetaCache.delete(projectName);
         }
         return db;
     } catch (e) {
-        dbCache.delete(projectName);
-        dbMetaCache.delete(projectName);
+        if (dbCache.get(projectName) === initPromise) {
+            dbCache.delete(projectName);
+            dbMetaCache.delete(projectName);
+        }
         throw e;
     }
 }
@@ -345,7 +591,7 @@ export function resolveProjectPath(projectName) {
     const candidateRoots = [
         path.resolve(__dirname, '../../'),
         process.env.HOMELAB_PATH ? path.resolve(process.env.HOMELAB_PATH, 'projects') : null,
-        '/home/agent/homelab/projects'
+        process.env.KRUSCH_PROJECTS_DIR ? path.resolve(process.env.KRUSCH_PROJECTS_DIR) : null
     ].filter(Boolean);
 
     for (const projectsRoot of candidateRoots) {
@@ -382,46 +628,16 @@ export function resolveProjectPath(projectName) {
 }
 
 /**
- * Internal: Creates, migrates, and seeds a project SQLite database.
+ * Ensures the full canonical krusch-context-mcp SQLite schema, evolution columns,
+ * performance indexes, and FTS5 table + triggers exist on the given handle.
+ * Reuses a single DDL definition across sqlite-engine.js and storage-adapter.js.
+ * @param {import('node:sqlite').DatabaseSync} db
  */
-async function _initProjectDb(projectName) {
-    const repoPath = resolveProjectPath(projectName);
-    const agentDir = path.join(repoPath, '.agent');
-    
-    if (!fs.existsSync(agentDir)) {
-        fs.mkdirSync(agentDir, { recursive: true });
-    }
-    
-    const dbPath = path.join(agentDir, 'context.db');
-    let db = null;
-    try {
-        db = openEngineSqlite(dbPath);
-        const check = db.prepare('PRAGMA quick_check;').get();
-        if (check && check.quick_check && check.quick_check !== 'ok') {
-            throw new Error(`SQLite quick_check failed: ${check.quick_check}`);
-        }
-    } catch (corruptErr) {
-        console.error(`[krusch-context-mcp] Corrupted SQLite cache at ${dbPath} (${corruptErr.message}) — rotating and rebuilding from PostgreSQL...`);
-        if (db) {
-            try { db.close(); } catch {}
-        }
-        const backupSuffix = `.corrupt.${Date.now()}`;
-        for (const ext of ['', '-wal', '-shm']) {
-            if (fs.existsSync(`${dbPath}${ext}`)) {
-                try { fs.renameSync(`${dbPath}${ext}`, `${dbPath}${ext}${backupSuffix}`); } catch {}
-            }
-        }
-        db = openEngineSqlite(dbPath);
-    }
-
-    
-    // Polyfill db.transaction for better-sqlite3 compatibility
-    db.transaction = (fn) => (...args) => withTransaction(db, () => fn(...args));
-
-    // Ensure schema
+export function ensureCanonicalSqliteSchema(db) {
     db.exec(`
         CREATE TABLE IF NOT EXISTS ide_agent_memory (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT,
             category TEXT NOT NULL,
             content TEXT NOT NULL,
             tags TEXT,
@@ -435,12 +651,15 @@ async function _initProjectDb(projectName) {
             valid_until DATETIME,
             pg_id INTEGER,
             pg_synced BOOLEAN DEFAULT 0,
+            hydra_id TEXT,
+            hydra_synced BOOLEAN DEFAULT 0,
             last_accessed_at DATETIME,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS ide_agent_nuggets (
             key TEXT PRIMARY KEY,
+            project TEXT,
             value TEXT NOT NULL,
             kind TEXT NOT NULL,
             embedding TEXT,
@@ -450,6 +669,7 @@ async function _initProjectDb(projectName) {
         );
         CREATE TABLE IF NOT EXISTS auditor_feedback (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT,
             rule_id TEXT NOT NULL,
             feedback TEXT NOT NULL,
             weight REAL DEFAULT 1.0,
@@ -494,14 +714,15 @@ async function _initProjectDb(projectName) {
         try {
             db.exec(colSql);
         } catch (e) {
-            if (!e.message.includes('duplicate column name')) {
-                // Ignore duplicate column errors
+            if (!e || typeof e.message !== 'string' || !e.message.includes('duplicate column name')) {
+                throw e;
             }
         }
     }
 
     // Performance Indexes
     db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_nuggets_key ON ide_agent_nuggets(key);
         CREATE INDEX IF NOT EXISTS idx_memory_status_cat ON ide_agent_memory(status, category);
         CREATE INDEX IF NOT EXISTS idx_memory_created_at ON ide_agent_memory(created_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_memory_pg_id ON ide_agent_memory(pg_id);
@@ -513,6 +734,18 @@ async function _initProjectDb(projectName) {
         const ftsExisted = Boolean(
             db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_memory_fts'`).get()
         );
+        const existingFtsTriggers = new Set(
+            db.prepare(`
+                SELECT name FROM sqlite_master
+                WHERE type = 'trigger'
+                  AND name IN ('trg_ide_memory_fts_ai', 'trg_ide_memory_fts_ad', 'trg_ide_memory_fts_au')
+            `).all().map(r => r.name)
+        );
+        const missingTrigger =
+            !existingFtsTriggers.has('trg_ide_memory_fts_ai') ||
+            !existingFtsTriggers.has('trg_ide_memory_fts_ad') ||
+            !existingFtsTriggers.has('trg_ide_memory_fts_au');
+
         db.exec(`
             CREATE VIRTUAL TABLE IF NOT EXISTS ide_agent_memory_fts USING fts5(
                 content,
@@ -538,48 +771,122 @@ async function _initProjectDb(projectName) {
         `);
         const memCount = db.prepare(`SELECT count(*) AS c FROM ide_agent_memory`).get()?.c || 0;
         const docsizeCount = db.prepare(`SELECT count(*) AS c FROM ide_agent_memory_fts_docsize`).get()?.c || 0;
-        if ((!ftsExisted && memCount > 0) || docsizeCount !== memCount) {
+        if (((!ftsExisted || missingTrigger) && memCount > 0) || docsizeCount !== memCount) {
             db.exec(`INSERT INTO ide_agent_memory_fts(ide_agent_memory_fts) VALUES ('rebuild');`);
         }
     } catch {
         // Gracefully degrade to LIKE scan if runtime SQLite lacks FTS5 support
     }
+}
 
-    // Two-Level Hierarchical Episode Rollups schema & Porter FTS5 index (v2.0 — lazy on stores < minRollupRows per INV-V2-05)
+function _openAndCheckProjectDb(dbPath) {
+    let db = null;
     try {
-        const minRollupRows = Math.max(20, Number(process.env.KRUSCH_ROLLUP_MIN_ROWS) || 240);
-        const activeCnt = db.prepare(`SELECT COUNT(*) AS c FROM ide_agent_memory WHERE status = 'ACTIVE'`).get()?.c || 0;
-        if (activeCnt >= minRollupRows) {
-            const { ensureRollupSchema } = await import('./episode-rollup.js');
-            ensureRollupSchema(db);
+        db = openEngineSqlite(dbPath);
+        const check = db.prepare('PRAGMA quick_check;').get();
+        if (check && check.quick_check && check.quick_check !== 'ok') {
+            throw new Error(`SQLite quick_check failed: ${check.quick_check}`);
         }
-    } catch {
-        // Rollup schema also initializes lazily on demand in ensureEpisodeRollups
+        return db;
+    } catch (corruptErr) {
+        if (db) {
+            try { db.close(); } catch {}
+            db = null;
+        }
+        if (!isSqliteCorruptionError(corruptErr)) {
+            throw corruptErr;
+        }
+        console.error(`[krusch-context-mcp] Corrupted SQLite cache ${path.basename(dbPath)} (${corruptErr.message}) — rotating and rebuilding from PostgreSQL...`);
+        const backupSuffix = `.corrupt.${Date.now()}`;
+        for (const ext of ['', '-wal', '-shm']) {
+            if (fs.existsSync(`${dbPath}${ext}`)) {
+                try { fs.renameSync(`${dbPath}${ext}`, `${dbPath}${ext}${backupSuffix}`); } catch {}
+            }
+        }
+        return openEngineSqlite(dbPath);
+    }
+}
+
+/**
+ * Internal: Creates, migrates, and seeds a project SQLite database.
+ */
+async function _initProjectDb(projectName) {
+    const overridePath = resolveSqlitePathOverride();
+    let dbPath = overridePath || path.join(resolveProjectPath(projectName), '.agent', 'context.db');
+    let agentDir = path.dirname(dbPath);
+    let db = null;
+
+    try {
+        if (!fs.existsSync(agentDir)) {
+            fs.mkdirSync(agentDir, { recursive: true });
+        }
+        db = _openAndCheckProjectDb(dbPath);
+    } catch (openErr) {
+        if (overridePath || !isReadOnlyOrPermError(openErr)) {
+            throw openErr;
+        }
+        const fallbackAgentDir = resolveFallbackAgentDir(projectName);
+        if (fallbackAgentDir === agentDir) {
+            throw openErr;
+        }
+        try {
+            if (!fs.existsSync(fallbackAgentDir)) {
+                fs.mkdirSync(fallbackAgentDir, { recursive: true });
+            }
+            const fallbackDbPath = path.join(fallbackAgentDir, 'context.db');
+            db = _openAndCheckProjectDb(fallbackDbPath);
+            agentDir = fallbackAgentDir;
+            dbPath = fallbackDbPath;
+        } catch {
+            throw openErr;
+        }
     }
 
-    // Lazily populate compact binary Float32Array embedding_blob for existing JSON-embedded rows
     try {
-        const legacyVecRows = db.prepare(`
-            SELECT id, embedding
-            FROM ide_agent_memory
-            WHERE embedding IS NOT NULL AND embedding_blob IS NULL
-            ORDER BY id DESC
-            LIMIT 1000
-        `).all();
-        if (legacyVecRows.length > 0) {
-            const updBlob = db.prepare(`UPDATE ide_agent_memory SET embedding_blob = ? WHERE id = ?`);
-            withTransaction(db, () => {
-                for (const r of legacyVecRows) {
-                    const blob = encodeEmbeddingBlob(r.embedding);
-                    if (blob) updBlob.run(blob, r.id);
-                }
-            });
-        }
-    } catch {}
+        // Polyfill db.transaction for better-sqlite3 compatibility
+        db.transaction = (fn) => (...args) => withTransaction(db, () => fn(...args));
 
-    const st = fs.statSync(dbPath);
-    dbMetaCache.set(projectName, { dbPath, ino: st.ino });
-    
+        ensureCanonicalSqliteSchema(db);
+
+        // Two-Level Hierarchical Episode Rollups schema & Porter FTS5 index (v2.0 — lazy on stores < minRollupRows per INV-V2-05)
+        try {
+            const minRollupRows = Math.max(20, Number(process.env.KRUSCH_ROLLUP_MIN_ROWS) || 240);
+            const activeCnt = db.prepare(`SELECT COUNT(*) AS c FROM ide_agent_memory WHERE status = 'ACTIVE'`).get()?.c || 0;
+            if (activeCnt >= minRollupRows) {
+                const { ensureRollupSchema } = await import('./episode-rollup.js');
+                ensureRollupSchema(db);
+            }
+        } catch {
+            // Rollup schema also initializes lazily on demand in ensureEpisodeRollups
+        }
+
+        // Lazily populate compact binary Float32Array embedding_blob for existing JSON-embedded rows
+        try {
+            const legacyVecRows = db.prepare(`
+                SELECT id, embedding
+                FROM ide_agent_memory
+                WHERE embedding IS NOT NULL AND embedding_blob IS NULL
+                ORDER BY id DESC
+                LIMIT 1000
+            `).all();
+            if (legacyVecRows.length > 0) {
+                const updBlob = db.prepare(`UPDATE ide_agent_memory SET embedding_blob = ? WHERE id = ?`);
+                withTransaction(db, () => {
+                    for (const r of legacyVecRows) {
+                        const blob = encodeEmbeddingBlob(r.embedding);
+                        if (blob) updBlob.run(blob, r.id);
+                    }
+                });
+            }
+        } catch {}
+
+        const st = fs.statSync(dbPath);
+        dbMetaCache.set(projectName, { dbPath, ino: st.ino, fromOverride: Boolean(overridePath) });
+    } catch (initErr) {
+        try { db.close(); } catch {}
+        throw initErr;
+    }
+
     // Synchronous read-ahead: try pulling from Postgres if configured
     try {
         await pullProjectMemory(projectName, db);
@@ -590,9 +897,32 @@ async function _initProjectDb(projectName) {
     return db;
 }
 
+const ALLOWED_MEMORY_SELECT_COLS = new Set([
+    'id',
+    'project',
+    'category',
+    'content',
+    'tags',
+    'embedding',
+    'embedding_blob',
+    'status',
+    'supersedes_id',
+    'superseded_by',
+    'invalidated_reason',
+    'provenance',
+    'valid_until',
+    'pg_id',
+    'pg_synced',
+    'hydra_id',
+    'hydra_synced',
+    'last_accessed_at',
+    'created_at',
+    'updated_at'
+]);
+
 /**
  * Builds a safe FTS5 MATCH disjunction expression from raw query tokens/phrases,
- * quoting every alphanumeric token so FTS5 operators (AND, OR, NOT, NEAR) never cause syntax errors.
+ * retaining Unicode letters/digits and quoting every token so FTS5 operators never cause syntax errors.
  * @param {string[]} searchTerms
  * @returns {string}
  */
@@ -603,7 +933,7 @@ export function buildFtsMatchQuery(searchTerms = []) {
     for (const raw of searchTerms.slice(0, 14)) {
         const parts = String(raw || '')
             .toLowerCase()
-            .split(/[^a-z0-9]+/)
+            .split(/[^\p{L}\p{N}]+/u)
             .filter(p => p.length >= 2);
         if (parts.length === 0) continue;
         const expr = parts.length === 1
@@ -619,7 +949,8 @@ export function buildFtsMatchQuery(searchTerms = []) {
 
 /**
  * Queries `ide_agent_memory_fts` using BM25 ranking (`porter unicode61` index).
- * Returns `Array<object>` when FTS5 succeeds, or `null` if FTS5 is unavailable so callers can fall back to `LIKE`.
+ * Returns `Array<object>` when FTS5 succeeds, or `null` if FTS5 is unavailable or
+ * the tokenized query is empty so callers can fall back to `LIKE`.
  */
 export function searchMemoryFts(
     db,
@@ -635,13 +966,23 @@ export function searchMemoryFts(
 ) {
     if (!db) return null;
     const matchExpr = buildFtsMatchQuery(searchTerms);
-    if (!matchExpr) return [];
+    if (!matchExpr) return null;
 
-    const qualifiedCols = selectCols
+    const rawCols = String(selectCols || '')
         .split(',')
         .map(c => c.trim())
-        .filter(Boolean)
-        .map(c => (c.includes('.') || c.includes(' ')) ? c : `m.${c}`)
+        .filter(Boolean);
+    if (rawCols.length === 0) {
+        throw new Error('Invalid selectCols: must specify at least one column');
+    }
+    const qualifiedCols = rawCols
+        .map(c => {
+            const bare = c.startsWith('m.') ? c.slice(2) : c;
+            if (!ALLOWED_MEMORY_SELECT_COLS.has(bare)) {
+                throw new Error(`Invalid selectCols column: "${bare}"`);
+            }
+            return `m.${bare}`;
+        })
         .join(', ');
 
     const statusBranches = [];
@@ -1308,6 +1649,7 @@ export async function queryHydraProjectContext(
  * Safely closes all cached SQLite project databases.
  */
 export function closeAllDatabases() {
+    _dbCacheGeneration += 1;
     for (const [, entry] of dbCache.entries()) {
         try {
             if (entry && typeof entry.close === 'function') {

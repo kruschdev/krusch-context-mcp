@@ -11,20 +11,28 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runServer, VERSION } from '../src/index.js';
-import { getHealthStats, addMemory } from '../src/memory-engine.js';
-import { getSqliteDb } from '../src/storage-adapter.js';
-import { detectCurrentProject, findGitRoot } from '../src/project-helper.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { loadWorkspaceEnv } from '../src/text-utils.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+loadWorkspaceEnv(path.resolve(__dirname, '..'));
 
-// 0. Support matrix check: Node >= 22 required for native node:sqlite (DatabaseSync)
+import { runServer, VERSION } from '../src/index.js';
+import { getHealthStats, addMemory } from '../src/memory-engine.js';
+import { closeSqliteDb } from '../src/storage-adapter.js';
+import { getProjectDb, closeAllDatabases } from '../src/sqlite-engine.js';
+import { detectCurrentProject, findGitRoot } from '../src/project-helper.js';
+
+// 0. Support matrix check: Node >= 22.13.0 || >= 23.4.0 required for unflagged native node:sqlite (DatabaseSync)
 const nodeVersion = process.versions.node;
-const majorVersion = parseInt(nodeVersion.split('.')[0], 10);
-if (majorVersion < 22) {
-    console.error(`\x1b[31m❌ Error: krusch-context-mcp v${VERSION} requires Node.js >= 22.0.0 for native SQLite (node:sqlite).\x1b[0m`);
+const [majorVersion, minorVersion] = nodeVersion.split('.').map((n) => parseInt(n, 10));
+const isSupportedNode =
+    majorVersion > 23 ||
+    (majorVersion === 23 && minorVersion >= 4) ||
+    (majorVersion === 22 && minorVersion >= 13);
+if (!isSupportedNode) {
+    console.error(`\x1b[31m❌ Error: krusch-context-mcp v${VERSION} requires Node.js >= 22.13.0 (or >= 23.4.0) for unflagged native SQLite (node:sqlite).\x1b[0m`);
     console.error(`Current version: v${nodeVersion}. Please upgrade Node before running.`);
     process.exit(1);
 }
@@ -46,37 +54,73 @@ export const CLI_SCRIPT_REGISTRY = Object.freeze({
 });
 
 export function resolveCliScriptPath(subcommand) {
-    const rel = CLI_SCRIPT_REGISTRY[subcommand];
-    if (!rel) {
+    if (typeof subcommand !== 'string' || !Object.hasOwn(CLI_SCRIPT_REGISTRY, subcommand)) {
         throw new Error(`Unknown CLI script subcommand: '${subcommand}'. Available: ${Object.keys(CLI_SCRIPT_REGISTRY).join(', ')}`);
     }
-    return path.resolve(__dirname, rel);
+    return path.resolve(__dirname, CLI_SCRIPT_REGISTRY[subcommand]);
+}
+
+function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function printHelp() {
+    console.log(`krusch-context-mcp v${VERSION}
+
+Usage:
+  krusch-context-mcp                 Start the MCP server on stdio
+  krusch-context-mcp init            Initialize local SQLite memory in the current project
+  krusch-context-mcp health          Run storage, lineage, and drift diagnostics
+  krusch-context-mcp script <name>   Run a repository utility script (source checkout only)
+  krusch-context-mcp --version, -v   Print version and exit
+  krusch-context-mcp --help, -h      Show this help message and exit
+
+Scripts: ${Object.keys(CLI_SCRIPT_REGISTRY).join(', ')}`);
+}
+
+async function runCliScript(sub) {
+    const scriptPath = resolveCliScriptPath(sub);
+    if (!fs.existsSync(scriptPath)) {
+        throw new Error(
+            `Script '${sub}' (${path.basename(scriptPath)}) is not bundled in this npm install. Run it from a full source checkout of krusch-context-mcp.`
+        );
+    }
+    await import(pathToFileURL(scriptPath).href);
 }
 
 if (isDirectRun) {
     const cmd = process.argv[2];
-    if (cmd === 'init') {
+    if (cmd === '--help' || cmd === '-h' || cmd === 'help') {
+        printHelp();
+        process.exitCode = 0;
+    } else if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
+        console.log(VERSION);
+        process.exitCode = 0;
+    } else if (cmd === 'init') {
         runInit().catch(err => {
             console.error('❌ Init error:', err.message);
-            process.exit(1);
+            process.exitCode = 1;
         });
     } else if (cmd === 'health' || cmd === '--health') {
         runCliHealth().catch(err => {
             console.error('❌ Health check error:', err.message);
-            process.exit(1);
+            process.exitCode = 1;
         });
     } else if (cmd === 'script') {
         const sub = process.argv[3];
-        import(resolveCliScriptPath(sub)).catch(err => {
+        runCliScript(sub).catch(err => {
             console.error('❌ Script error:', err.message);
-            process.exit(1);
+            process.exitCode = 1;
         });
-    } else {
+    } else if (!cmd) {
         // Default: run MCP server
         runServer().catch(err => {
             console.error('❌ Server startup error:', err.message);
-            process.exit(1);
+            process.exitCode = 1;
         });
+    } else {
+        console.error(`❌ Unknown command: '${cmd}'. Run 'krusch-context-mcp --help' for usage.`);
+        process.exitCode = 1;
     }
 }
 
@@ -142,25 +186,42 @@ export function migrateLegacyDatabase(targetDir) {
     const agentDir = path.join(targetDir, '.agent');
     const legacyDb = path.join(agentDir, 'memory.db');
     const contextDb = path.join(agentDir, 'context.db');
-    if (fs.existsSync(legacyDb) && !fs.existsSync(contextDb)) {
-        try {
-            const stat = fs.statSync(legacyDb);
-            if (stat.isFile() && stat.size > 0) {
-                fs.copyFileSync(legacyDb, contextDb);
-                return true;
-            }
-        } catch (err) {
-            if (process.env.KRUSCH_DEBUG) {
-                console.warn(`[krusch-context] migrateLegacyDatabase warning: ${err.message}`);
+    if (!fs.existsSync(legacyDb) || fs.existsSync(contextDb)) {
+        return false;
+    }
+
+    const stat = fs.statSync(legacyDb);
+    if (!stat.isFile() || stat.size === 0) {
+        return false;
+    }
+
+    const copiedFiles = [];
+    try {
+        // Copy WAL and SHM sidecars alongside memory.db so uncheckpointed committed frames are preserved.
+        for (const suffix of ['', '-wal', '-shm']) {
+            const src = `${legacyDb}${suffix}`;
+            const dst = `${contextDb}${suffix}`;
+            if (suffix === '' || fs.existsSync(src)) {
+                fs.copyFileSync(src, dst);
+                copiedFiles.push(dst);
             }
         }
+        return true;
+    } catch (err) {
+        for (const dst of copiedFiles) {
+            try { fs.rmSync(dst, { force: true }); } catch {}
+        }
+        throw new Error(`Failed to migrate legacy database '${legacyDb}' to '${contextDb}': ${err.message}`, { cause: err });
     }
-    return false;
 }
 
 async function runInit() {
     console.log(`\n🚀 Initializing Krusch Context MCP v${VERSION}...\n`);
-    cleanStaleMcpSchemas();
+    try {
+        cleanStaleMcpSchemas();
+    } catch (err) {
+        console.warn(`⚠️ Skipping IDE MCP schema cleanup: ${err.message}`);
+    }
 
     const cwd = process.cwd();
     const detectedRoot = findGitRoot(cwd);
@@ -170,10 +231,10 @@ async function runInit() {
         console.warn(`[krusch-context] Non-git directory fallback (${cwd})`);
     }
 
-    const projectName = path.basename(gitRoot || cwd);
+    const projectName = detectCurrentProject(gitRoot || cwd) || path.basename(gitRoot || cwd);
     console.log(`📁 Project detected: \x1b[36m${projectName}\x1b[0m ${isGit ? '(git repo)' : ''}`);
 
-    // 1. Initialize local SQLite database (.agent/context.db)
+    // 1. Initialize local SQLite database (.agent/context.db) using single canonical handle
     const agentDir = path.join(gitRoot, '.agent');
     if (!fs.existsSync(agentDir)) {
         fs.mkdirSync(agentDir, { recursive: true });
@@ -181,112 +242,170 @@ async function runInit() {
     if (migrateLegacyDatabase(gitRoot)) {
         console.log(`📦 Migrated legacy database \x1b[33m.agent/memory.db\x1b[0m -> \x1b[32m.agent/context.db\x1b[0m`);
     }
-    const db = getSqliteDb(gitRoot);
-    console.log(`💾 Local SQLite database initialized at \x1b[32m.agent/context.db\x1b[0m (zero-Docker default)`);
 
-    // Ensure .agent/ is ignored in git
-    const gitignorePath = path.join(gitRoot, '.gitignore');
-    if (fs.existsSync(gitignorePath)) {
-        const gitignoreContent = fs.readFileSync(gitignorePath, 'utf-8');
-        if (!gitignoreContent.includes('.agent')) {
-            fs.appendFileSync(gitignorePath, '\n# Local Agent State Database\n.agent/\n');
-            console.log(`🔒 Added \x1b[32m.agent/\x1b[0m to .gitignore`);
+    let health = null;
+    try {
+        const db = await getProjectDb(projectName);
+        if (!db) {
+            throw new Error(`Failed to initialize SQLite database for project '${projectName}'.`);
         }
-    }
+        console.log(`💾 Local SQLite database initialized at \x1b[32m.agent/context.db\x1b[0m (zero-Docker default)`);
 
-    // 2. Write or update .env
-    const envPath = path.join(gitRoot, '.env');
-    let envContent = '';
-    if (fs.existsSync(envPath)) {
-        envContent = fs.readFileSync(envPath, 'utf-8');
-    }
-
-    const defaultVars = [
-        ['STORAGE_MODE', 'sqlite'],
-        ['OLLAMA_URL', 'http://127.0.0.1:11434'],
-        ['EMBED_MODEL', 'snowflake-arctic-embed2'],
-        ['EMBED_DIMS', '1024']
-    ];
-
-    let updated = false;
-    for (const [k, v] of defaultVars) {
-        if (!envContent.includes(`${k}=`)) {
-            envContent += `\n${k}=${v}`;
-            updated = true;
+        // Ensure .agent/context.db* and .env are ignored in git (create .gitignore if missing)
+        const gitignorePath = path.join(gitRoot, '.gitignore');
+        const gitignoreContent = fs.existsSync(gitignorePath)
+            ? fs.readFileSync(gitignorePath, 'utf-8')
+            : '';
+        const gitignoreLines = new Set(
+            gitignoreContent
+                .split(/\r?\n/)
+                .map((line) => line.trim())
+                .filter((line) => line && !line.startsWith('#'))
+        );
+        const missingIgnoreEntries = [];
+        if (
+            !gitignoreLines.has('.agent/context.db*') &&
+            !gitignoreLines.has('.agent/') &&
+            !gitignoreLines.has('.agent')
+        ) {
+            missingIgnoreEntries.push('.agent/context.db*');
         }
-    }
+        if (!gitignoreLines.has('.env')) {
+            missingIgnoreEntries.push('.env');
+        }
+        if (missingIgnoreEntries.length > 0) {
+            const prefix = gitignoreContent && !gitignoreContent.endsWith('\n') ? '\n' : '';
+            const block = `${prefix}\n# Local Agent State & Secrets\n${missingIgnoreEntries.join('\n')}\n`;
+            if (fs.existsSync(gitignorePath)) {
+                fs.appendFileSync(gitignorePath, block);
+            } else {
+                fs.writeFileSync(gitignorePath, `# Local Agent State & Secrets\n${missingIgnoreEntries.join('\n')}\n`);
+            }
+            console.log(`🔒 Added \x1b[32m${missingIgnoreEntries.join(', ')}\x1b[0m to .gitignore`);
+        }
 
-    if (updated || !fs.existsSync(envPath)) {
-        fs.writeFileSync(envPath, envContent.trim() + '\n');
-        console.log(`📝 Configuration written to \x1b[32m.env\x1b[0m`);
-    }
+        // 2. Write or update .env
+        const envPath = path.join(gitRoot, '.env');
+        const envExists = fs.existsSync(envPath);
+        let envContent = envExists ? fs.readFileSync(envPath, 'utf-8') : '';
 
-    // 3. Seed starter project invariant if empty
-    const countRow = db.prepare(`SELECT count(*) as count FROM ide_agent_memory`).get();
-    if (!countRow || countRow.count === 0) {
-        try {
-            await addMemory({
-                category: 'decision',
-                content: `Initialized Krusch Context MCP with SQLite local memory for project '${projectName}'.`,
-                project: projectName,
-                provenance: { author: 'human', confidence: 1.0 },
-                force: true
-            });
-            console.log(`🧠 Seeded initial project memory.`);
-        } catch {}
-    }
+        const defaultVars = [
+            ['STORAGE_MODE', 'sqlite'],
+            ['OLLAMA_URL', 'http://127.0.0.1:11434'],
+            ['EMBED_MODEL', 'snowflake-arctic-embed2'],
+            ['EMBED_DIMS', '1024']
+        ];
 
-    // 4. Install agent operating protocol (AGENTS.md)
-    const agentsPath = path.join(gitRoot, 'AGENTS.md');
-    const templateAgentsPath = path.join(__dirname, '..', 'templates', 'AGENTS.md');
-    if (!fs.existsSync(agentsPath) && fs.existsSync(templateAgentsPath)) {
-        fs.copyFileSync(templateAgentsPath, agentsPath);
-        console.log(`🤖 Agent operating protocol installed at \x1b[32mAGENTS.md\x1b[0m`);
-    } else if (fs.existsSync(agentsPath)) {
-        console.log(`🤖 Agent operating protocol already present at \x1b[36mAGENTS.md\x1b[0m`);
-    }
-
-    // 5. Run diagnostic health
-    const health = await getHealthStats({ project: projectName });
-    console.log(`\n${health.content[0].text}\n`);
-
-    // 6. Print copy-paste IDE configs
-    console.log(`========================================================================`);
-    console.log(`🎉 \x1b[32mReady! Copy and paste this into your IDE configuration:\x1b[0m\n`);
-
-    console.log(`👉 \x1b[1mCursor\x1b[0m (.cursor/mcp.json):`);
-    console.log(JSON.stringify({
-        mcpServers: {
-            "krusch-context": {
-                command: "npx",
-                args: ["-y", "krusch-context-mcp"]
+        const missingLines = [];
+        for (const [k, v] of defaultVars) {
+            const keyPattern = new RegExp(`^\\s*${escapeRegExp(k)}\\s*=`, 'm');
+            if (!keyPattern.test(envContent)) {
+                missingLines.push(`${k}=${v}`);
             }
         }
-    }, null, 2));
 
-    console.log(`\n👉 \x1b[1mClaude Code\x1b[0m:`);
-    console.log(`claude mcp add krusch-context npx krusch-context-mcp\n`);
+        if (missingLines.length > 0 || !envExists) {
+            const sep = envContent && !envContent.endsWith('\n') ? '\n' : '';
+            const nextContent = missingLines.length > 0
+                ? `${envContent}${sep}${missingLines.join('\n')}\n`
+                : envContent;
+            fs.writeFileSync(envPath, nextContent);
+            console.log(`📝 Configuration written to \x1b[32m.env\x1b[0m`);
+        }
 
-    console.log(`👉 \x1b[1mClaude Desktop\x1b[0m (claude_desktop_config.json):`);
-    console.log(JSON.stringify({
-        mcpServers: {
-            "krusch-context": {
-                command: "npx",
-                args: ["-y", "krusch-context-mcp"]
+        // 3. Seed starter project decision if empty
+        const countRow = db.prepare(`SELECT count(*) as count FROM ide_agent_memory`).get();
+        if (!countRow || countRow.count === 0) {
+            try {
+                await addMemory({
+                    category: 'decision',
+                    content: `Initialized Krusch Context MCP with SQLite local memory for project '${projectName}'.`,
+                    project: projectName,
+                    provenance: { author: 'human', confidence: 1.0 },
+                    force: true
+                });
+                console.log(`🧠 Seeded initial project memory.`);
+            } catch (err) {
+                console.warn(`⚠️ Failed to seed initial project memory: ${err.message}`);
             }
         }
-    }, null, 2));
 
-    console.log(`💡 \x1b[36mAgent Protocol\x1b[0m: AGENTS.md has been seeded in your project root.`);
-    console.log(`   Optional IDE rules are also available in templates/.cursorrules and templates/CLAUDE.md.\n`);
-    console.log(`========================================================================\n`);
-    process.exit(0);
+        // 4. Install agent operating protocol (AGENTS.md)
+        const agentsPath = path.join(gitRoot, 'AGENTS.md');
+        const templateAgentsPath = path.join(__dirname, '..', 'templates', 'AGENTS.md');
+        let agentsStatus = 'missing';
+        if (fs.existsSync(agentsPath)) {
+            agentsStatus = 'present';
+            console.log(`🤖 Agent operating protocol already present at \x1b[36mAGENTS.md\x1b[0m`);
+        } else if (fs.existsSync(templateAgentsPath)) {
+            fs.copyFileSync(templateAgentsPath, agentsPath);
+            agentsStatus = 'seeded';
+            console.log(`🤖 Agent operating protocol installed at \x1b[32mAGENTS.md\x1b[0m`);
+        } else {
+            console.warn(`⚠️ Agent operating protocol template not found at ${templateAgentsPath}; skipping AGENTS.md creation.`);
+        }
+
+        // 5. Run diagnostic health
+        health = await getHealthStats({ project: projectName });
+        console.log(`\n${health.content[0].text}\n`);
+
+        // 6. Print copy-paste IDE configs
+        console.log(`========================================================================`);
+        console.log(`🎉 \x1b[32mReady! Copy and paste this into your IDE configuration:\x1b[0m\n`);
+
+        console.log(`👉 \x1b[1mCursor\x1b[0m (.cursor/mcp.json):`);
+        console.log(JSON.stringify({
+            mcpServers: {
+                "krusch-context": {
+                    command: "npx",
+                    args: ["-y", "krusch-context-mcp"]
+                }
+            }
+        }, null, 2));
+
+        console.log(`\n👉 \x1b[1mClaude Code\x1b[0m:`);
+        console.log(`claude mcp add krusch-context npx krusch-context-mcp\n`);
+
+        console.log(`👉 \x1b[1mClaude Desktop\x1b[0m (claude_desktop_config.json):`);
+        console.log(JSON.stringify({
+            mcpServers: {
+                "krusch-context": {
+                    command: "npx",
+                    args: ["-y", "krusch-context-mcp"]
+                }
+            }
+        }, null, 2));
+
+        if (agentsStatus === 'seeded') {
+            console.log(`💡 \x1b[36mAgent Protocol\x1b[0m: AGENTS.md has been seeded in your project root.`);
+        } else if (agentsStatus === 'present') {
+            console.log(`💡 \x1b[36mAgent Protocol\x1b[0m: existing AGENTS.md preserved in your project root.`);
+        } else {
+            console.log(`💡 \x1b[36mAgent Protocol\x1b[0m: AGENTS.md template was unavailable; configure manually if needed.`);
+        }
+        console.log(`   Optional IDE rules are also available in templates/.cursorrules and templates/CLAUDE.md.\n`);
+        console.log(`========================================================================\n`);
+
+        if (health?.isError) {
+            process.exitCode = 1;
+        }
+    } finally {
+        try { closeAllDatabases(); } catch {}
+        try { closeSqliteDb(); } catch {}
+    }
 }
 
 async function runCliHealth() {
-    const projectName = detectCurrentProject();
-    const health = await getHealthStats({ project: projectName });
-    console.log(health.content[0].text);
-    process.exit(0);
+    try {
+        const projectName = detectCurrentProject();
+        const health = await getHealthStats({ project: projectName });
+        console.log(health.content[0].text);
+        if (health?.isError) {
+            process.exitCode = 1;
+        }
+    } finally {
+        try { closeAllDatabases(); } catch {}
+        try { closeSqliteDb(); } catch {}
+    }
 }
 

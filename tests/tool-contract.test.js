@@ -1,14 +1,18 @@
-import { describe, it } from 'node:test';
+import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   CORE_TOOLS,
   CORE_TOOL_DEFINITIONS,
-  VERSION
+  VERSION,
+  dispatchContextTool
 } from '../src/index.js';
+import { getProjectDb, closeAllDatabases } from '../src/sqlite-engine.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,12 +38,10 @@ describe('Tool Contract & Invariant Suite', () => {
     for (const tool of CORE_TOOLS) {
       assert.ok(defNames.has(tool), `Core tool '${tool}' is missing a schema definition`);
     }
-    const wireSchemaBytes = JSON.stringify(
-      CORE_TOOL_DEFINITIONS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
-    ).length;
+    const wireSchemaBytes = JSON.stringify({ tools: CORE_TOOL_DEFINITIONS }).length;
     assert.ok(
       wireSchemaBytes <= 4500,
-      `Compact tools/list schema JSON (${wireSchemaBytes} B) exceeded 4,500 B budget`
+      `Full tools/list wire JSON including annotations (${wireSchemaBytes} B) exceeded 4,500 B budget`
     );
   });
 
@@ -141,4 +143,142 @@ describe('Tool Contract & Invariant Suite', () => {
     assert.ok(cliContent.includes("snowflake-arctic-embed2"), 'bin/cli.js must default to snowflake-arctic-embed2');
     assert.ok(!cliContent.includes("bge-m3"), 'bin/cli.js must not reference bge-m3');
   });
+
+  it('Importing src/index.js does not register process-wide signal or uncaughtException listeners', () => {
+    const indexUrl = pathToFileURL(path.join(ROOT_DIR, 'src', 'index.js')).href;
+    const probe = `
+      const before = {
+        SIGINT: process.listenerCount('SIGINT'),
+        SIGTERM: process.listenerCount('SIGTERM'),
+        uncaughtException: process.listenerCount('uncaughtException'),
+        unhandledRejection: process.listenerCount('unhandledRejection'),
+      };
+      await import(${JSON.stringify(indexUrl)});
+      const after = {
+        SIGINT: process.listenerCount('SIGINT'),
+        SIGTERM: process.listenerCount('SIGTERM'),
+        uncaughtException: process.listenerCount('uncaughtException'),
+        unhandledRejection: process.listenerCount('unhandledRejection'),
+      };
+      console.log(JSON.stringify({ before, after }));
+    `;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', probe], {
+      cwd: ROOT_DIR,
+      env: { ...process.env, MOCK_EMBEDDINGS: '1' },
+      encoding: 'utf8',
+      timeout: 15000
+    });
+    const { before, after: afterCounts } = JSON.parse(out.trim().split('\n').pop());
+    assert.deepEqual(afterCounts, before, 'Importing src/index.js must not hijack process signals or error handlers');
+  });
+
+  it('dispatchContextTool enforces strict boundary validation and strips internal underscore args', async () => {
+    const testProject = `test_boundary_${process.pid}_${Date.now()}`;
+    const testProjectDir = path.join(os.homedir(), '.krusch-context', 'projects', testProject);
+
+    try {
+      // Empty / whitespace nugget key rejected
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_remember', { content: 'abc', key: '', project: testProject }),
+        /Invalid 'key'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_remember', { content: 'abc', key: '   ', project: testProject }),
+        /Invalid 'key'/
+      );
+
+      // String booleans rejected
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_remember', { content: 'abc', force: 'false', project: testProject }),
+        /Invalid 'force'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_retrieve', { query: '*', include_state: 'false', project: testProject }),
+        /Invalid 'include_state'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_retrieve', { query: '*', include_superseded: 'true', project: testProject }),
+        /Invalid 'include_superseded'/
+      );
+
+      // Invalid category / tags / mode / feedback / hook enums rejected
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_remember', { content: 'abc', category: 'bogus', project: testProject }),
+        /Invalid 'category'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_remember', { content: 'abc', tags: 'not-an-array', project: testProject }),
+        /Invalid 'tags'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_retrieve', { query: '*', mode: 'bogus', project: testProject }),
+        /Invalid 'mode'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_nudge', { action: 'feedback', rule_id: '1', feedback: 'meh', project: testProject }),
+        /Invalid 'feedback'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_nudge', { hook: 'pre-commit', code: 'x', project: testProject }),
+        /Invalid 'hook'/
+      );
+
+      // Governance validation rejects non-boolean flags and non-string manifest hashes
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_retrieve', { query: '*', governance: { require_anchored: 'true' }, project: testProject }),
+        /governance\.require_anchored/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_retrieve', { query: '*', governance: { expected_manifest_hash: { bad: true } }, project: testProject }),
+        /governance\.expected_manifest_hash/
+      );
+
+      // Falsy target_id: 0 must NOT fall back to id: 5 (uses ?? not ||)
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_revise', { action: 'invalidate', target_id: 0, id: 5, reason: 'obsolete', project: testProject }),
+        /Invalid 'target_id'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_revise', { action: 'supersede', target_id: -3, content: 'new', project: testProject }),
+        /Invalid 'target_id'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_revise', { action: 'supersede', target_id: 1.5, content: 'new', project: testProject }),
+        /Invalid 'target_id'/
+      );
+
+      // Valid hook alias normalization works without error
+      const hookRes = await dispatchContextTool('krusch_context_nudge', { hook: 'pre_edit', code: '', project: testProject });
+      assert.ok(hookRes && hookRes.content && hookRes.content[0].text.includes('NO_NUDGES_REQUIRED'));
+
+      // Raw destructive delete is disabled with actionable guidance
+      const delRes = await dispatchContextTool('krusch_context_delete_memory', { id: 1, project: testProject });
+      assert.equal(delRes.isError, true);
+      assert.ok(delRes.content[0].text.includes('krusch_context_revise'));
+
+      // Internal _embedding is stripped before forwarding to addMemory
+      const poisonedVec = new Array(1024).fill(0.424242);
+      const saved = await dispatchContextTool('krusch_context_remember', {
+        content: 'Unique boundary test memory for embedding strip verification',
+        category: 'decision',
+        project: testProject,
+        force: true,
+        _embedding: poisonedVec
+      });
+      assert.ok(saved.id, 'Expected saved memory id');
+      const db = await getProjectDb(testProject);
+      const row = db.prepare('SELECT embedding FROM ide_agent_memory WHERE id = ?').get(saved.id);
+      if (row?.embedding) {
+        const parsed = JSON.parse(row.embedding);
+        assert.notEqual(parsed[0], 0.424242, 'Injected _embedding must be stripped at MCP boundary');
+      }
+    } finally {
+      closeAllDatabases();
+      try { fs.rmSync(testProjectDir, { recursive: true, force: true }); } catch {}
+    }
+  });
+});
+
+after(() => {
+  closeAllDatabases();
 });

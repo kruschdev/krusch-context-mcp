@@ -5,9 +5,64 @@
  * to eliminate ARCH/01 duplication.
  */
 
-import { ollamaQueue, PRIORITY } from './embedding-helper.js';
+import { ollamaQueue, PRIORITY, isOllamaEnvConfigured } from './embedding-helper.js';
+import {
+    clampTimeoutMs,
+    formatErrorMessage,
+    normalizeEndpointUrl,
+    readBoundedResponseJson
+} from './llm-queue.js';
 import { chat } from './llm.js';
+import { sliceUtf16Safe } from './text-utils.js';
 
+const MAX_TAG_INPUT_CHARS = 2000;
+const MAX_TAG_PROMPT_CHARS = 4000;
+const DEFAULT_MAX_TAGS = 5;
+const FALLBACK_WARN_INTERVAL_MS = 60_000;
+
+const _tagStats = {
+    llmSuccess: 0,
+    heuristicFallback: 0,
+    lastError: null,
+    lastWarnAt: 0
+};
+
+/**
+ * Return lightweight telemetry for LLM tag extraction vs heuristic fallback.
+ */
+export function getTagFallbackStats() {
+    return { ..._tagStats };
+}
+
+function _recordTagFallback(reason) {
+    _tagStats.heuristicFallback += 1;
+    _tagStats.lastError = reason ? sliceUtf16Safe(String(reason), 200) : null;
+    const now = Date.now();
+    if (now - _tagStats.lastWarnAt >= FALLBACK_WARN_INTERVAL_MS) {
+        _tagStats.lastWarnAt = now;
+        console.warn(`[llm-tags] Falling back to heuristic tags (count=${_tagStats.heuristicFallback}): ${_tagStats.lastError || 'unavailable'}`);
+    }
+}
+
+function _normalizeAndCapTags(rawTags, maxTags = DEFAULT_MAX_TAGS, lowercase = false) {
+    const limit = Number(maxTags);
+    if (!Number.isFinite(limit) || limit <= 0) return [];
+    const cap = Math.floor(limit);
+    const out = [];
+    const seen = new Set();
+    for (const raw of rawTags) {
+        if (typeof raw !== 'string') continue;
+        const cleaned = raw.trim();
+        if (!cleaned) continue;
+        const formatted = lowercase ? cleaned.toLowerCase() : cleaned;
+        const key = formatted.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(formatted);
+        if (out.length >= cap) break;
+    }
+    return out;
+}
 
 /**
  * Deterministic heuristic fallback keyword extractor when no LLM (Ollama/OpenRouter) is available.
@@ -16,8 +71,11 @@ import { chat } from './llm.js';
  * @param {number} [maxTags=5] - Maximum tags to return.
  * @returns {string[]} Array of extracted tags.
  */
-export function extractHeuristicTags(text, maxTags = 5) {
+export function extractHeuristicTags(text, maxTags = DEFAULT_MAX_TAGS) {
     if (!text || typeof text !== 'string') return [];
+    const limit = Number(maxTags);
+    if (!Number.isFinite(limit) || limit <= 0) return [];
+    const cap = Math.floor(limit);
 
     const stopWords = new Set([
         'the', 'and', 'for', 'that', 'this', 'with', 'from', 'have', 'were', 'been',
@@ -37,7 +95,7 @@ export function extractHeuristicTags(text, maxTags = 5) {
             const clean = m.toLowerCase();
             if (clean.length >= 3 && !stopWords.has(clean)) {
                 tags.add(clean);
-                if (tags.size >= maxTags) return Array.from(tags);
+                if (tags.size >= cap) return Array.from(tags);
             }
         }
     }
@@ -49,7 +107,7 @@ export function extractHeuristicTags(text, maxTags = 5) {
             const clean = m.toLowerCase();
             if (!stopWords.has(clean)) {
                 tags.add(clean);
-                if (tags.size >= maxTags) return Array.from(tags);
+                if (tags.size >= cap) return Array.from(tags);
             }
         }
     }
@@ -60,7 +118,7 @@ export function extractHeuristicTags(text, maxTags = 5) {
         for (const w of words) {
             if (!stopWords.has(w)) {
                 tags.add(w);
-                if (tags.size >= maxTags) return Array.from(tags);
+                if (tags.size >= cap) return Array.from(tags);
             }
         }
     }
@@ -76,93 +134,127 @@ export function extractHeuristicTags(text, maxTags = 5) {
  * @param {string} [options.prompt] - Custom prompt override. Defaults to a generic keyword extraction prompt.
  * @param {boolean} [options.lowercase=false] - Normalize tags to lowercase.
  * @param {boolean} [options.asJson=false] - Return JSON.stringify(tags) instead of a raw array.
+ * @param {number} [options.maxTags=5] - Maximum deduplicated tags to return.
  * @returns {Promise<string[]|string|null>} Array of tags (or JSON string if asJson), or null on failure.
  */
 export async function generateTagsFromLLM(text, options = {}) {
     const {
-        prompt = `Extract 3 to 5 concise keywords or tags from the following text. Respond ONLY with a comma-separated list of tags, nothing else.\n\nText: "${text}"`,
         lowercase = false,
-        asJson = false
+        asJson = false,
+        maxTags = DEFAULT_MAX_TAGS
     } = options;
+    const boundedText = sliceUtf16Safe(text, MAX_TAG_INPUT_CHARS);
+    const prompt = typeof options.prompt === 'string'
+        ? sliceUtf16Safe(options.prompt, MAX_TAG_PROMPT_CHARS)
+        : `Extract 3 to 5 concise keywords or tags from the following text. Respond ONLY with a comma-separated list of tags, nothing else.\n\nText: "${boundedText}"`;
 
-    const openrouterKey = process.env.OPENROUTER_API_KEY;
-    if (process.env.COMPLETION_URL || openrouterKey) {
+    const fallback = (reason = null, shouldRecord = false) => {
+        if (shouldRecord) _recordTagFallback(reason);
+        const rawFallback = extractHeuristicTags(boundedText, maxTags);
+        const finalTags = _normalizeAndCapTags(rawFallback, maxTags, lowercase);
+        if (finalTags.length > 0) {
+            return asJson ? JSON.stringify(finalTags) : finalTags;
+        }
+        return null;
+    };
+
+    // Unconditional mock/offline short-circuit (mirrors embedding-helper.js)
+    if (process.env.MOCK_EMBEDDINGS === '1' || process.env.KRUSCH_FORCE_REAL_OFFLINE === '1') {
+        return fallback();
+    }
+
+    const openrouterKey = (typeof process.env.OPENROUTER_API_KEY === 'string' && process.env.OPENROUTER_API_KEY.trim())
+        ? process.env.OPENROUTER_API_KEY.trim()
+        : null;
+    const completionUrl = (typeof process.env.COMPLETION_URL === 'string' && process.env.COMPLETION_URL.trim())
+        ? process.env.COMPLETION_URL.trim()
+        : null;
+
+    if (completionUrl || openrouterKey) {
         try {
             const rawTagModel = process.env.TAG_MODEL;
-            const isOpenRouterOnly = !process.env.COMPLETION_URL && Boolean(openrouterKey);
+            const isOpenRouterOnly = !completionUrl && Boolean(openrouterKey);
             const tagModel = (isOpenRouterOnly && (!rawTagModel || !rawTagModel.includes('/')))
                 ? 'meta-llama/llama-3.2-3b-instruct'
                 : (rawTagModel || 'qwen2.5-coder:7b');
             const responseText = await chat(
-                "You are a helpful assistant that extracts keywords/tags from text.",
+                'You are a helpful assistant that extracts keywords/tags from text.',
                 prompt,
                 { model: tagModel }
             );
-            if (responseText) {
-                let tags = responseText.split(',').map(t => t.trim()).filter(t => t.length > 0);
-                if (lowercase) tags = tags.map(t => t.toLowerCase());
+            if (typeof responseText === 'string' && responseText.trim()) {
+                const tags = _normalizeAndCapTags(responseText.split(','), maxTags, lowercase);
                 if (tags.length > 0) {
+                    _tagStats.llmSuccess += 1;
                     return asJson ? JSON.stringify(tags) : tags;
                 }
             }
         } catch (err) {
-            console.error(`[Custom Tag] Error: ${err.message}`);
+            _recordTagFallback(`custom completion error: ${formatErrorMessage(err)}`);
         }
     }
 
-    // Headless / CI fast bypass: If mock embeddings requested or running in CI/test environment without custom endpoint
-    if (!process.env.COMPLETION_URL && !openrouterKey && (process.env.MOCK_EMBEDDINGS === '1' || process.env.CI || process.env.NODE_ENV === 'test')) {
-        const fallbackTags = extractHeuristicTags(text, 5);
-        if (fallbackTags.length > 0) {
-            const finalTags = lowercase ? fallbackTags.map(t => t.toLowerCase()) : fallbackTags;
-            return asJson ? JSON.stringify(finalTags) : finalTags;
-        }
-        return null;
+    // Headless / CI fast bypass when no custom endpoint or OpenRouter key is configured
+    if (!completionUrl && !openrouterKey && (process.env.CI || process.env.NODE_ENV === 'test')) {
+        return fallback();
+    }
+
+    if (!isOllamaEnvConfigured(process.env)) {
+        return fallback();
     }
 
     try {
-        const timeoutMs = parseInt(process.env.LLM_TIMEOUT_MS || '10000', 10);
-        const tags = await ollamaQueue.enqueue(async (endpoint) => {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-            try {
-                const url = `${endpoint.replace(/\/$/, '')}/api/generate`;
-                const res = await fetch(url, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        model: process.env.TAG_MODEL || "qwen2.5-coder:7b",
-                        prompt,
-                        stream: false,
-                        keep_alive: -1
-                    }),
-                    signal: controller.signal
-                });
+        const timeoutMs = clampTimeoutMs(process.env.LLM_TIMEOUT_MS, 10_000, 100, 120_000);
+        const tags = await ollamaQueue.enqueue(
+            async (endpoint) => {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+                try {
+                    const url = `${normalizeEndpointUrl(endpoint)}/api/generate`;
+                    const res = await fetch(url, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            model: process.env.TAG_MODEL || 'qwen2.5-coder:7b',
+                            prompt,
+                            stream: false,
+                            keep_alive: -1
+                        }),
+                        signal: controller.signal
+                    });
 
-                if (!res.ok) throw new Error(`Status ${res.status}`);
+                    if (!res.ok) {
+                        if (typeof res.body?.cancel === 'function') {
+                            try { await res.body.cancel(); } catch {}
+                        }
+                        const httpErr = new Error(`Status ${res.status}`);
+                        httpErr.status = res.status;
+                        throw httpErr;
+                    }
 
-                const data = await res.json();
-                let parsed = data.response.split(',').map(t => t.trim()).filter(t => t.length > 0);
-                if (lowercase) parsed = parsed.map(t => t.toLowerCase());
-                return parsed;
-            } finally {
-                clearTimeout(timeoutId);
+                    const data = await readBoundedResponseJson(res);
+                    if (typeof data?.response !== 'string') {
+                        throw new Error('Malformed Ollama tag response (missing string response field)');
+                    }
+                    return _normalizeAndCapTags(data.response.split(','), maxTags, lowercase);
+                } finally {
+                    clearTimeout(timeoutId);
+                }
+            },
+            PRIORITY.MEDIUM,
+            {
+                // Separate cooldown key & skip tripping circuit breaker on HTTP 404 (missing TAG_MODEL)
+                capability: 'tag',
+                shouldTripCircuitBreaker: (err) => err?.status !== 404
             }
-        }, PRIORITY.MEDIUM);
+        );
 
         if (tags && tags.length > 0) {
+            _tagStats.llmSuccess += 1;
             return asJson ? JSON.stringify(tags) : tags;
         }
+        return fallback('empty tag response', true);
     } catch (err) {
-        // Expected when running without local Ollama (e.g. Polygres Cloud or standalone)
+        return fallback(formatErrorMessage(err), true);
     }
-
-    // Heuristic fallback: extract technical keywords/identifiers when no LLM is running
-    const fallbackTags = extractHeuristicTags(text, 5);
-    if (fallbackTags.length > 0) {
-        const finalTags = lowercase ? fallbackTags.map(t => t.toLowerCase()) : fallbackTags;
-        return asJson ? JSON.stringify(finalTags) : finalTags;
-    }
-
-    return null;
 }

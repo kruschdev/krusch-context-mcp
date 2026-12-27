@@ -1,11 +1,10 @@
-import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadWorkspaceEnv, importToolkitModule } from '../src/text-utils.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.resolve(__dirname, '..', '.env'), quiet: true });
+loadWorkspaceEnv(path.resolve(__dirname, '..'));
 
 const require = createRequire(import.meta.url);
 
@@ -19,16 +18,8 @@ try {
 
 let createPgPool = null;
 if (canResolvePg) {
-    try {
-        const siblingPgUrl = new URL('../../../lib/pg.js', import.meta.url);
-        if (fs.existsSync(siblingPgUrl)) {
-            ({ createPgPool } = await import(siblingPgUrl.href));
-        } else {
-            ({ createPgPool } = await import('@krusch/toolkit/pg'));
-        }
-    } catch {
-        createPgPool = null;
-    }
+    const pgToolkit = await importToolkitModule('@krusch/toolkit/pg', '../../../lib/pg.js', import.meta.url);
+    createPgPool = typeof pgToolkit?.createPgPool === 'function' ? pgToolkit.createPgPool : null;
 }
 
 export function resolvePoolConfig(env = process.env) {
@@ -116,6 +107,16 @@ export const pool = new Proxy({}, {
         return value;
     }
 });
+
+export async function endPoolIfInitialized() {
+    if (!_pool) {
+        return false;
+    }
+    const active = _pool;
+    _pool = null;
+    await active.end();
+    return true;
+}
 
 export const query = (text, params) => pool.query(text, params);
 export default pool;

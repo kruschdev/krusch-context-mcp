@@ -53,7 +53,42 @@ function resolveGitDir(gitRoot) {
 }
 
 /**
- * Automatically detects the active project name from environment, package.json, or git root.
+ * Reads `[extensions] objectFormat` from the git repository config (handling worktree commondir).
+ * @param {string} gitDir
+ * @returns {string|null}
+ */
+function readGitObjectFormat(gitDir) {
+  try {
+    let configDir = gitDir;
+    const commondirPath = path.join(gitDir, 'commondir');
+    if (fs.existsSync(commondirPath)) {
+      const commonRel = fs.readFileSync(commondirPath, 'utf8').trim();
+      if (commonRel) {
+        configDir = path.resolve(gitDir, commonRel);
+      }
+    }
+    const configPath = path.join(configDir, 'config');
+    if (!fs.existsSync(configPath)) return null;
+    const raw = fs.readFileSync(configPath, 'utf8');
+    let inExtensions = false;
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+      if (trimmed.startsWith('[')) {
+        inExtensions = /^\[extensions\]$/i.test(trimmed);
+        continue;
+      }
+      if (inExtensions) {
+        const match = trimmed.match(/^objectformat\s*=\s*(\S+)/i);
+        if (match) return match[1].toLowerCase();
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+/**
+ * Automatically detects the active project name from environment, git-root package.json, or git root.
  * @param {string} [cwd=process.cwd()]
  * @returns {string|null} Detected project name
  */
@@ -65,25 +100,27 @@ export function detectCurrentProject(cwd = process.cwd()) {
     return process.env.KRUSCH_PROJECT.trim();
   }
 
-  // 1. Try package.json in cwd
+  // 1. Resolve git root first so subdirectories resolve identical project identity
+  const gitRoot = findGitRoot(cwd);
+
+  // 2. Try package.json at gitRoot (or cwd when outside a git repo)
   try {
-    const pkgPath = path.resolve(cwd, 'package.json');
+    const pkgPath = path.resolve(gitRoot || cwd, 'package.json');
     if (fs.existsSync(pkgPath)) {
       const raw = fs.readFileSync(pkgPath, 'utf8');
       const pkg = JSON.parse(raw);
-      if (pkg && pkg.name) {
-        return pkg.name.replace(/^@[^/]+\//, '');
+      if (pkg && typeof pkg.name === 'string' && pkg.name.trim()) {
+        return pkg.name.trim().replace(/^@[^/]+\//, '');
       }
     }
   } catch (_) {}
 
-  // 2. Try git top-level directory via pure-fs traversal
-  const gitRoot = findGitRoot(cwd);
+  // 3. Fallback to git top-level directory basename
   if (gitRoot) {
     return path.basename(gitRoot);
   }
 
-  // 3. Fallback to folder basename
+  // 4. Fallback to folder basename
   try {
     const base = path.basename(path.resolve(cwd));
     if (base && base !== '.' && base !== '/') {
@@ -97,56 +134,90 @@ export function detectCurrentProject(cwd = process.cwd()) {
 /**
  * Checks the git working tree for uncommitted or modified tracked files by inspecting
  * the binary .git/index header/entries directly via node:fs (zero shell / child_process calls).
+ * Supports Git index v2/v3 with SHA-1 object format; returns `{ isDirty: null, unknown: true }`
+ * on unsupported index versions/formats or `{ isDirty: null, unavailable: true }` when unreadable.
  * @param {string} [cwd=process.cwd()]
- * @returns {{isDirty: boolean, modifiedCount: number, message: string|null}}
+ * @returns {{isDirty: boolean|null, modifiedCount: number, message: string|null, unknown?: boolean, unavailable?: boolean}}
  */
 export function getWorktreeStatus(cwd = process.cwd()) {
   try {
     const gitRoot = findGitRoot(cwd);
     if (!gitRoot) {
-      return { isDirty: false, modifiedCount: 0, message: null };
+      return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
     }
     const gitDir = resolveGitDir(gitRoot);
     if (!gitDir) {
-      return { isDirty: false, modifiedCount: 0, message: null };
+      return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
+    }
+    const objectFormat = readGitObjectFormat(gitDir);
+    if (objectFormat && objectFormat !== 'sha1') {
+      return { isDirty: null, modifiedCount: 0, message: null, unknown: true };
     }
     const indexPath = path.join(gitDir, 'index');
     if (!fs.existsSync(indexPath)) {
-      return { isDirty: false, modifiedCount: 0, message: null };
+      return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
     }
 
     const buf = fs.readFileSync(indexPath);
     if (buf.length < 12 || buf.toString('ascii', 0, 4) !== 'DIRC') {
-      return { isDirty: false, modifiedCount: 0, message: null };
+      return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
     }
 
     const version = buf.readUInt32BE(4);
+    if (version !== 2 && version !== 3) {
+      return { isDirty: null, modifiedCount: 0, message: null, unknown: true };
+    }
     const entryCount = buf.readUInt32BE(8);
     let offset = 12;
     let count = 0;
 
-    for (let i = 0; i < entryCount && offset + 62 <= buf.length; i++) {
+    let i = 0;
+    for (; i < entryCount; i++) {
+      if (offset + 62 > buf.length) {
+        return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
+      }
       const entryStart = offset;
       const mtimeSec = buf.readUInt32BE(offset + 8);
+      const mtimeNsec = buf.readUInt32BE(offset + 12);
+      const mode = buf.readUInt32BE(offset + 24);
       const size = buf.readUInt32BE(offset + 36);
       const flags = buf.readUInt16BE(offset + 60);
-      const extended = version >= 3 && (flags & 0x4000) !== 0;
+      const extended = version === 3 && (flags & 0x4000) !== 0;
       const nameStart = offset + (extended ? 64 : 62);
+      if (nameStart >= buf.length) {
+        return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
+      }
       let nameEnd = nameStart;
       while (nameEnd < buf.length && buf[nameEnd] !== 0) {
         nameEnd++;
       }
-      const relPath = buf.toString('utf8', nameStart, nameEnd);
-      const fullPath = path.join(gitRoot, relPath);
-      try {
-        const fstat = fs.lstatSync(fullPath);
-        if (!fstat.isSymbolicLink()) {
-          if ((fstat.size >>> 0) !== size || Math.floor(fstat.mtimeMs / 1000) !== mtimeSec) {
+      if (nameEnd >= buf.length) {
+        return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
+      }
+      const fileType = mode & 0o170000;
+      // Skip gitlink (submodule) entries
+      if (fileType !== 0o160000) {
+        const isGitSymlink = fileType === 0o120000;
+        const relPath = buf.toString('utf8', nameStart, nameEnd);
+        const fullPath = path.join(gitRoot, relPath);
+        try {
+          const fstat = fs.lstatSync(fullPath, { bigint: true });
+          const isFsSymlink = fstat.isSymbolicLink();
+          if (isFsSymlink !== isGitSymlink) {
             count++;
+          } else {
+            const fsSize = Number(fstat.size & 0xffffffffn);
+            const fsMtimeSec = Number((fstat.mtimeNs / 1000000000n) & 0xffffffffn);
+            const fsMtimeNsec = Number(fstat.mtimeNs % 1000000000n);
+            const sizeDiff = fsSize !== size;
+            const mtimeDiff = fsMtimeSec !== mtimeSec || (mtimeNsec !== 0 && fsMtimeNsec !== mtimeNsec);
+            if (sizeDiff || mtimeDiff) {
+              count++;
+            }
           }
+        } catch (_) {
+          count++;
         }
-      } catch (_) {
-        count++;
       }
       const entryLen = (nameEnd - entryStart + 8) & ~7;
       offset = entryStart + entryLen;
@@ -162,6 +233,6 @@ export function getWorktreeStatus(cwd = process.cwd()) {
       message: `⚠️ ${count} uncommitted or modified file(s) in working tree.`
     };
   } catch (_) {
-    return { isDirty: false, modifiedCount: 0, message: null };
+    return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
   }
 }

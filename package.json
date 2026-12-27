@@ -8,7 +8,7 @@
     "krusch-context-mcp": "bin/cli.js"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.13.0 || >=23.4.0"
   },
   "publishConfig": {
     "access": "public"
@@ -34,7 +34,7 @@
     "start": "node bin/cli.js",
     "init": "node bin/cli.js init",
     "health": "node bin/cli.js health",
-    "test": "node --test tests/*.test.js",
+    "test": "MOCK_EMBEDDINGS=1 node --test --test-timeout=20000 tests/*.test.js",
     "docs:generate": "node scripts/generate_docs.js",
     "docs:social-card": "node scripts/generate_social_preview.js",
     "docs:promo-video": "node scripts/generate_promo_video.js",

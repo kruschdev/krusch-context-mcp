@@ -15,11 +15,15 @@ import {
     getProjectDb,
     cosineSimilarity as engineCosineSimilarity,
     getParsedEmbedding,
+    ensureCanonicalSqliteSchema,
+    resolveSqlitePathOverride,
+    resolveFallbackAgentDir,
     isHydraEnabled,
     getHydraClient,
     pushHydraProjectMemory,
     queryHydraProjectContext
 } from './sqlite-engine.js';
+import { importToolkitModule } from './text-utils.js';
 
 export {
     isHydraEnabled,
@@ -28,17 +32,8 @@ export {
     queryHydraProjectContext
 };
 
-let openSqliteDb = null;
-try {
-    const siblingSqliteUrl = new URL('../../../lib/sqlite.js', import.meta.url);
-    if (fs.existsSync(siblingSqliteUrl)) {
-        ({ openSqliteDb } = await import(siblingSqliteUrl.href));
-    } else {
-        ({ openSqliteDb } = await import('@krusch/toolkit/sqlite'));
-    }
-} catch {
-    openSqliteDb = null;
-}
+const sqliteToolkit = await importToolkitModule('@krusch/toolkit/sqlite', '../../../lib/sqlite.js', import.meta.url);
+const openSqliteDb = typeof sqliteToolkit?.openSqliteDb === 'function' ? sqliteToolkit.openSqliteDb : null;
 
 function openAdapterSqlite(dbPath) {
     if (typeof openSqliteDb === 'function') {
@@ -63,7 +58,19 @@ function openAdapterSqlite(dbPath) {
 
 let activeStorageMode = null; // 'sqlite' | 'postgres'
 
-let sqliteInstance = null;
+const sqliteInstances = new Map();
+
+function isAdapterReadOnlyOrPermError(err) {
+    if (!err || typeof err !== 'object') return false;
+    const code = typeof err.code === 'string' ? err.code.trim().toUpperCase() : '';
+    if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM' || code === 'SQLITE_READONLY' || code.startsWith('SQLITE_READONLY_')) {
+        return true;
+    }
+    const primaryErrcode = Number.isInteger(err.errcode) ? err.errcode & 0xff : null;
+    if (primaryErrcode === 3 || primaryErrcode === 8) return true;
+    const msg = `${err.message || ''} ${err.errstr || ''}`;
+    return /\b(read[- ]?only|permission denied|EACCES|EROFS)\b/i.test(msg);
+}
 
 export function getStorageMode() {
     if (activeStorageMode) return activeStorageMode;
@@ -87,85 +94,78 @@ export function setStorageMode(mode) {
 }
 
 /**
- * Resolves or creates the local SQLite database in the active workspace's .agent directory.
+ * Resolves or creates the local SQLite database for the given workspace directory,
+ * honoring `SQLITE_PATH` when set and caching handles keyed by resolved database path.
  * @param {string} [workspaceDir]
  * @returns {NodeSqliteDriver}
  */
 export function getSqliteDb(workspaceDir = process.cwd()) {
-    if (sqliteInstance) return sqliteInstance;
+    const resolvedWorkspace = path.resolve(workspaceDir);
+    const overridePath = resolveSqlitePathOverride();
+    let dbPath = overridePath;
 
-    // Search upwards for .git or use workspaceDir
-    let current = path.resolve(workspaceDir);
-    let targetAgentDir = null;
+    if (!dbPath) {
+        // Search upwards for .git or .agent; fall back to workspaceDir itself (not process.cwd()).
+        let current = resolvedWorkspace;
+        let targetAgentDir = null;
 
-    while (current !== path.dirname(current)) {
-        if (fs.existsSync(path.join(current, '.git')) || fs.existsSync(path.join(current, '.agent'))) {
-            targetAgentDir = path.join(current, '.agent');
-            break;
+        while (current !== path.dirname(current)) {
+            if (fs.existsSync(path.join(current, '.git')) || fs.existsSync(path.join(current, '.agent'))) {
+                targetAgentDir = path.join(current, '.agent');
+                break;
+            }
+            current = path.dirname(current);
         }
-        current = path.dirname(current);
+
+        if (!targetAgentDir) {
+            targetAgentDir = path.join(resolvedWorkspace, '.agent');
+        }
+        dbPath = path.join(targetAgentDir, 'context.db');
     }
 
-    if (!targetAgentDir) {
-        targetAgentDir = path.join(process.cwd(), '.agent');
+    if (sqliteInstances.has(dbPath)) {
+        return sqliteInstances.get(dbPath);
     }
 
-    if (!fs.existsSync(targetAgentDir)) {
-        fs.mkdirSync(targetAgentDir, { recursive: true });
+    let agentDir = path.dirname(dbPath);
+    let db = null;
+    try {
+        if (!fs.existsSync(agentDir)) {
+            fs.mkdirSync(agentDir, { recursive: true });
+        }
+        db = openAdapterSqlite(dbPath);
+    } catch (openErr) {
+        if (overridePath || !isAdapterReadOnlyOrPermError(openErr)) {
+            throw openErr;
+        }
+        const fallbackAgentDir = resolveFallbackAgentDir(path.basename(resolvedWorkspace));
+        const fallbackDbPath = path.join(fallbackAgentDir, 'context.db');
+        if (fallbackDbPath === dbPath) {
+            throw openErr;
+        }
+        if (sqliteInstances.has(fallbackDbPath)) {
+            return sqliteInstances.get(fallbackDbPath);
+        }
+        try {
+            if (!fs.existsSync(fallbackAgentDir)) {
+                fs.mkdirSync(fallbackAgentDir, { recursive: true });
+            }
+            db = openAdapterSqlite(fallbackDbPath);
+            agentDir = fallbackAgentDir;
+            dbPath = fallbackDbPath;
+        } catch {
+            throw openErr;
+        }
     }
 
-    const dbPath = path.join(targetAgentDir, 'context.db');
-    const db = openAdapterSqlite(dbPath);
+    try {
+        ensureCanonicalSqliteSchema(db);
+    } catch (schemaErr) {
+        try { db.close(); } catch {}
+        throw schemaErr;
+    }
 
-    // Initialize unified schema matching sqlite-engine.js
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS ide_agent_memory (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project TEXT,
-            category TEXT NOT NULL,
-            content TEXT NOT NULL,
-            tags TEXT,
-            embedding TEXT,
-            embedding_blob BLOB,
-            status TEXT DEFAULT 'ACTIVE',
-            supersedes_id INTEGER,
-            superseded_by INTEGER,
-            invalidated_reason TEXT,
-            provenance TEXT,
-            valid_until DATETIME,
-            pg_id INTEGER,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE TABLE IF NOT EXISTS ide_agent_nuggets (
-            key TEXT PRIMARY KEY,
-            project TEXT,
-            value TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            embedding TEXT,
-            pg_synced BOOLEAN DEFAULT 0,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_nuggets_key ON ide_agent_nuggets(key);
-
-        CREATE TABLE IF NOT EXISTS auditor_feedback (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project TEXT,
-            rule_id TEXT NOT NULL,
-            feedback TEXT NOT NULL,
-            weight REAL DEFAULT 1.0,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_memory_status_cat ON ide_agent_memory(status, category);
-        CREATE INDEX IF NOT EXISTS idx_memory_created_at ON ide_agent_memory(created_at DESC, id DESC);
-        CREATE INDEX IF NOT EXISTS idx_feedback_project_rule ON auditor_feedback(project, rule_id);
-    `);
-
-    sqliteInstance = db;
+    sqliteInstances.set(dbPath, db);
     return db;
 }
 
@@ -237,11 +237,11 @@ export async function checkNearDuplicateMemory({ project, category, embedding, t
 }
 
 /**
- * Safely closes active SQLite singleton database if open.
+ * Safely closes all cached SQLite adapter databases if open.
  */
 export function closeSqliteDb() {
-    if (sqliteInstance) {
-        try { sqliteInstance.close(); } catch (_) {}
-        sqliteInstance = null;
+    for (const [, instance] of sqliteInstances.entries()) {
+        try { instance.close(); } catch (_) {}
     }
+    sqliteInstances.clear();
 }

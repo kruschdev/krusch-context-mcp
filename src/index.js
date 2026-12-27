@@ -11,14 +11,14 @@
  *   5. health - operational status and 30-day TTL decay review
  */
 
-import dotenv from 'dotenv';
-import { existsSync, realpathSync } from 'fs';
+import { realpathSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { loadWorkspaceEnv, importToolkitModule } from './text-utils.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-dotenv.config({ path: path.resolve(__dirname, '..', '.env'), quiet: true });
+loadWorkspaceEnv(path.resolve(__dirname, '..'));
 
 import { Server as McpServer } from "@modelcontextprotocol/sdk/server/index.js";
 import {
@@ -34,8 +34,6 @@ import {
   addMemory,
   searchMemory,
   listMemories,
-  deleteMemory,
-  updateMemory,
   consolidateMemories,
   compileProjectState,
   supersedeMemory,
@@ -45,27 +43,17 @@ import {
 } from './memory-engine.js';
 import { nuggetRemember, nuggetNudges, nuggetForget, nuggetList } from './nuggets-engine.js';
 import { handleProactiveNudge, recordNudgeFeedback } from './proactive-engine.js';
-import { getEmbedding, getEmbeddingProvider, getConfiguredEmbeddingDim } from './embedding-helper.js';
-import { pool } from '../db/pool.js';
+import { pool, endPoolIfInitialized } from '../db/pool.js';
 import { unifiedRetrieve } from './unified-retrieval.js';
-import { detectCurrentProject, getWorktreeStatus } from './project-helper.js';
-import { getStorageMode, setStorageMode, getSqliteDb, closeSqliteDb } from './storage-adapter.js';
+import { getStorageMode, setStorageMode, closeSqliteDb } from './storage-adapter.js';
 import { getProjectDb, closeAllDatabases } from './sqlite-engine.js';
 
-const toolkitMcpUrl = new URL('../../../lib/mcp-server.js', import.meta.url);
-
 async function loadMcpToolkit() {
-  try {
-    if (existsSync(toolkitMcpUrl)) {
-      return await import(toolkitMcpUrl.href);
-    }
-  } catch {
-    // Fall through when sibling lib/ exists without transitive dependencies installed
+  const loaded = await importToolkitModule('@krusch/toolkit/mcp', '../../../lib/mcp-server.js', import.meta.url);
+  if (loaded) {
+    return loaded;
   }
-  try {
-    return await import('@krusch/toolkit/mcp');
-  } catch {
-    const fallbackToolkit = {
+  const fallbackToolkit = {
       defineMcpTool({
         name,
         title,
@@ -200,7 +188,6 @@ async function loadMcpToolkit() {
       },
     };
     return fallbackToolkit;
-  }
 }
 
 const { defineMcpTool, registerMcpHandlers, createMcpServer } = await loadMcpToolkit();
@@ -240,7 +227,7 @@ export const CORE_TOOLS = new Set([
 const RAW_CORE_TOOL_DEFINITIONS = [
   {
     name: "krusch_context_retrieve",
-    description: "Retrieve active memories, steering rules, and project state within a token budget.",
+    description: "Retrieve active memories, rules, and state within a token budget.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -250,19 +237,19 @@ const RAW_CORE_TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Search query or \"*\"" },
-        mode: { type: "string", enum: ['hybrid', 'memory', 'state'], default: 'hybrid', description: "Retrieval mode" },
-        category: { type: "string", enum: ['decision', 'bug', 'invariant', 'lesson', 'blocker'], description: "Category filter" },
-        limit_tokens: { type: "number", default: 4000, description: "Max tokens to return" },
-        include_state: { type: "boolean", default: false, description: "Prepend compiled project state briefing" },
-        project: { type: "string", description: "Target project (auto-detected)" }
+        query: { type: "string", description: "Search or \"*\"" },
+        mode: { type: "string", enum: ['hybrid', 'memory', 'state'], default: 'hybrid' },
+        category: { type: "string", enum: ['decision', 'bug', 'invariant', 'lesson', 'blocker'] },
+        limit_tokens: { type: "number", default: 4000, description: "Max tokens" },
+        include_state: { type: "boolean", default: false, description: "Include state" },
+        project: { type: "string", description: "Project" }
       },
       required: ["query"]
     }
   },
   {
     name: "krusch_context_remember",
-    description: "Store an episodic memory or steering nugget with near-duplicate detection and provenance.",
+    description: "Store memory or nugget with dedup check and provenance.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -272,38 +259,37 @@ const RAW_CORE_TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        content: { type: "string", description: "Fact, decision, bug, lesson, or invariant" },
-        category: { type: "string", enum: ['decision', 'bug', 'invariant', 'lesson', 'blocker'], default: 'lesson', description: "Closed category" },
-        key: { type: "string", description: "Key for persistent steering nugget" },
+        content: { type: "string", description: "Memory text" },
+        category: { type: "string", enum: ['decision', 'bug', 'invariant', 'lesson', 'blocker'], default: 'lesson' },
+        key: { type: "string", description: "Nugget key" },
         provenance: {
           type: "object",
           properties: {
             file: { type: "string" },
             commit: { type: "string" },
             pr: { type: "string" },
-            locator: { type: "string", description: "Section or page locator" },
-            quoted_sentence: { type: "string", description: "Verbatim line for drift check" },
+            locator: { type: "string" },
+            quoted_sentence: { type: "string" },
             start_line: { type: "number" },
             end_line: { type: "number" },
             anchor_hash: { type: "string" },
             author: { type: "string", enum: ['human', 'agent'], default: 'agent' },
-            host_node: { type: "string", description: "Host node (auto-detected)" },
-            client: { type: "string", description: "MCP client (auto-detected)" },
-            model: { type: "string", description: "AI model ID" },
+            host_node: { type: "string" },
+            client: { type: "string" },
+            model: { type: "string" },
             confidence: { type: "number", default: 1.0 }
-          },
-          description: "Source span and attribution metadata"
+          }
         },
-        tags: { type: "array", items: { type: "string" }, description: "Tags" },
-        force: { type: "boolean", default: false, description: "Bypass near-duplicate warning" },
-        project: { type: "string", description: "Target project" }
+        tags: { type: "array", items: { type: "string" } },
+        force: { type: "boolean", default: false, description: "Skip dedup" },
+        project: { type: "string", description: "Project" }
       },
       required: ["content"]
     }
   },
   {
     name: "krusch_context_revise",
-    description: "Supersede stale memories with lineage, invalidate obsolete rules with a reason, or forget a nugget.",
+    description: "Supersede/invalidate a memory or forget a nugget.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -313,21 +299,21 @@ const RAW_CORE_TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ['supersede', 'invalidate', 'forget_nugget'], description: "Revision action" },
-        target_id: { type: "number", description: "Memory ID (supersede/invalidate)" },
-        reason: { type: "string", description: "Required reason (invalidate)" },
-        content: { type: "string", description: "Replacement content (supersede)" },
-        key: { type: "string", description: "Nugget key (forget_nugget)" },
-        category: { type: "string", enum: ['decision', 'bug', 'invariant', 'lesson', 'blocker'], description: "Updated category" },
-        provenance: { type: "object", description: "Provenance metadata" },
-        project: { type: "string", description: "Target project" }
+        action: { type: "string", enum: ['supersede', 'invalidate', 'forget_nugget'] },
+        target_id: { type: "number", description: "Memory ID" },
+        reason: { type: "string", description: "Reason" },
+        content: { type: "string", description: "New content" },
+        key: { type: "string", description: "Nugget key" },
+        category: { type: "string", enum: ['decision', 'bug', 'invariant', 'lesson', 'blocker'] },
+        provenance: { type: "object" },
+        project: { type: "string", description: "Project" }
       },
       required: ["action"]
     }
   },
   {
     name: "krusch_context_nudge",
-    description: "Audit a code snippet or diff against active invariants, or submit rule feedback.",
+    description: "Audit code/diff against invariants or record feedback.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -337,20 +323,20 @@ const RAW_CORE_TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ['audit', 'feedback'], default: 'audit', description: "Audit or feedback" },
-        code: { type: "string", description: "Code or diff to audit" },
-        file_path: { type: "string", description: "Target file path" },
-        trigger: { type: "string", enum: ['pre_commit', 'pre_edit', 'manual'], default: 'manual', description: "Trigger point" },
-        hook: { type: "string", enum: ['pre_commit', 'pre_edit', 'manual'], description: "Alias for trigger" },
-        rule_id: { type: "string", description: "Rule/memory ID (feedback)" },
-        feedback: { type: "string", enum: ['helpful', 'unhelpful', 'false_positive'], description: "Feedback rating" },
-        project: { type: "string", description: "Target project" }
+        action: { type: "string", enum: ['audit', 'feedback'], default: 'audit' },
+        code: { type: "string", description: "Code or diff" },
+        file_path: { type: "string" },
+        trigger: { type: "string", enum: ['pre_commit', 'pre_edit', 'manual'], default: 'manual' },
+        hook: { type: "string", enum: ['pre_commit', 'pre_edit', 'manual'], description: "Trigger alias" },
+        rule_id: { type: "string" },
+        feedback: { type: "string", enum: ['helpful', 'unhelpful', 'false_positive'] },
+        project: { type: "string", description: "Project" }
       }
     }
   },
   {
     name: "krusch_context_health",
-    description: "Report storage mode, memory counts by category, span drift, and 30-day decay review.",
+    description: "Report storage mode, counts, drift, and decay review.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -360,7 +346,7 @@ const RAW_CORE_TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        project: { type: "string", description: "Target project" }
+        project: { type: "string", description: "Project" }
       }
     }
   }
@@ -376,15 +362,18 @@ export const CORE_PROMPTS = [
     arguments: [
       { name: "project", description: "Target project context", required: false }
     ],
-    generateMessages: (args) => [
-      {
-        role: "user",
-        content: {
-          type: "text",
-          text: `Starting session for project '${args.project || "detected"}'. Call krusch_context_retrieve with mode='state' (or krusch_context_compile_state) to load active decisions, invariants, and recent lessons.`
+    generateMessages: (args = {}) => {
+      const projArg = args.project ? `, project: ${JSON.stringify(args.project)}` : '';
+      return [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `Starting session for project '${args.project || "detected"}'. Call krusch_context_retrieve with { query: "*", include_state: true${projArg} } to load active decisions, invariants, and recent lessons.`
+          }
         }
-      }
-    ]
+      ];
+    }
   },
   {
     name: "pre_commit",
@@ -392,15 +381,19 @@ export const CORE_PROMPTS = [
     arguments: [
       { name: "project", description: "Target project context", required: false }
     ],
-    generateMessages: (args) => [
-      {
-        role: "user",
-        content: {
-          type: "text",
-          text: `Reviewing staged changes. Call krusch_context_nudge (or krusch_context_nugget_nudges) with hook='pre-commit' to verify all active invariants and blockers are respected.`
+    generateMessages: (args = {}) => {
+      const projClause = args.project ? ` for project '${args.project}'` : '';
+      const projArg = args.project ? `, project: ${JSON.stringify(args.project)}` : '';
+      return [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `Reviewing staged changes${projClause}. Call krusch_context_nudge with { trigger: "pre_commit"${projArg}, code: "<staged diff>" } to verify all active invariants and blockers are respected.`
+          }
         }
-      }
-    ]
+      ];
+    }
   }
 ];
 
@@ -427,26 +420,164 @@ server.setRequestHandler(GetPromptRequestSchema, async (request) => {
   };
 });
 
+const VALID_RETRIEVE_MODES = new Set(['hybrid', 'memory', 'state']);
+const VALID_REVISE_ACTIONS = new Set(['supersede', 'invalidate', 'forget_nugget']);
+const VALID_NUDGE_ACTIONS = new Set(['audit', 'feedback']);
+const VALID_NUDGE_TRIGGERS = new Set(['pre_commit', 'pre_edit', 'manual']);
+const VALID_LEGACY_NUDGE_TRIGGERS = new Set(['pre_commit', 'pre_edit', 'manual', 'every_turn']);
+const VALID_FEEDBACK_VALUES = new Set(['helpful', 'unhelpful', 'false_positive']);
+const GOVERNANCE_BOOLEAN_KEYS = [
+  'require_anchored', 'requireAnchored',
+  'exclude_drifted', 'excludeDrifted',
+  'lock_corpus_index', 'lockCorpusIndex',
+  'include_nuggets', 'includeNuggets',
+  'allow_remote_hydra', 'allowRemoteHydra',
+  'active'
+];
+const FORBIDDEN_ARG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasOwn(obj, key) {
+  return Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function stripInternalArgs(raw) {
+  if (!isPlainObject(raw)) return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (k.startsWith('_') || FORBIDDEN_ARG_KEYS.has(k)) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+function assertBooleanArg(val, fieldName) {
+  if (typeof val !== 'boolean') {
+    throw new McpError(ErrorCode.InvalidParams, `Invalid '${fieldName}': expected boolean.`);
+  }
+}
+
+function assertEnumArg(val, allowedSet, fieldName) {
+  if (typeof val !== 'string' || !allowedSet.has(val)) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `Invalid '${fieldName}': '${typeof val === 'string' ? val : typeof val}'. Permitted: ${[...allowedSet].join(', ')}.`
+    );
+  }
+}
+
+function assertPositiveSafeIntArg(val, fieldName) {
+  if (typeof val !== 'number' || !Number.isSafeInteger(val) || val <= 0) {
+    throw new McpError(ErrorCode.InvalidParams, `Invalid '${fieldName}': expected a positive safe integer.`);
+  }
+}
+
+function validateGovernanceArg(gov) {
+  if (gov === undefined || gov === null) return;
+  if (!isPlainObject(gov)) {
+    throw new McpError(ErrorCode.InvalidParams, `Invalid 'governance': expected a plain object.`);
+  }
+  for (const boolKey of GOVERNANCE_BOOLEAN_KEYS) {
+    if (hasOwn(gov, boolKey) && gov[boolKey] !== undefined) {
+      assertBooleanArg(gov[boolKey], `governance.${boolKey}`);
+    }
+  }
+  for (const hashKey of ['expected_manifest_hash', 'expectedManifestHash']) {
+    if (hasOwn(gov, hashKey) && gov[hashKey] !== undefined && gov[hashKey] !== null) {
+      if (typeof gov[hashKey] !== 'string') {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid 'governance.${hashKey}': expected a string.`);
+      }
+    }
+  }
+}
+
+function validateCommonOptionalArgs(args) {
+  if (hasOwn(args, 'project') && args.project !== undefined && args.project !== null && typeof args.project !== 'string') {
+    throw new McpError(ErrorCode.InvalidParams, `Invalid 'project': expected a string.`);
+  }
+  if (hasOwn(args, 'provenance') && args.provenance !== undefined && args.provenance !== null) {
+    if (!isPlainObject(args.provenance)) {
+      throw new McpError(ErrorCode.InvalidParams, `Invalid 'provenance': expected a plain object.`);
+    }
+  }
+  if (hasOwn(args, 'category') && args.category !== undefined) {
+    assertEnumArg(args.category, CLOSED_CATEGORIES, 'category');
+  }
+}
+
+function validateRememberArgs(args, { allowValueAlias = false } = {}) {
+  validateCommonOptionalArgs(args);
+  if (hasOwn(args, 'key')) {
+    if (typeof args.key !== 'string' || args.key.trim().length === 0) {
+      throw new McpError(ErrorCode.InvalidParams, `Invalid 'key': must be a non-empty string.`);
+    }
+  }
+  if (hasOwn(args, 'force') && args.force !== undefined) {
+    assertBooleanArg(args.force, 'force');
+  }
+  if (hasOwn(args, 'tags') && args.tags !== undefined && args.tags !== null) {
+    if (!Array.isArray(args.tags) || args.tags.some((t) => typeof t !== 'string')) {
+      throw new McpError(ErrorCode.InvalidParams, `Invalid 'tags': expected an array of strings.`);
+    }
+  }
+  if (hasOwn(args, 'key') && allowValueAlias) {
+    const val = args.content ?? args.value;
+    if (typeof val !== 'string' || val.trim().length === 0) {
+      throw new McpError(ErrorCode.InvalidParams, `Invalid 'content': must be a non-empty string.`);
+    }
+  } else if (hasOwn(args, 'content') && args.content !== undefined && typeof args.content !== 'string') {
+    throw new McpError(ErrorCode.InvalidParams, `Invalid 'content': expected a string.`);
+  }
+}
+
 // MCP Tool Execution Dispatcher
 export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
-  const safeRawArgs = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+  const safeRawArgs = stripInternalArgs(rawArgs);
   const connectedClient = server.getClientVersion?.()?.name || null;
-  const args = (connectedClient && !safeRawArgs?.provenance?.client)
-    ? { ...safeRawArgs, provenance: { ...(safeRawArgs.provenance || {}), client: connectedClient } }
-    : safeRawArgs;
+  const rawProv = isPlainObject(safeRawArgs.provenance) ? stripInternalArgs(safeRawArgs.provenance) : safeRawArgs.provenance;
+  const args = (connectedClient && isPlainObject(rawProv) && !rawProv.client)
+    ? { ...safeRawArgs, provenance: { ...rawProv, client: connectedClient } }
+    : (connectedClient && !hasOwn(safeRawArgs, 'provenance'))
+      ? { ...safeRawArgs, provenance: { client: connectedClient } }
+      : { ...safeRawArgs, ...(hasOwn(safeRawArgs, 'provenance') ? { provenance: rawProv } : {}) };
 
   try {
     // 1. krusch_context_retrieve (alias: retrieve)
     if (name === "krusch_context_retrieve" || name === "retrieve") {
+      validateCommonOptionalArgs(args);
+      if (hasOwn(args, 'query') && args.query !== undefined && typeof args.query !== 'string') {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid 'query': expected a string.`);
+      }
+      if (hasOwn(args, 'mode') && args.mode !== undefined) {
+        assertEnumArg(args.mode, VALID_RETRIEVE_MODES, 'mode');
+      }
+      if (hasOwn(args, 'limit_tokens') && args.limit_tokens !== undefined) {
+        if (typeof args.limit_tokens !== 'number' || !Number.isFinite(args.limit_tokens) || args.limit_tokens <= 0) {
+          throw new McpError(ErrorCode.InvalidParams, `Invalid 'limit_tokens': expected a positive finite number.`);
+        }
+      }
+      if (hasOwn(args, 'include_state') && args.include_state !== undefined) {
+        assertBooleanArg(args.include_state, 'include_state');
+      }
+      if (hasOwn(args, 'include_superseded') && args.include_superseded !== undefined) {
+        assertBooleanArg(args.include_superseded, 'include_superseded');
+      }
+      if (hasOwn(args, 'governance')) {
+        validateGovernanceArg(args.governance);
+      }
       return await unifiedRetrieve(args);
     }
 
     // 2. krusch_context_remember (alias: remember, add_memory, nugget_remember)
     if (name === "krusch_context_remember" || name === "remember") {
-      if (args.key) {
+      validateRememberArgs(args, { allowValueAlias: true });
+      if (hasOwn(args, 'key')) {
         return await nuggetRemember({
           key: args.key,
-          value: args.content || args.value,
+          value: args.content ?? args.value,
           kind: 'project',
           active_project: args.project
         });
@@ -454,25 +585,36 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
       return await addMemory(args);
     }
     if (name === "krusch_context_add_memory" || name === "krusch_context_write_state") {
+      validateRememberArgs(args);
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: '${name}' is deprecated in v1.8.0. Use 'krusch_context_remember({ content, category })' instead.`);
       return await addMemory(args);
     }
     if (name === "krusch_context_nugget_remember") {
+      validateCommonOptionalArgs(args);
+      if (!hasOwn(args, 'key') || typeof args.key !== 'string' || args.key.trim().length === 0) {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid 'key': must be a non-empty string.`);
+      }
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_nugget_remember' is deprecated in v1.8.0. Use 'krusch_context_remember({ key, content })' instead.`);
       return await nuggetRemember({
         key: args.key,
-        value: args.value || args.content,
+        value: args.value ?? args.content,
         kind: 'project',
-        active_project: args.project || args.active_project
+        active_project: args.project ?? args.active_project
       });
     }
 
     // 3. krusch_context_revise (alias: revise, supersede_memory, invalidate_memory, nugget_forget)
     if (name === "krusch_context_revise" || name === "revise") {
+      validateCommonOptionalArgs(args);
       const { action } = args;
+      if (typeof action !== 'string' || !VALID_REVISE_ACTIONS.has(action)) {
+        throw new McpError(ErrorCode.InvalidParams, `Unknown revise action: '${action}'. Permitted: supersede, invalidate, forget_nugget`);
+      }
+      const targetId = args.target_id ?? args.id;
       if (action === 'supersede') {
+        assertPositiveSafeIntArg(targetId, 'target_id');
         return await supersedeMemory({
-          id: args.target_id || args.id,
+          id: targetId,
           category: args.category,
           content: args.content,
           project: args.project,
@@ -480,73 +622,138 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
         });
       }
       if (action === 'invalidate') {
+        assertPositiveSafeIntArg(targetId, 'target_id');
         return await invalidateMemory({
-          id: args.target_id || args.id,
+          id: targetId,
           reason: args.reason,
           project: args.project
         });
       }
       if (action === 'forget_nugget') {
+        if (typeof args.key !== 'string' || args.key.trim().length === 0) {
+          throw new McpError(ErrorCode.InvalidParams, `Invalid 'key': must be a non-empty string.`);
+        }
         return await nuggetForget({ key: args.key, project: args.project });
       }
-      throw new McpError(ErrorCode.InvalidParams, `Unknown revise action: '${action}'. Permitted: supersede, invalidate, forget_nugget`);
     }
 
     // Legacy revise aliases
     if (name === "krusch_context_supersede_memory") {
+      validateCommonOptionalArgs(args);
+      const targetId = args.target_id ?? args.id;
+      assertPositiveSafeIntArg(targetId, 'target_id');
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_supersede_memory' is deprecated in v1.8.0. Use 'krusch_context_revise({ action: "supersede", target_id, content })' instead.`);
-      return await supersedeMemory(args);
+      return await supersedeMemory({ ...args, id: targetId });
     }
     if (name === "krusch_context_invalidate_memory") {
+      validateCommonOptionalArgs(args);
+      const targetId = args.target_id ?? args.id;
+      assertPositiveSafeIntArg(targetId, 'target_id');
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_invalidate_memory' is deprecated in v1.8.0. Use 'krusch_context_revise({ action: "invalidate", target_id, reason })' instead.`);
-      return await invalidateMemory(args);
+      return await invalidateMemory({ ...args, id: targetId });
     }
     if (name === "krusch_context_nugget_forget") {
+      validateCommonOptionalArgs(args);
+      if (typeof args.key !== 'string' || args.key.trim().length === 0) {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid 'key': must be a non-empty string.`);
+      }
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_nugget_forget' is deprecated in v1.8.0. Use 'krusch_context_revise({ action: "forget_nugget", key })' instead.`);
       return await nuggetForget(args);
     }
 
     // 4. krusch_context_nudge (alias: nudge, proactive_nudge, nugget_nudges, nudge_feedback)
     if (name === "krusch_context_nudge" || name === "nudge") {
-      return await handleProactiveNudge(args);
+      validateCommonOptionalArgs(args);
+      if (hasOwn(args, 'action') && args.action !== undefined) {
+        assertEnumArg(args.action, VALID_NUDGE_ACTIONS, 'action');
+      }
+      if (hasOwn(args, 'trigger') && args.trigger !== undefined) {
+        assertEnumArg(args.trigger, VALID_NUDGE_TRIGGERS, 'trigger');
+      }
+      if (hasOwn(args, 'hook') && args.hook !== undefined) {
+        assertEnumArg(args.hook, VALID_NUDGE_TRIGGERS, 'hook');
+      }
+      if (hasOwn(args, 'feedback') && args.feedback !== undefined) {
+        assertEnumArg(args.feedback, VALID_FEEDBACK_VALUES, 'feedback');
+      }
+      if (args.action === 'feedback') {
+        assertEnumArg(args.feedback, VALID_FEEDBACK_VALUES, 'feedback');
+      }
+      const normalizedTrigger = args.trigger ?? args.hook;
+      return await handleProactiveNudge({
+        ...args,
+        ...(normalizedTrigger !== undefined ? { trigger: normalizedTrigger } : {})
+      });
     }
     if (name === "krusch_context_proactive_nudge") {
+      validateCommonOptionalArgs(args);
+      if (hasOwn(args, 'trigger') && args.trigger !== undefined) {
+        assertEnumArg(args.trigger, VALID_LEGACY_NUDGE_TRIGGERS, 'trigger');
+      }
+      if (hasOwn(args, 'hook') && args.hook !== undefined) {
+        assertEnumArg(args.hook, VALID_LEGACY_NUDGE_TRIGGERS, 'hook');
+      }
+      if (hasOwn(args, 'feedback') && args.feedback !== undefined) {
+        assertEnumArg(args.feedback, VALID_FEEDBACK_VALUES, 'feedback');
+      }
+      const normalizedTrigger = args.trigger ?? args.hook;
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_proactive_nudge' is deprecated in v1.8.0. Use 'krusch_context_nudge({ trigger: "pre_commit", code })' instead.`);
-      return await handleProactiveNudge(args);
+      return await handleProactiveNudge({
+        ...args,
+        ...(normalizedTrigger !== undefined ? { trigger: normalizedTrigger } : {})
+      });
     }
     if (name === "krusch_context_nudge_feedback") {
+      validateCommonOptionalArgs(args);
+      assertEnumArg(args.feedback, VALID_FEEDBACK_VALUES, 'feedback');
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_nudge_feedback' is deprecated in v1.8.0. Use 'krusch_context_nudge({ action: "feedback", rule_id, feedback })' instead.`);
       return await recordNudgeFeedback(args);
     }
     if (name === "krusch_context_nugget_nudges") {
+      validateCommonOptionalArgs(args);
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_nugget_nudges' is deprecated in v1.8.0. Use 'krusch_context_retrieve({ query, category: "invariant" })' instead.`);
       return await nuggetNudges(args);
     }
 
     // 5. krusch_context_health (alias: health, status, krusch_context_health_check)
     if (name === "krusch_context_health" || name === "health" || name === "status" || name === "krusch_context_health_check") {
+      validateCommonOptionalArgs(args);
       return await getHealthStats(args);
     }
 
     // Legacy retrieval & inspection aliases
     if (name === "krusch_context_search_memory") {
+      validateCommonOptionalArgs(args);
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_search_memory' is deprecated in v1.8.0. Use 'krusch_context_retrieve({ query, mode: "memory" })' instead.`);
       return await searchMemory(args);
     }
     if (name === "krusch_context_compile_state") {
+      validateCommonOptionalArgs(args);
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_compile_state' is deprecated in v1.8.0. Use 'krusch_context_retrieve({ query: "*", include_state: true })' instead.`);
       return await compileProjectState(args);
     }
     if (name === "krusch_context_list_memories") {
+      validateCommonOptionalArgs(args);
+      if (hasOwn(args, 'include_superseded') && args.include_superseded !== undefined) {
+        assertBooleanArg(args.include_superseded, 'include_superseded');
+      }
       return await listMemories(args);
     }
     if (name === "krusch_context_delete_memory") {
-      return await deleteMemory(args);
+      return {
+        isError: true,
+        content: [{
+          type: "text",
+          text: "[krusch-context] ❌ 'krusch_context_delete_memory' is disabled to preserve lineage and sync consistency. Use krusch_context_revise({ action: 'invalidate', target_id, reason }) instead."
+        }]
+      };
     }
     if (name === "krusch_context_consolidate") {
+      validateCommonOptionalArgs(args);
       return await consolidateMemories(args);
     }
     if (name === "krusch_context_nugget_list") {
+      validateCommonOptionalArgs(args);
       return await nuggetList(args);
     }
 
@@ -575,29 +782,53 @@ registerMcpHandlers(server, CORE_TOOL_DEFINITIONS, dispatchContextTool, {
 });
 
 let isShuttingDown = false;
-export async function shutdown() {
-  if (isShuttingDown) return;
+let shutdownPromise = null;
+let signalsRegistered = false;
+
+export async function shutdown(exitCode = 0) {
+  if (isShuttingDown) return shutdownPromise;
   isShuttingDown = true;
-  console.error('[krusch-context-mcp] Shutting down cleanly...');
-  try { closeAllDatabases(); } catch (_) {}
-  try { closeSqliteDb(); } catch (_) {}
-  try { await pool.end(); } catch (_) {}
-  process.exit(0);
+  shutdownPromise = (async () => {
+    console.error('[krusch-context-mcp] Shutting down cleanly...');
+    try {
+      let timer;
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(resolve, 3000);
+        timer.unref?.();
+      });
+      await Promise.race([
+        Promise.resolve().then(() => endPoolIfInitialized()),
+        timeoutPromise
+      ]);
+      clearTimeout(timer);
+    } catch (_) {}
+    try { closeAllDatabases(); } catch (_) {}
+    try { closeSqliteDb(); } catch (_) {}
+    const code = typeof exitCode === 'number' && Number.isInteger(exitCode) ? exitCode : 0;
+    process.exit(code);
+  })();
+  return shutdownPromise;
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
-process.on('uncaughtException', (err) => {
-  console.error('[krusch-context-mcp] Uncaught exception (server kept alive):', err?.stack || err?.message || err);
-});
-process.on('unhandledRejection', (reason) => {
-  console.error('[krusch-context-mcp] Unhandled rejection (server kept alive):', reason?.stack || reason?.message || reason);
-});
+function registerServerSignals() {
+  if (signalsRegistered) return;
+  signalsRegistered = true;
+  process.on('SIGINT', () => { shutdown(0); });
+  process.on('SIGTERM', () => { shutdown(0); });
+  process.on('uncaughtException', (err) => {
+    console.error('[krusch-context-mcp] Uncaught exception:', err?.stack || err?.message || err);
+    shutdown(1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error('[krusch-context-mcp] Unhandled rejection:', reason?.stack || reason?.message || reason);
+  });
+}
 
 export async function runServer() {
+  registerServerSignals();
   await verifyDatabase();
   process.stdin.on('end', () => {
-    shutdown().catch(() => process.exit(0));
+    shutdown(0).catch(() => process.exit(0));
   });
   await createMcpServer(
     'krusch-context-mcp',
