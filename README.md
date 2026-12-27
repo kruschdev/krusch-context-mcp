@@ -17,6 +17,7 @@
 [![Article: What Makes It Special](https://img.shields.io/badge/Article-What%20Makes%20It%20Special-cyan.svg)](https://krusch.dev/articles/what-makes-krusch-context-mcp-special)
 [![Docs: What Makes It Special](https://img.shields.io/badge/Docs-What%20Makes%20It%20Special-purple.svg)](docs/WHAT_MAKES_IT_SPECIAL.md)
 [![HOL Guard Catalog](https://img.shields.io/badge/HOL_Guard-Catalog_Listed-0B0F17?logo=shield&logoColor=00F5D4)](https://hol.org/guard/extension-studio?extension=mcp.krusch-context-mcp)
+[![M8ven Score](https://m8ven.ai/badge/mcp/kruschdev/krusch-context-mcp)](https://m8ven.ai/mcp/kruschdev/krusch-context-mcp?s=readme)
 [![Audited by AddonAudit](https://addonaudit.com/badges/dev-krusch-krusch-context-mcp.svg)](https://addonaudit.com/addon/dev-krusch-krusch-context-mcp/)
 
 > 📖 **Architecture & Benchmark Papers**: [**Beyond Flat Vector RAG: What Makes `krusch-context-mcp` Special**](https://krusch.dev/articles/what-makes-krusch-context-mcp-special) ([`docs/WHAT_MAKES_IT_SPECIAL.md`](docs/WHAT_MAKES_IT_SPECIAL.md)) · [**Paper #27: Return on Memory (`DolphinBench` & `LoCoMo`)**](https://krusch.dev/articles/return-on-memory-dolphinbench) ([**PDF**](https://krusch.dev/papers/return-on-memory-dolphinbench.pdf)) · [**Paper #26: Open-Weights Memory Ablations (`$0.00`)**](https://krusch.dev/articles/what-dolphinbench-taught-me-about-local-ai).

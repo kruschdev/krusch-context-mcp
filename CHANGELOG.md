@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.4] - 2026-12-27
+
+### Fixed & Hardened
+- **SQLite Lock Safety, Hermetic Tests & CLI/Embedding Resilience (Wave 1)**: Separated genuine corruption from transient `SQLITE_BUSY` errors via `isSqliteCorruptionError`, enforced `BEGIN IMMEDIATE` with nested savepoints (rejecting async/thenable transaction callbacks before invocation), fixed CWE-426 lookup/path hygiene, adopted `@krusch/toolkit/sqlite` `openSqliteDb` in `bin/cli.js` (with standalone `node:sqlite` fallback for `VACUUM INTO` migration), hardened `OllamaQueue` circuit breaking and URL redaction, and ensured offline hermetic tests via `MOCK_EMBEDDINGS=1`.
+- **Dual-Mode PostgreSQL / HydraDB Sync Parity & Guards (Wave 2)**: Added `db/migrate_v21_sync_parity.sql` (idempotently adding `updated_at`, `invalidated_reason`, `provenance`, `sync_uuid`, `idx_agent_memory_project_sync_uuid`, `idx_agent_memory_project_updated`, and per-project `idx_agent_nuggets_project_key` while dropping legacy global `ide_agent_nuggets_key_key`), persisted pull cursors in `ide_agent_sync_state`, tightened `INV-12` symlink/project confinement, and hardened `proactive-engine`, `git-alignment-guard`, and `lego-boilerplate-guard`.
+- **Retrieval Immutability, GovernRAG Scope & Epistemic Precision (Wave 3)**: Preserved `INV-V2-09A` `rawScore` immutability during calibration smoothing, pushed GovernRAG `snapshot_nugget_keys` allowlists into SQL before `LIMIT`, normalized `extractDialogueTurns` across lexical/rollup/bridge/epistemic/unified retrieval, tracked `allConflictedIds`, and tightened attribute grounding, unit-sum simplex projection, and metric swap conflict detection.
+- **Doc Parity, Wire Footprint & Post-Fix Delta Convergence (Wave 4 & Delta Audit)**: Reconciled docs and packaging hygiene (`0` zero-leak findings, `0` Lego boilerplate findings, `0` `uncaughtException` listeners on import, `3,826 B` compact wire schema), returned defensive `Float64Array` copies from `getParsedEmbedding`, wrapped `CLOSED_CATEGORIES` as a frozen read-only facade, shared `normalizeQuoteSpan` and `compileProjectState` `reserve_chars` across `unified-retrieval.js`, and restored the M8ven score badge in `README.md`.
+
 ## [2.0.3] - 2026-11-23
 
 ### Changed & Improved

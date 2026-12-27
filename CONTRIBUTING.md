@@ -1,6 +1,6 @@
 # Contributing to `krusch-context-mcp`
 
-Thank you for contributing! To preserve the boring reliability and ergonomic focus of this project, all contributions must respect the **v2.0.3 architectural boundaries**.
+Thank you for contributing! To preserve the boring reliability and ergonomic focus of this project, all contributions must respect the **v2.0.4 architectural boundaries**.
 
 ---
 

@@ -208,7 +208,7 @@ async function verifyDatabase() {
     await getProjectDb();
 }
 
-export const VERSION = "2.0.3";
+export const VERSION = "2.0.4";
 export const server = new McpServer(
   { name: "krusch-context-mcp", version: VERSION },
   { capabilities: { tools: {}, prompts: {} } }

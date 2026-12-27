@@ -1,12 +1,12 @@
-# Migration Guide: v1.5 → v1.6 → v1.7 → v1.8 → v1.9.0 → v2.0.3
+# Migration Guide: v1.5 → v1.6 → v1.7 → v1.8 → v1.9.0 → v2.0.4
 
 This guide documents the architectural evolution, embedding upgrade, and tool deprecation map for `krusch-context-mcp`.
 
 ---
 
-## ⚡ Executive Summary of v1.8+ / v2.0.3
+## ⚡ Executive Summary of v1.8+ / v2.0.4
 
-| Dimension | v1.5 – v1.6 | v1.7 | v1.8+ / v2.0.3 (Current) |
+| Dimension | v1.5 – v1.6 | v1.7 | v1.8+ / v2.0.4 (Current) |
 |---|---|---|---|
 | **Primary Focus** | Multi-engine monolith (memory + code AST + research + cloud) | Sovereign Triad (13 core + 24 companion tools) | **Lean 5-Verb Project Memory & Steering** |
 | **Tool Count** | 26–61 tools | 13 core / 37 suite | **5 canonical verbs** (`retrieve`, `remember`, `revise`, `nudge`, `health`) |
@@ -107,7 +107,7 @@ Update your MCP configuration file (`mcp_config.json` or `claude_desktop_config.
 }
 ```
 
-### After (v1.8+ / v2.0.3, Zero-Docker Default):
+### After (v1.8+ / v2.0.4, Zero-Docker Default):
 ```json
 {
   "mcpServers": {

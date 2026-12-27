@@ -1,7 +1,7 @@
 # 🧠 What Makes `krusch-context-mcp` Special
 
 > **Author**: Kevin (`@kruschdev`)  
-> **Version**: v2.0.3  
+> **Version**: v2.0.4  
 > **Category**: `#AI` `#MCP` `#DeveloperTools` `#AgentArchitecture` `#SQLite` `#NodeJS`
 
 ![Unified AI Agent Working Memory Engine](assets/krusch_context_mcp_spotlight.png)

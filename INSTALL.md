@@ -1,6 +1,6 @@
 # Install `krusch-context-mcp`
 
-These are instructions for a coding agent (Claude Code, Codex, Cursor, Windsurf, or Antigravity) that a person asked to install and configure `krusch-context-mcp` (`v2.0.3`) on their machine or inside their repository.
+These are instructions for a coding agent (Claude Code, Codex, Cursor, Windsurf, or Antigravity) that a person asked to install and configure `krusch-context-mcp` (`v2.0.4`) on their machine or inside their repository.
 
 `krusch-context-mcp` gives coding agents persistent working memory across sessions using strictly 5 MCP verbs (`krusch_context_retrieve`, `krusch_context_remember`, `krusch_context_revise`, `krusch_context_nudge`, `krusch_context_health`) backed by Node 22 built-in `node:sqlite` WAL + Porter `FTS5` (with optional local Ollama `1024d` embeddings and optional PostgreSQL 16 + `pgvector` fleet mode).
 

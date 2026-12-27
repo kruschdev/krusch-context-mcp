@@ -13,7 +13,7 @@ A lean, durable, and domain-agnostic **Universal Memory and Steering Engine** fo
                                │ MCP Protocol (5 Verbs)
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                  krusch-context-mcp (v2.0.3)                │
+│                  krusch-context-mcp (v2.0.4)                │
 │                                                             │
 │   retrieve        remember        revise     nudge   health │
 │   (budget)     (dup-detection)  (lineage)   (audit)  (TTL)  │
@@ -116,7 +116,7 @@ When calling `remember`:
 ### 2. Mandatory Invalidation Reason
 Calling `revise` with `action: 'invalidate'` requires a non-empty `reason` string explaining why the rule or invariant was revoked. This reason is surfaced in compiled state briefings so agents understand what constraints were retired.
 
-### 3. Token-Budget Pruning & Multi-Scale Retrieval (`v2.0.3`)
+### 3. Token-Budget Pruning & Multi-Scale Retrieval (`v2.0.4`)
 `retrieve` enforces strict server-side token budget adherence (`totalReportedTokens <= safeLimitTokens`). Across multi-session and million-token stores, `unifiedRetrieve` orchestrates three deterministic zero-RPC stages inside the fixed budget:
 * **Stage 1B — Hierarchical Episode Rollups**: Synthesizes bounded `#### 🗂️ Hierarchical Episode Panorama` headers on broad summarization/timeline queries, rescues deep pre-scan child turns beyond `KRUSCH_MAX_ACTIVE_SCAN`, and pins standing `USER:` directives on generative/advisory requests.
 * **Stage 2 — Gated 2-Hop Multi-Session Bridge Expansion**: When confident Hop-1 hits (`rawScore >= 0.56`) leave query facets uncovered or concentrate in `<= 2` sessions of a multi-session store, `expandMultiHopBridges` projects a damped Gram-Schmidt orthogonal residual vector over `Float32Array` blobs and runs a disjoint-session `FTS5` bridge pass.

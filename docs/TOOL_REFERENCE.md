@@ -1,4 +1,4 @@
-# 📖 Krusch Context MCP Tool Reference (v2.0.3)
+# 📖 Krusch Context MCP Tool Reference (v2.0.4)
 
 > Auto-generated from source definitions in `src/index.js`. Run `npm run docs:generate` to synchronize.
 

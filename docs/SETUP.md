@@ -1,4 +1,4 @@
-# ⚙️ Setup & Operations Guide (v2.0.3)
+# ⚙️ Setup & Operations Guide (v2.0.4)
 
 > Zero-Docker, SQLite-first setup for AI coding agents.
 > For the canonical tool reference, see [TOOL_REFERENCE.md](TOOL_REFERENCE.md).
