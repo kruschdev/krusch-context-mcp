@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { addMemory, backfillMissingEmbeddings } from '../src/memory-engine.js';
+import http from 'node:http';
+import path from 'node:path';
+import { addMemory, backfillMissingEmbeddings, computeNormalizedSpanHash } from '../src/memory-engine.js';
 import {
   getProjectDb,
   resolveProjectPath,
@@ -12,7 +14,13 @@ import {
   searchMemoryFts,
   withTransaction
 } from '../src/sqlite-engine.js';
-import { unifiedRetrieve, detectTemporalUpdates } from '../src/unified-retrieval.js';
+import {
+  unifiedRetrieve,
+  detectTemporalUpdates,
+  normalizeGovernanceContract,
+  computeKnowledgeScopeManifest,
+  inspectRowDriftReadOnly
+} from '../src/unified-retrieval.js';
 import { computeCorpusUnattestedTerms } from '../src/retrieval-epistemic.js';
 import { pool } from '../db/pool.js';
 
@@ -30,6 +38,8 @@ test('Phase 2 (v1.9.0) Retrieval, FTS5 Scale, Binary Embeddings & Epistemic Suit
   const kuProj = `test_v190_ku_${runId}`;
   const rankProj = `test_v190_rank_${runId}`;
   const groundProj = `test_v190_ground_${runId}`;
+  const govW3cProj = `test_v190_gov_w3c_${runId}`;
+  const hydraW3cProj = `test_v190_hydra_w3c_${runId}`;
 
   await t.test('1. Binary Float32 embedding_blob: unaligned slice safety, persistence, and zero-JSON decode', async () => {
     const orig = Array.from({ length: 1024 }, (_, i) => Math.sin(i * 0.05));
@@ -276,9 +286,219 @@ test('Phase 2 (v1.9.0) Retrieval, FTS5 Scale, Binary Embeddings & Epistemic Suit
     assert.ok(res.content[0].text.toLowerCase().includes('keytabs'));
   });
 
+  await t.test('6. Wave 3C regressions: governance strict booleans, safe hash error, manifestPayload bindings, anchor/heal rules, snapshot_ids pre-LIMIT SQL pushdown, governed state & HydraDB tombstone filtering', async () => {
+    // 6a. Strict boolean checks & safe non-string expected_manifest_hash (no TypeError on { toString: 1 })
+    assert.ok(normalizeGovernanceContract({ exclude_drifted: 'false' }).invalidReason?.includes('INVALID_GOVERNANCE_CONFIG'));
+    assert.ok(normalizeGovernanceContract({ active: 'true' }).invalidReason?.includes('INVALID_GOVERNANCE_CONFIG'));
+    assert.ok(normalizeGovernanceContract({ include_nuggets: 'false' }).invalidReason?.includes('INVALID_GOVERNANCE_CONFIG'));
+    const badHashObj = normalizeGovernanceContract({ expected_manifest_hash: { toString: 1 } });
+    assert.ok(badHashObj.invalidReason?.includes('INVALID_MANIFEST_HASH'));
+    assert.equal(badHashObj.expectedManifestHash, null);
+
+    // 6b. snapshot_ids ?? parity
+    const snapNull = normalizeGovernanceContract({ snapshot_ids: null, snapshotIds: [7] });
+    assert.equal(snapNull.hasSnapshotIds, true);
+    assert.deepEqual([...snapNull.snapshotSet], [7]);
+
+    // 6c. >250-row store with approved snapshot ID #1 below newest 250 rows (wildcard + non-wildcard)
+    const gdb = await getProjectDb(govW3cProj);
+    const govDir = resolveProjectPath(govW3cProj);
+    const srcDir = path.join(govDir, 'src');
+    fs.mkdirSync(srcDir, { recursive: true });
+    const anchoredFile = path.join(srcDir, 'policy.js');
+    const origSrc = 'export const LEDGER_CAP = 42;\n';
+    fs.writeFileSync(anchoredFile, origSrc, 'utf8');
+    const origHash = computeNormalizedSpanHash(origSrc);
+
+    // inspectRowDriftReadOnly checks: fileless hash & hashless file are unanchored; file_missing heals; manual_audit_revoked persists
+    assert.equal(inspectRowDriftReadOnly({ id: 1, provenance: JSON.stringify({ anchor_hash: origHash }) }, govW3cProj, true).anchored, false);
+    assert.equal(inspectRowDriftReadOnly({ id: 2, provenance: JSON.stringify({ file: 'src/policy.js' }) }, govW3cProj, true).anchored, false);
+    assert.equal(
+      inspectRowDriftReadOnly(
+        { id: 3, provenance: JSON.stringify({ file: 'src/policy.js', anchor_hash: origHash, is_drifted: true, drift_reason: 'file_missing' }) },
+        govW3cProj,
+        true
+      ).is_drifted,
+      false,
+      'Recoverable file_missing drift must heal once file is restored byte-for-byte'
+    );
+    const revoked = inspectRowDriftReadOnly(
+      { id: 4, provenance: JSON.stringify({ file: 'src/policy.js', anchor_hash: origHash, is_drifted: true, drift_reason: 'manual_audit_revoked' }) },
+      govW3cProj,
+      true
+    );
+    assert.equal(revoked.is_drifted, true);
+    assert.equal(revoked.drift_reason, 'manual_audit_revoked');
+
+    const snapVec = makeUnitVec(0.95, 11);
+    withTransaction(gdb, () => {
+      const ins = gdb.prepare(`
+        INSERT INTO ide_agent_memory (id, category, content, tags, status, provenance, embedding_blob, project)
+        VALUES (?, 'invariant', ?, '["policy"]', 'ACTIVE', ?, ?, ?)
+      `);
+      ins.run(
+        1,
+        'Ledger settlement cap is locked at 42 units for snapshot compliance.',
+        JSON.stringify({ file: 'src/policy.js', anchor_hash: origHash }),
+        encodeEmbeddingBlob(snapVec),
+        govW3cProj
+      );
+      for (let i = 2; i <= 275; i++) {
+        ins.run(
+          i,
+          `Routine operational heartbeat row #${i} without snapshot approval.`,
+          null,
+          encodeEmbeddingBlob(makeUnitVec(0.2, 20 + (i % 500))),
+          govW3cProj
+        );
+      }
+      gdb.prepare(`INSERT INTO ide_agent_nuggets (key, value, kind, project) VALUES ('approved_nug', 'Always verify ledger cap', 'project', ?)`).run(govW3cProj);
+    });
+
+    // manifestPayload must bind verify_live_file_hashes & allow_remote_hydra
+    const mStrict = computeKnowledgeScopeManifest(gdb, { project: govW3cProj, snapshot_ids: [1], verify_live_file_hashes: true });
+    const mLoose = computeKnowledgeScopeManifest(gdb, { project: govW3cProj, snapshot_ids: [1], verify_live_file_hashes: false });
+    assert.notEqual(mStrict.manifest_hash, mLoose.manifest_hash, 'Manifest hash must bind verify_live_file_hashes');
+
+    const mNoHydra = computeKnowledgeScopeManifest(gdb, { project: govW3cProj, snapshot_ids: [1], allow_remote_hydra: false });
+    const mYesHydra = computeKnowledgeScopeManifest(gdb, { project: govW3cProj, snapshot_ids: [1], allow_remote_hydra: true });
+    assert.notEqual(mNoHydra.manifest_hash, mYesHydra.manifest_hash, 'Manifest hash must bind allow_remote_hydra');
+
+    // Wildcard retrieval with snapshot_ids: [1] must find #1 even though 274 newer rows exist
+    const wildSnap = await unifiedRetrieve({
+      query: '*',
+      project: govW3cProj,
+      limit_tokens: 1200,
+      governance: {
+        snapshot_ids: [1],
+        expected_manifest_hash: mStrict.manifest_hash
+      }
+    });
+    assert.equal(wildSnap.epistemic_status, 'SUPPORTED');
+    assert.deepEqual(wildSnap.citations.map(c => Number(c.id)), [1]);
+
+    // Non-wildcard governed retrieval with snapshot_ids: [1] must find #1 pre-LIMIT
+    const qSnap = await unifiedRetrieve({
+      query: 'What is the ledger settlement cap?',
+      project: govW3cProj,
+      limit_tokens: 1200,
+      governance: { snapshot_ids: [1] },
+      _embedding: snapVec
+    });
+    assert.equal(qSnap.epistemic_status, 'SUPPORTED');
+    assert.ok(qSnap.citations.some(c => Number(c.id) === 1));
+
+    // Governed mode: 'state' compiles approved memories & records filtered_out_of_scope_ids
+    const govState = await unifiedRetrieve({
+      query: '*',
+      mode: 'state',
+      project: govW3cProj,
+      limit_tokens: 1200,
+      governance: { snapshot_ids: [1], include_nuggets: true }
+    });
+    assert.equal(govState.epistemic_status, 'SUPPORTED');
+    assert.ok(govState.content[0].text.includes('Ledger settlement cap is locked at 42 units'));
+    assert.ok(govState.content[0].text.includes('Always verify ledger cap'));
+    assert.equal(govState.governance?.filtered_out_of_scope_ids?.length, 274);
+
+    // Tampering verify_live_file_hashes: false against strict manifest hash must fail closed
+    const mismatchRes = await unifiedRetrieve({
+      query: 'ledger settlement cap',
+      project: govW3cProj,
+      limit_tokens: 1000,
+      governance: {
+        snapshot_ids: [1],
+        verify_live_file_hashes: false,
+        expected_manifest_hash: mStrict.manifest_hash
+      },
+      _embedding: snapVec
+    });
+    assert.equal(mismatchRes.epistemic_status, 'GOVERNANCE_BLOCKED');
+    assert.equal(mismatchRes.governance?.block_reason, 'MANIFEST_MISMATCH');
+
+    // 6d. HydraDB tombstone filtering & honest scoring (no 0.72 / 1.0 fabrication)
+    const hdb = await getProjectDb(hydraW3cProj);
+    hdb.prepare(`
+      INSERT INTO ide_agent_memory (id, category, content, status, project)
+      VALUES (1, 'decision', 'Locally invalidated secret note', 'INVALIDATED', ?),
+             (2, 'decision', 'Locally superseded legacy note', 'SUPERSEDED', ?)
+    `).run(hydraW3cProj, hydraW3cProj);
+
+    const mockServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        data: {
+          chunks: [
+            {
+              source_id: `${hydraW3cProj}-mem-1`,
+              text: 'Locally invalidated secret note',
+              tenant_metadata: { local_id: 1, status: 'ACTIVE', category: 'decision' },
+              score: 0.91
+            },
+            {
+              source_id: `${hydraW3cProj}-mem-2`,
+              text: 'Locally superseded legacy note',
+              tenant_metadata: { local_id: 2, status: 'ACTIVE', category: 'decision' },
+              score: 0.89
+            },
+            {
+              source_id: `${hydraW3cProj}-mem-3`,
+              text: 'Remote invalidated chunk',
+              tenant_metadata: { local_id: 3, status: 'INVALIDATED', category: 'decision' },
+              score: 0.88
+            },
+            {
+              source_id: `${hydraW3cProj}-mem-4`,
+              text: 'Remote wrong category chunk',
+              tenant_metadata: { local_id: 4, status: 'ACTIVE', category: 'bug' },
+              score: 0.87
+            },
+            {
+              source_id: `${hydraW3cProj}-mem-5`,
+              text: 'Remote unscored active decision chunk',
+              tenant_metadata: { local_id: 5, status: 'ACTIVE', category: 'decision' }
+            }
+          ]
+        }
+      }));
+    });
+    await new Promise(resolve => mockServer.listen(0, '127.0.0.1', resolve));
+    const addr = mockServer.address();
+    const prevHydraUrl = process.env.HYDRADB_BASE_URL;
+    const prevHydraKey = process.env.HYDRADB_API_KEY;
+    const prevHydraAllow = process.env.HYDRADB_ALLOW_TEST_PUSH;
+    process.env.HYDRADB_BASE_URL = `http://127.0.0.1:${addr.port}`;
+    process.env.HYDRADB_API_KEY = 'test-local-key';
+    process.env.HYDRADB_ALLOW_TEST_PUSH = '1';
+    try {
+      const hydraRes = await unifiedRetrieve({
+        query: 'unscored active decision chunk',
+        category: 'decision',
+        project: hydraW3cProj,
+        limit_tokens: 1200,
+        _embedding: makeUnitVec(0.9, 33)
+      });
+      assert.ok(!hydraRes.content[0].text.includes('Locally invalidated secret note'), 'Tombstoned local INVALIDATED row must not resurrect');
+      assert.ok(!hydraRes.content[0].text.includes('Locally superseded legacy note'), 'Tombstoned local SUPERSEDED row must not resurrect');
+      assert.ok(!hydraRes.content[0].text.includes('Remote invalidated chunk'), 'Remote INVALIDATED chunk must be filtered');
+      assert.ok(!hydraRes.content[0].text.includes('Remote wrong category chunk'), 'Remote wrong-category chunk must be filtered');
+      assert.equal(hydraRes.epistemic_status, 'NO_KNOWN_SUPPORT', 'Missing remote score must not fabricate 0.72 to defeat abstention');
+      assert.equal(hydraRes.attribute_grounding?.max_raw_cosine, 0, 'Missing remote score must not fabricate max_raw_cosine=1.0');
+    } finally {
+      if (prevHydraUrl === undefined) delete process.env.HYDRADB_BASE_URL;
+      else process.env.HYDRADB_BASE_URL = prevHydraUrl;
+      if (prevHydraKey === undefined) delete process.env.HYDRADB_API_KEY;
+      else process.env.HYDRADB_API_KEY = prevHydraKey;
+      if (prevHydraAllow === undefined) delete process.env.HYDRADB_ALLOW_TEST_PUSH;
+      else process.env.HYDRADB_ALLOW_TEST_PUSH = prevHydraAllow;
+      await new Promise(resolve => mockServer.close(resolve));
+    }
+  });
+
   t.after(async () => {
     closeAllDatabases();
-    for (const p of [blobProj, ftsProj, kuProj, rankProj, groundProj]) {
+    for (const p of [blobProj, ftsProj, kuProj, rankProj, groundProj, govW3cProj, hydraW3cProj]) {
       try {
         fs.rmSync(resolveProjectPath(p), { recursive: true, force: true });
       } catch {}

@@ -4,6 +4,9 @@
  * Self-contained implementation for standalone public portability.
  */
 
+import { sliceUtf16Safe } from './text-utils.js';
+import { TECH_TWO_CHAR_TOKENS } from './retrieval-lexical.js';
+
 /**
  * Pre-Retrieval Pruning: Cleans queries and removes conversational filler before search.
  * @param {string} query - Raw search query
@@ -22,12 +25,18 @@ export function prunePreRetrieval(query) {
 }
 
 /**
- * Extracts a lowercase word set (words > 2 chars) for Jaccard similarity.
+ * Extracts a lowercase word set (words > 2 chars, numeric tokens, alphanumeric codes,
+ * and whitelisted 2-char tech tokens) for Jaccard similarity.
  * @private
  */
 function tokenizeWordSet(text = '') {
     if (!text) return new Set();
-    return new Set(String(text).toLowerCase().split(/\W+/).filter(w => w.length > 2));
+    return new Set(
+        String(text)
+            .toLowerCase()
+            .split(/[^a-z0-9_]+/)
+            .filter(w => w.length > 2 || /^\d+$/.test(w) || /^[a-z]\d+|\d+[a-z]$/i.test(w) || TECH_TWO_CHAR_TOKENS.has(w))
+    );
 }
 
 function jaccardSimilaritySets(setA, setB) {
@@ -49,9 +58,20 @@ function computeSimilarity(textA = '', textB = '') {
     return jaccardSimilaritySets(tokenizeWordSet(textA), tokenizeWordSet(textB));
 }
 
+function assistantMatches(normA, setA, normB, setB, threshold) {
+    if (!normA && !normB) return true;
+    if (!normA || !normB) return false;
+    if (normA === normB) return true;
+    if (setA.size >= 1 && setB.size >= 1) {
+        return jaccardSimilaritySets(setA, setB) > threshold;
+    }
+    return false;
+}
+
 /**
  * Post-Retrieval Pruning: Suppresses near-duplicate context items.
  * Precomputes word sets in O(K * L) to avoid repeated regex splitting in the pair loop.
+ * Preserves structured turns whose ASSISTANT responses diverge.
  * @param {Array<object>} items - Retrieved context chunks
  * @param {object} [options={}]
  * @param {number} [options.similarityThreshold=0.88]
@@ -59,27 +79,54 @@ function computeSimilarity(textA = '', textB = '') {
  */
 export function prunePostRetrieval(items = [], options = {}) {
     if (!Array.isArray(items) || items.length === 0) return [];
-    const threshold = options.similarityThreshold ?? options.redundancyThreshold ?? 0.88;
+    const rawThreshold = options?.similarityThreshold ?? options?.redundancyThreshold;
+    const threshold = (
+        rawThreshold !== undefined &&
+        rawThreshold !== null &&
+        typeof rawThreshold !== 'boolean' &&
+        !(typeof rawThreshold === 'string' && rawThreshold.trim() === '') &&
+        Number.isFinite(Number(rawThreshold)) &&
+        Number(rawThreshold) >= 0
+    )
+        ? Math.min(1, Number(rawThreshold))
+        : 0.88;
     const result = [];
-    const resultSets = [];
+    const resultMeta = [];
 
     for (const item of items) {
-        const itemText = String(item.content || item.text || JSON.stringify(item));
-        const userMatch = itemText.match(/\bUSER:\s*([\s\S]*?)(?:\|\s*ASSISTANT:|$)/i);
+        const itemText = String(item?.content || item?.text || JSON.stringify(item));
+        const userMatch = itemText.match(/\bUSER:\s*([\s\S]*?)(?:(?:\||\r?\n)\s*ASSISTANT:\s*([\s\S]*)|$)/i);
         const primaryText = userMatch ? userMatch[1] : itemText;
+        const assistantNorm = (userMatch && userMatch[2])
+            ? userMatch[2].replace(/\s+/g, ' ').trim().toLowerCase()
+            : '';
+        const assistantSet = assistantNorm ? tokenizeWordSet(assistantNorm) : new Set();
         const setA = tokenizeWordSet(primaryText);
         let isDuplicate = false;
         if (setA.size >= (userMatch ? 6 : 1)) {
-            for (let i = 0; i < resultSets.length; i++) {
-                if (jaccardSimilaritySets(setA, resultSets[i]) > threshold) {
-                    isDuplicate = true;
-                    break;
+            for (let i = 0; i < resultMeta.length; i++) {
+                const prev = resultMeta[i];
+                if (jaccardSimilaritySets(setA, prev.set) > threshold) {
+                    if (userMatch || prev.isStructured) {
+                        if (assistantMatches(assistantNorm, assistantSet, prev.assistantNorm, prev.assistantSet, threshold)) {
+                            isDuplicate = true;
+                            break;
+                        }
+                    } else {
+                        isDuplicate = true;
+                        break;
+                    }
                 }
             }
         }
         if (!isDuplicate) {
             result.push(item);
-            resultSets.push(setA);
+            resultMeta.push({
+                set: setA,
+                isStructured: Boolean(userMatch),
+                assistantNorm,
+                assistantSet
+            });
         }
     }
     return result;
@@ -118,21 +165,41 @@ export function prunePreSynthesis(text = '', options = {}) {
         cleaned = cleaned.replace(pat, '');
     }
 
-    const maxChars = Number(options?.maxChars) || 0;
-    if (!maxChars || cleaned.length <= maxChars) {
+    const hasMaxChars = options?.maxChars !== undefined && options?.maxChars !== null;
+    if (!hasMaxChars) {
+        return cleaned;
+    }
+    const rawMax = options.maxChars;
+    if (typeof rawMax === 'boolean' || (typeof rawMax === 'string' && rawMax.trim() === '')) {
+        return cleaned;
+    }
+    const parsedMax = Number(rawMax);
+    if (!Number.isFinite(parsedMax)) {
+        return cleaned;
+    }
+    const maxChars = Math.floor(parsedMax);
+    if (maxChars <= 0) {
+        return '';
+    }
+    if (cleaned.length <= maxChars) {
         return cleaned;
     }
 
     // Check if the memory is a structured USER / ASSISTANT turn
-    const turnMatch = cleaned.match(/^([\s\S]*?\bUSER:\s*)([\s\S]*?)\s*\|\s*ASSISTANT:\s*([\s\S]*)$/i);
+    const turnMatch = cleaned.match(/^([\s\S]*?\bUSER:\s*)([\s\S]*?)(\s*(?:\||\r?\n)\s*ASSISTANT:\s*)([\s\S]*)$/i);
     if (turnMatch) {
         const prefix = turnMatch[1];
         const uRaw = turnMatch[2];
-        const aRaw = turnMatch[3];
-        const avail = Math.max(80, maxChars - prefix.length - 15);
+        const aSep = turnMatch[3].includes('|') ? ' | ASSISTANT: ' : '\nASSISTANT: ';
+        const aRaw = turnMatch[4];
+        const overhead = prefix.length + aSep.length;
+        if (maxChars <= overhead + 4) {
+            return sliceUtf16Safe(cleaned, maxChars);
+        }
+        const avail = maxChars - overhead;
         const uRatio = maxChars <= 260 ? 0.68 : 0.62;
-        const uBudget = Math.floor(avail * uRatio);
-        const aBudget = Math.max(30, avail - uBudget);
+        const uBudget = Math.max(0, Math.floor(avail * uRatio));
+        const aBudget = Math.max(0, avail - uBudget);
 
         const uCondText = maxChars <= 360
             ? String(uRaw).replace(/```[\s\S]*?```/g, ' ')
@@ -150,12 +217,20 @@ export function prunePreSynthesis(text = '', options = {}) {
                 const dateSummary = uDateLines.join(' | ');
                 const remHead = uBudget - dateSummary.length - 3;
                 if (remHead >= 16) {
-                    uFinal = `${uCondensed.slice(0, remHead)} | ${dateSummary}`;
+                    uFinal = `${sliceUtf16Safe(uCondensed, remHead)} | ${dateSummary}`;
                 } else {
-                    uFinal = dateSummary.slice(-uBudget);
+                    uFinal = sliceUtf16Safe(dateSummary, uBudget, true);
+                }
+            } else if (uBudget >= 16) {
+                const headLen = Math.floor(uBudget * 0.78);
+                const tailLen = Math.max(0, uBudget - headLen - 5);
+                if (tailLen >= 2) {
+                    uFinal = `${sliceUtf16Safe(uCondensed, headLen)} ... ${sliceUtf16Safe(uCondensed, tailLen, true)}`;
+                } else {
+                    uFinal = sliceUtf16Safe(uCondensed, uBudget);
                 }
             } else {
-                uFinal = `${uCondensed.slice(0, Math.floor(uBudget * 0.78))} ... ${uCondensed.slice(-Math.floor(uBudget * 0.18))}`;
+                uFinal = sliceUtf16Safe(uCondensed, uBudget);
             }
         }
 
@@ -177,11 +252,12 @@ export function prunePreSynthesis(text = '', options = {}) {
         const aCombined = [...headingsAndDates.slice(0, 14), ...priority.slice(0, 12), ...secondary.slice(0, 3)].join(' | ')
             .replace(/\s{2,}/g, ' ')
             .trim();
-        const aFinal = aCombined.slice(0, aBudget);
-        return `${prefix}${uFinal} | ASSISTANT: ${aFinal}`;
+        const aFinal = sliceUtf16Safe(aCombined, aBudget);
+        const assembled = `${prefix}${uFinal}${aSep}${aFinal}`;
+        return assembled.length <= maxChars ? assembled : sliceUtf16Safe(assembled, maxChars);
     }
 
-    return cleaned.slice(0, maxChars);
+    return sliceUtf16Safe(cleaned, maxChars);
 }
 
 /**
@@ -193,15 +269,32 @@ export function prunePreSynthesis(text = '', options = {}) {
  * @returns {Array} Minimal covering set of candidates
  */
 export function selectMinimalCoveringSet(candidates, query, targetCount = 5, redundancyThreshold = 0.6) {
-    if (!candidates || candidates.length === 0) return [];
-    const sorted = [...candidates].sort((a, b) => (b.score || 0) - (a.score || 0));
+    if (!Array.isArray(candidates) || candidates.length === 0) return [];
+    const safeTarget = Number.isFinite(Number(targetCount)) ? Math.max(0, Math.floor(Number(targetCount))) : 5;
+    if (safeTarget === 0) return [];
+    const safeThreshold = Number.isFinite(Number(redundancyThreshold)) && Number(redundancyThreshold) >= 0
+        ? Number(redundancyThreshold)
+        : 0.6;
+
+    const querySet = (typeof query === 'string' && query.trim().length > 0)
+        ? tokenizeWordSet(query)
+        : new Set();
+
+    const ranked = candidates.map((item) => {
+        const baseScore = Number.isFinite(Number(item?.score)) ? Number(item.score) : 0;
+        const itemSet = tokenizeWordSet(item?.content || item?.text || '');
+        const queryRel = querySet.size > 0 ? jaccardSimilaritySets(querySet, itemSet) : 0;
+        return { item, combinedScore: baseScore + queryRel * 0.15, baseScore };
+    }).sort((a, b) => (b.combinedScore - a.combinedScore) || (b.baseScore - a.baseScore));
+
+    const sorted = ranked.map(entry => entry.item);
     const selected = [];
 
     for (const item of sorted) {
-        if (selected.length >= targetCount) break;
+        if (selected.length >= safeTarget) break;
         let isRedundant = false;
         for (const sel of selected) {
-            if (computeSimilarity(item.content, sel.content) >= redundancyThreshold) {
+            if (computeSimilarity(item.content, sel.content) >= safeThreshold) {
                 isRedundant = true;
                 break;
             }
@@ -211,11 +304,11 @@ export function selectMinimalCoveringSet(candidates, query, targetCount = 5, red
         }
     }
 
-    if (selected.length < targetCount && sorted.length > selected.length) {
+    if (selected.length < safeTarget && sorted.length > selected.length) {
         for (const item of sorted) {
             if (!selected.includes(item)) {
                 selected.push(item);
-                if (selected.length >= targetCount) break;
+                if (selected.length >= safeTarget) break;
             }
         }
     }

@@ -79,6 +79,10 @@ const STEM_CACHE = new Map();
 export function stemToken(word) {
     const w = String(word || '').toLowerCase();
     if (w.length <= 3) return w;
+    // Preserve dotted file extensions / module identifiers (e.g. sqlite-engine.js, routes.ts, foo.rs)
+    if (/\.[a-z0-9]{1,12}$/.test(w)) {
+        return w;
+    }
     const cached = STEM_CACHE.get(w);
     if (cached !== undefined) return cached;
     let res = w;
@@ -149,11 +153,59 @@ export function isGenerativeOrAdvisoryQuery(query) {
  * @returns {boolean}
  */
 export function isSyntheticConstantVector(vec) {
-    if (!vec || vec.length < 4) return false;
+    if (!vec || typeof vec.length !== 'number' || vec.length < 4) return false;
     const first = vec[0];
-    return Math.abs(first - vec[1]) < 1e-9 &&
-           Math.abs(first - vec[Math.floor(vec.length / 2)]) < 1e-9 &&
-           Math.abs(first - vec[vec.length - 1]) < 1e-9;
+    if (typeof first !== 'number' || !Number.isFinite(first)) return false;
+    for (let i = 1; i < vec.length; i++) {
+        const val = vec[i];
+        if (typeof val !== 'number' || !Number.isFinite(val)) return false;
+        if (Math.abs(val - first) >= 1e-9) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Expands composite dotted or hyphenated tokens (e.g. `sqlite-engine.js`, `inv-v2-09`)
+ * into their original token stem plus `/[^a-z0-9_]+/` component stems so filenames and
+ * hyphenated identifiers match document-level token stems.
+ * @param {Iterable<string>|string} tokens
+ * @returns {string[]}
+ */
+export function expandCompositeTokenStems(tokens) {
+    const list = typeof tokens === 'string'
+        ? [tokens]
+        : (tokens && typeof tokens[Symbol.iterator] === 'function' ? [...tokens] : []);
+    const out = [];
+    const seen = new Set();
+    const pushStem = (st) => {
+        if (st && !seen.has(st)) {
+            seen.add(st);
+            out.push(st);
+        }
+    };
+
+    for (const raw of list) {
+        const tok = String(raw || '').toLowerCase().trim();
+        if (!tok) continue;
+        pushStem(stemToken(tok));
+        if (/[.-]/.test(tok)) {
+            const parts = tok.split(/[^a-z0-9_]+/);
+            for (const part of parts) {
+                if (!part) continue;
+                if (
+                    part.length > 2 ||
+                    /^\d+$/.test(part) ||
+                    /^[a-z]\d+|\d+[a-z]$/i.test(part) ||
+                    TECH_TWO_CHAR_TOKENS.has(part)
+                ) {
+                    pushStem(stemToken(part));
+                }
+            }
+        }
+    }
+    return out;
 }
 
 /**

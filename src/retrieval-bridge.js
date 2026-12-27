@@ -8,12 +8,14 @@
 
 import { getParsedEmbedding, decodeEmbeddingBlob, cosineSimilarity, searchMemoryFts } from './sqlite-engine.js';
 import { calibrateQuerySimilarity } from './embedding-helper.js';
+import { parseSessionId } from './text-utils.js';
 import {
     STOP_WORDS,
     TEMPORAL_CUE_WORDS,
     GENERIC_INFRA_WORDS,
     META_QUERY_WORDS,
     stemToken,
+    expandCompositeTokenStems,
     isSequenceOrderQuery,
     isSyntheticConstantVector
 } from './retrieval-lexical.js';
@@ -32,7 +34,54 @@ const CONVERSATIONAL_FILLER_WORDS = new Set([
 const MULTI_SESSION_INTENT_REGEX = /\b(across|both|combined|total|together|compare|compared|difference\s+between|all\s+(?:the|my|our)|each\s+session|how\s+many)\b/i;
 
 const BRIDGE_VECTOR_DIM = 1024;
+const MAX_BRIDGE_CANDIDATE_TOKENS = 120;
+const MAX_SEED_USER_SCAN_CHARS = 8000;
 const rowFeatureCache = new WeakMap();
+const wordBoundaryRegexCache = new Map();
+
+const ALLOWED_MEMORY_SELECT_COLS = new Set([
+    'id',
+    'project',
+    'category',
+    'content',
+    'tags',
+    'embedding',
+    'embedding_blob',
+    'status',
+    'supersedes_id',
+    'superseded_by',
+    'invalidated_reason',
+    'provenance',
+    'valid_until',
+    'pg_id',
+    'pg_synced',
+    'sync_uuid',
+    'sync_gen',
+    'hydra_id',
+    'hydra_synced',
+    'last_accessed_at',
+    'created_at',
+    'updated_at'
+]);
+
+function validateSelectCols(selectCols) {
+    const rawCols = String(selectCols || '')
+        .split(',')
+        .map(c => c.trim())
+        .filter(Boolean);
+    if (rawCols.length === 0) {
+        throw new Error('Invalid selectCols: must specify at least one column');
+    }
+    return rawCols
+        .map(c => {
+            const bare = c.startsWith('m.') ? c.slice(2) : c;
+            if (!ALLOWED_MEMORY_SELECT_COLS.has(bare)) {
+                throw new Error(`Invalid selectCols column: "${bare}"`);
+            }
+            return bare;
+        })
+        .join(', ');
+}
 
 function isValidBridgeVec1024(vec) {
     if (!vec || typeof vec.length !== 'number' || vec.length !== BRIDGE_VECTOR_DIM) return false;
@@ -68,38 +117,46 @@ function resolveBridgeVector1024(rawVec) {
 }
 
 function getRankScore(item) {
-    return Number(item?._unclampedScore ?? item?.rawScore ?? item?.score ?? 0);
+    const raw = item?._unclampedScore ?? item?.rawScore ?? item?.score;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : 0;
 }
 
 function getBaseScore(item) {
-    return Number(item?.rawScore ?? item?.score ?? 0);
+    const raw = item?.rawScore ?? item?.score;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : 0;
 }
 
 /**
- * Resolves numeric session ID from precomputed `_sessionId`, bracketed `[Session N ...]` header, or `tags`.
+ * Resolves numeric session ID from precomputed `_sessionId`, canonical `parseSessionId(content)`, or `tags`.
  * @param {object} item
  * @returns {number|null}
  */
 function resolveSessionId(item) {
     if (!item || typeof item !== 'object') return null;
     if (item._sessionId !== undefined && item._sessionId !== null) {
-        const n = Number(item._sessionId);
-        if (Number.isFinite(n)) return n;
+        if (typeof item._sessionId === 'number' && Number.isSafeInteger(item._sessionId) && item._sessionId >= 0) {
+            return item._sessionId;
+        }
+        if (typeof item._sessionId === 'string' && /^\d+$/.test(item._sessionId.trim())) {
+            const n = Number(item._sessionId.trim());
+            if (Number.isSafeInteger(n) && n >= 0) return n;
+        }
     }
     const content = typeof item.content === 'string' ? item.content : '';
     if (content) {
-        const headerMatch = content.match(/\[[^\]]*\bsession[\s_:-]+(\d+)\b/i);
-        if (headerMatch) {
-            const n = Number(headerMatch[1]);
-            if (Number.isFinite(n)) return n;
-        }
+        const parsed = parseSessionId(content);
+        if (parsed !== null) return parsed;
     }
     const tags = item.tags ? String(item.tags) : '';
     if (tags) {
+        const parsedTag = parseSessionId(tags);
+        if (parsedTag !== null) return parsedTag;
         const tagMatch = tags.match(/\bsession[\s_:-]*(\d+)\b/i);
         if (tagMatch) {
             const n = Number(tagMatch[1]);
-            if (Number.isFinite(n)) return n;
+            if (Number.isSafeInteger(n) && n >= 0) return n;
         }
     }
     return null;
@@ -107,7 +164,7 @@ function resolveSessionId(item) {
 
 /**
  * Extracts normalized USER clause text, stripping any leading `[Session ...]` metadata bracket
- * and any trailing `| ASSISTANT:` response segment.
+ * and any trailing pipe- or newline-delimited `ASSISTANT:` response segment.
  * @param {object} item
  * @returns {string}
  */
@@ -115,11 +172,11 @@ function extractUserClause(item) {
     if (!item || typeof item !== 'object') return '';
     if (typeof item._userRaw === 'string' && item._userRaw.length > 0) {
         const raw = item._userRaw.toLowerCase();
-        const m = raw.match(/\buser:\s*([\s\S]*?)(?:\|\s*assistant:|$)/i);
+        const m = raw.match(/\buser:\s*([\s\S]*?)(?:(?:\||\r?\n)\s*assistant:|$)/i);
         return (m ? m[1] : raw.replace(/^\[[^\]]*\]\s*/, '')).trim();
     }
     const lower = String(item.content || '').toLowerCase();
-    const userMatch = lower.match(/\buser:\s*([\s\S]*?)(?:\|\s*assistant:|$)/i);
+    const userMatch = lower.match(/\buser:\s*([\s\S]*?)(?:(?:\||\r?\n)\s*assistant:|$)/i);
     if (userMatch) return userMatch[1].trim();
     return lower.replace(/^\[[^\]]*\]\s*/, '').trim();
 }
@@ -197,15 +254,38 @@ function isFilteredBridgeWord(tok, stem) {
     );
 }
 
+function getWordBoundaryRegex(term) {
+    let re = wordBoundaryRegexCache.get(term);
+    if (!re) {
+        const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        re = new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`, 'i');
+        if (wordBoundaryRegexCache.size < 4096) {
+            wordBoundaryRegexCache.set(term, re);
+        }
+    }
+    return re;
+}
+
 function rowMatchesTerm(feat, rawTerm, stem) {
     if (!feat) return false;
+    if (stem && feat.allStems.has(stem)) return true;
+    if (rawTerm && feat.allStems.has(rawTerm)) return true;
     if (rawTerm && /[-.]/.test(rawTerm)) {
-        return feat.lowerCombined.includes(rawTerm);
+        if (feat.lowerCombined.includes(rawTerm)) return true;
+        const parts = expandCompositeTokenStems([rawTerm]).filter(s => s !== rawTerm && s !== stem);
+        if (parts.length > 0 && parts.every(s => feat.allStems.has(s))) return true;
+        return false;
     }
     if (stem && /[-.]/.test(stem)) {
-        return feat.lowerCombined.includes(stem);
+        if (feat.lowerCombined.includes(stem)) return true;
+        const parts = expandCompositeTokenStems([stem]).filter(s => s !== stem);
+        if (parts.length > 0 && parts.every(s => feat.allStems.has(s))) return true;
+        return false;
     }
-    return feat.allStems.has(stem) || (Boolean(rawTerm) && feat.lowerCombined.includes(rawTerm));
+    if (rawTerm && getWordBoundaryRegex(rawTerm).test(feat.lowerCombined)) {
+        return true;
+    }
+    return false;
 }
 
 /**
@@ -368,7 +448,9 @@ export function extractBridgeCandidates({
         if (coveredStems.has(stem) || (normTerm && coveredStems.has(normTerm))) return true;
         const probe = (normTerm && /[-.]/.test(normTerm)) ? normTerm : ((stem && /[-.]/.test(stem)) ? stem : null);
         if (probe) {
-            return seedFeatures.some(({ feat }) => feat.lowerCombined.includes(probe));
+            if (seedFeatures.some(({ feat }) => feat.lowerCombined.includes(probe))) return true;
+            const subStems = expandCompositeTokenStems([probe]).filter(s => s !== probe && s !== stem);
+            if (subStems.length > 0 && subStems.every(s => coveredStems.has(s))) return true;
         }
         return false;
     };
@@ -397,10 +479,10 @@ export function extractBridgeCandidates({
         ...normDistinctiveTerms.map(stemToken)
     ]);
 
-    // Scan USER clauses of top-5 Hop-1 items for informative non-query entity tokens
+    // Scan USER clauses of top-5 Hop-1 items for informative non-query entity tokens (bounded)
     const candidateByStem = new Map();
     for (const { seed } of seedFeatures) {
-        const userClause = extractUserClause(seed);
+        const userClause = extractUserClause(seed).slice(0, MAX_SEED_USER_SCAN_CHARS);
         if (!userClause) continue;
         const rawTokens = userClause
             .split(/[^a-z0-9_-]+/)
@@ -420,6 +502,7 @@ export function extractBridgeCandidates({
 
             const existing = candidateByStem.get(st);
             if (!existing) {
+                if (candidateByStem.size >= MAX_BRIDGE_CANDIDATE_TOKENS) continue;
                 candidateByStem.set(st, { term: tok, stem: st, seedCount: 1 });
             } else {
                 existing.seedCount += 1;
@@ -506,8 +589,10 @@ export function expandMultiHopBridges(db, options = {}) {
         selectCols = 'id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob'
     } = options || {};
 
-    const makeNonTriggered = () => ({
-        ok: true,
+    const safeSelectCols = validateSelectCols(selectCols);
+
+    const makeNonTriggered = (ok = true) => ({
+        ok,
         triggered: false,
         bridgeTerms: [],
         uncoveredStems: [],
@@ -538,7 +623,8 @@ export function expandMultiHopBridges(db, options = {}) {
         return Number(b?.id || 0) - Number(a?.id || 0);
     });
 
-    if (!sortedHop1[0] || getBaseScore(sortedHop1[0]) < 0.56) {
+    const topBaseScore = sortedHop1[0] ? getBaseScore(sortedHop1[0]) : 0;
+    if (!sortedHop1[0] || !Number.isFinite(topBaseScore) || topBaseScore < 0.56) {
         return makeNonTriggered();
     }
 
@@ -599,22 +685,32 @@ export function expandMultiHopBridges(db, options = {}) {
     }
     const residualVector = computeResidualBridgeVector(resolvedQueryVec, hop1Vecs, 0.75);
 
-    // Hop-2 Step 2: Identify dominant Hop-1 session (unique plurality / majority across top-5 confident hits) and excluded top-8 Hop-1 IDs
-    const top5SessionCounts = new Map();
+    // Hop-2 Step 2: Identify dominant Hop-1 session (deterministic tie-break across top-5 confident hits) and excluded top-8 Hop-1 IDs
+    const top5SessionStats = new Map();
     for (const it of confidentHop1.slice(0, 5)) {
         const sid = resolveSessionId(it);
         if (sid !== null) {
-            top5SessionCounts.set(sid, (top5SessionCounts.get(sid) || 0) + 1);
+            const rankS = getRankScore(it);
+            const baseS = getBaseScore(it);
+            const cur = top5SessionStats.get(sid);
+            if (!cur) {
+                top5SessionStats.set(sid, { sid, count: 1, bestRank: rankS, bestBase: baseS });
+            } else {
+                cur.count += 1;
+                if (rankS > cur.bestRank) cur.bestRank = rankS;
+                if (baseS > cur.bestBase) cur.bestBase = baseS;
+            }
         }
     }
     let dominantSessionId = null;
-    if (top5SessionCounts.size > 0) {
-        const rankedSessions = [...top5SessionCounts.entries()].sort((a, b) => b[1] - a[1]);
-        const [topSid, topCount] = rankedSessions[0];
-        const secondCount = rankedSessions[1]?.[1] ?? 0;
-        if (topCount > secondCount) {
-            dominantSessionId = topSid;
-        }
+    if (top5SessionStats.size > 0) {
+        const rankedSessions = [...top5SessionStats.values()].sort((a, b) => {
+            if (b.count !== a.count) return b.count - a.count;
+            if (Math.abs(b.bestRank - a.bestRank) > 1e-9) return b.bestRank - a.bestRank;
+            if (Math.abs(b.bestBase - a.bestBase) > 1e-9) return b.bestBase - a.bestBase;
+            return a.sid - b.sid;
+        });
+        dominantSessionId = rankedSessions[0].sid;
     }
 
     const excludedHop1Ids = new Set(
@@ -624,17 +720,18 @@ export function expandMultiHopBridges(db, options = {}) {
             .map(it => Number(it.id))
     );
 
+    const allowedBridgeStems = new Set(allBridgeTerms.map(t => stemToken(t)).filter(Boolean));
     const uncoveredPairs = [];
     const seenUncoveredStems = new Set();
     for (const term of uncoveredTerms) {
         const st = stemToken(term);
-        if (st && !seenUncoveredStems.has(st)) {
+        if (st && allowedBridgeStems.has(st) && !seenUncoveredStems.has(st)) {
             seenUncoveredStems.add(st);
             uncoveredPairs.push({ term, stem: st });
         }
     }
     for (const st of uncoveredStems) {
-        if (st && !seenUncoveredStems.has(st)) {
+        if (st && allowedBridgeStems.has(st) && !seenUncoveredStems.has(st)) {
             seenUncoveredStems.add(st);
             uncoveredPairs.push({ term: st, stem: st });
         }
@@ -644,7 +741,7 @@ export function expandMultiHopBridges(db, options = {}) {
     const seenEntityStems = new Set();
     for (const term of entityBridgeTerms) {
         const st = stemToken(term);
-        if (st && !seenEntityStems.has(st) && !seenUncoveredStems.has(st)) {
+        if (st && allowedBridgeStems.has(st) && !seenEntityStems.has(st) && !seenUncoveredStems.has(st)) {
             seenEntityStems.add(st);
             entityPairs.push({ term, stem: st });
         }
@@ -652,11 +749,12 @@ export function expandMultiHopBridges(db, options = {}) {
 
     // Hop-2 Step 3: Query SQLite via FTS5 (active rows only) + scan disjoint-session rows in allCandidateRows
     const hop2Pool = new Map();
+    let dbError = false;
     const ftsRows = searchMemoryFts(db, allBridgeTerms, {
         includeSuperseded: false,
         includeAllActive: true,
         category: normCategory,
-        selectCols,
+        selectCols: safeSelectCols,
         limit: 80
     });
 
@@ -665,6 +763,7 @@ export function expandMultiHopBridges(db, options = {}) {
             const numId = Number(ftsRow?.id);
             if (!Number.isFinite(numId) || excludedHop1Ids.has(numId)) continue;
             const mergedRow = (candidateMap instanceof Map ? candidateMap.get(numId) : null) || ftsRow;
+            if (normCategory && mergedRow.category !== normCategory) continue;
             const rowSessionId = getItemFeatures(mergedRow).sessionId;
             if (dominantSessionId !== null && rowSessionId === dominantSessionId) continue;
             hop2Pool.set(numId, mergedRow);
@@ -682,7 +781,7 @@ export function expandMultiHopBridges(db, options = {}) {
                 likeParams.push(pat, pat);
             }
             if (likeClauses.length > 0) {
-                let sql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
+                let sql = `SELECT ${safeSelectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
                 const sqlParams = [];
                 if (normCategory) {
                     sql += ` AND category = ?`;
@@ -694,12 +793,19 @@ export function expandMultiHopBridges(db, options = {}) {
                     const numId = Number(fallbackRow?.id);
                     if (!Number.isFinite(numId) || excludedHop1Ids.has(numId)) continue;
                     const mergedRow = (candidateMap instanceof Map ? candidateMap.get(numId) : null) || fallbackRow;
+                    if (normCategory && mergedRow.category !== normCategory) continue;
                     const rowSessionId = getItemFeatures(mergedRow).sessionId;
                     if (dominantSessionId !== null && rowSessionId === dominantSessionId) continue;
                     hop2Pool.set(numId, mergedRow);
                 }
             }
-        } catch {}
+        } catch {
+            dbError = true;
+        }
+    }
+
+    if (dbError) {
+        return makeNonTriggered(false);
     }
 
     const allBridgePairs = [...uncoveredPairs, ...entityPairs];
@@ -708,6 +814,7 @@ export function expandMultiHopBridges(db, options = {}) {
         const numId = Number(row?.id);
         if (!Number.isFinite(numId) || excludedHop1Ids.has(numId) || hop2Pool.has(numId)) continue;
         if (row.status && row.status !== 'ACTIVE') continue;
+        if (normCategory && row.category !== normCategory) continue;
 
         const feat = getItemFeatures(row);
         if (dominantSessionId !== null && feat.sessionId === dominantSessionId) {
@@ -722,6 +829,7 @@ export function expandMultiHopBridges(db, options = {}) {
     const scoredHop2 = [];
     for (const [numId, row] of hop2Pool.entries()) {
         if (row.status && row.status !== 'ACTIVE') continue;
+        if (normCategory && row.category !== normCategory) continue;
         const feat = getItemFeatures(row);
         const rowSessionId = feat.sessionId;
 
@@ -786,8 +894,8 @@ export function expandMultiHopBridges(db, options = {}) {
     scoredHop2.sort((a, b) => {
         if (Math.abs(b.bridgeScore - a.bridgeScore) > 1e-9) return b.bridgeScore - a.bridgeScore;
         if (b.uncoveredCount !== a.uncoveredCount) return b.uncoveredCount - a.uncoveredCount;
-        const aDisjoint = dominantSessionId !== null && a.rowSessionId !== dominantSessionId ? 1 : 0;
-        const bDisjoint = dominantSessionId !== null && b.rowSessionId !== dominantSessionId ? 1 : 0;
+        const aDisjoint = (dominantSessionId !== null && a.rowSessionId !== null && a.rowSessionId !== dominantSessionId) ? 1 : 0;
+        const bDisjoint = (dominantSessionId !== null && b.rowSessionId !== null && b.rowSessionId !== dominantSessionId) ? 1 : 0;
         if (bDisjoint !== aDisjoint) return bDisjoint - aDisjoint;
         if (Math.abs(b.bestSim - a.bestSim) > 1e-9) return b.bestSim - a.bestSim;
         return b.id - a.id;

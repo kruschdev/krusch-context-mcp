@@ -26,8 +26,13 @@ import {
     TEMPORAL_CUE_WORDS,
     GENERIC_INFRA_WORDS,
     META_QUERY_WORDS,
-    estimateTokens
+    estimateTokens,
+    stemToken,
+    expandCompositeTokenStems,
+    isSyntheticConstantVector
 } from '../src/retrieval-lexical.js';
+import { prunePreSynthesis, prunePostRetrieval } from '../src/prune-helper.js';
+import { parseSessionId } from '../src/text-utils.js';
 import { pool } from '../db/pool.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -844,6 +849,138 @@ test('Pillar 1 — Two-Level Hierarchical Episode Rollups (src/episode-rollup.js
         assert.equal(topEp.sessionId, 1);
         assert.equal(topEp.windowIndex, 0);
         assert.ok(topEp.semanticScore > 0.7, `Sparse axis-2 query vector must score > 0.7 semanticScore (got ${topEp.semanticScore})`);
+    });
+
+    await t.test('11. Wave 3A regressions: parseSessionId, newline ASSISTANT directive isolation, readOnly no-write, maxWindowTurns source_hash, metaSuffix panorama fallback, lexical & prune helpers', async () => {
+        // 11a. Canonical parseSessionId handles [Session 0], [Session1], [Session: 1]
+        assert.equal(parseSessionId('[Session 0 | Turn #1] USER: init'), 0);
+        assert.equal(parseSessionId('[Session1] USER: next'), 1);
+        assert.equal(parseSessionId('[Session: 1] USER: colon'), 1);
+
+        // 11b. Newline-delimited ASSISTANT: directive isolation & Session 0/1/[Session: 1] grouping
+        const proj = makeProjectName('wave3a_rollup_regs');
+        const db = await getProjectDb(proj);
+        const insertStmt = db.prepare(`
+            INSERT INTO ide_agent_memory (category, content, tags, embedding_blob, status)
+            VALUES (?, ?, ?, ?, 'ACTIVE')
+        `);
+        let assistantOnlyDirectiveId = null;
+        let userDirectiveId = null;
+        withTransaction(db, () => {
+            for (let i = 0; i < 10; i++) {
+                const header = i < 4 ? `[Session 0 | Date: 2026-11-01]` : (i < 7 ? `[Session1]` : `[Session: 1]`);
+                const content = i === 1
+                    ? `${header}\nUSER: What retry backoff should I pick for webhooks?\nASSISTANT: Always enforce exponential jitter backoff on retries.`
+                    : (i === 5
+                        ? `${header}\nUSER: Always use strict UTC timestamps in audit events.\nASSISTANT: Noted.`
+                        : `${header}\nUSER: Routine sync check ${i}.\nASSISTANT: OK.`);
+                const info = insertStmt.run('lesson', content, null, encodeEmbeddingBlob(makeUnitVector(1 + (i % 3), i)));
+                if (i === 1) assistantOnlyDirectiveId = Number(info.lastInsertRowid);
+                if (i === 5) userDirectiveId = Number(info.lastInsertRowid);
+            }
+            for (let i = 10; i < 32; i++) {
+                const s = Math.floor((i - 10) / 5) + 2;
+                const isAsstOnly = s === 2;
+                const longDate = i < 15 ? 'LongMetaRange_' + 'X'.repeat(160) : `2026-11-0${s}`;
+                const content = isAsstOnly
+                    ? `[Session ${s} | Date: ${longDate}] ASSISTANT: Always disable caching in debug mode for worker ${i}.`
+                    : `[Session ${s} | Date: ${longDate}] USER: Configured module ${i} pipeline.\nASSISTANT: Always keep backups encrypted.`;
+                insertStmt.run('lesson', content, null, encodeEmbeddingBlob(makeUnitVector(s + 2, i)));
+            }
+        });
+
+        // Build with maxWindowTurns: 8
+        const built8 = ensureEpisodeRollups(db, { project: proj, minRows: 25, maxWindowTurns: 8 });
+        assert.equal(built8.ok, true);
+        assert.equal(built8.active, true);
+        assert.equal(built8.rebuilt, true);
+
+        const sessRows = db.prepare(`SELECT session_id, turn_count, directive_ids_json, summary, source_hash FROM ide_episode_rollups ORDER BY id ASC`).all();
+        assert.equal(sessRows[0].session_id, 0, '[Session 0] must preserve numeric session_id 0');
+        assert.equal(sessRows[0].turn_count, 4, '[Session 0] must hold 4 turns');
+        assert.equal(sessRows[1].session_id, 1, '[Session1] and [Session: 1] must merge into session_id 1');
+        assert.equal(sessRows[1].turn_count, 6);
+        assert.ok(sessRows[0].source_hash.includes(':w8:'), 'source_hash must encode resolvedMaxWindow');
+
+        const allDirectiveIds = sessRows.flatMap(r => JSON.parse(r.directive_ids_json));
+        assert.equal(allDirectiveIds.includes(assistantOnlyDirectiveId), false, 'ASSISTANT directive after newline must NOT be promoted to standing user directive');
+        assert.equal(allDirectiveIds.includes(userDirectiveId), true, 'True USER directive before newline must remain indexed');
+
+        // Assistant-only opener row must NOT receive fabricated USER: prefix
+        const asstOpener = sessRows.find(r => r.session_id === 2);
+        assert.ok(asstOpener);
+        assert.equal(asstOpener.summary.startsWith('USER:'), false, 'Assistant-only row must not get synthetic USER: prefix');
+
+        // 11c. readOnly: true must never purge stale rollups or rebuild
+        const roEnsureSmall = ensureEpisodeRollups(db, { project: proj, minRows: 999, readOnly: true });
+        assert.equal(roEnsureSmall.active, false);
+        const countAfterRoSmall = db.prepare(`SELECT COUNT(*) AS c FROM ide_episode_rollups`).get().c;
+        assert.ok(countAfterRoSmall > 0, 'readOnly: true must NEVER delete stale ide_episode_rollups rows');
+
+        // 11d. maxWindowTurns change in source_hash must trigger rebuild even on fresh cold handle
+        const roMismatch = ensureEpisodeRollups(db, { project: proj, minRows: 25, maxWindowTurns: 64, readOnly: true });
+        assert.equal(roMismatch.ok, false, 'readOnly: true must return ok: false when rebuild is required for new maxWindowTurns');
+
+        // Open a separate handle to verify cold-cache source_hash detects w8 -> w64 change
+        const projDbPath = path.join(os.homedir(), '.krusch-context', 'projects', proj, '.agent', 'context.db');
+        const coldDb = new DatabaseSync(projDbPath);
+        try {
+            const rebuilt64 = ensureEpisodeRollups(coldDb, { project: proj, minRows: 25, maxWindowTurns: 64 });
+            assert.equal(rebuilt64.ok, true);
+            assert.equal(rebuilt64.rebuilt, true, 'Cold handle switching maxWindowTurns 8 -> 64 must rebuild due to :w<N>: in source_hash');
+            const firstHash64 = coldDb.prepare(`SELECT source_hash FROM ide_episode_rollups ORDER BY id ASC LIMIT 1`).get().source_hash;
+            assert.ok(firstHash64.includes(':w64:'));
+
+            // 11e. Oversized metaSuffix in Episode #1 must not blank all subsequent panorama episodes
+            const macro = searchEpisodeRollups(coldDb, {
+                queryEmbedding: makeUnitVector(3, 1),
+                evalTerms: ['module', 'pipeline'],
+                isBroadQuery: true,
+                maxPanoramaTokens: 120,
+                minRows: 25
+            });
+            assert.equal(macro.ok, true);
+            assert.ok(macro.panoramaMarkdown.length > 0, 'Oversized metaSuffix in Episode #1 must not blank the entire panorama');
+            assert.ok(estimateTokens(macro.panoramaMarkdown) <= 120);
+        } finally {
+            coldDb.close();
+        }
+
+        // 11f. isSyntheticConstantVector basis vector vs constant vector
+        const basisVec = new Float32Array(1024);
+        basisVec[2] = 1.0;
+        assert.equal(isSyntheticConstantVector(basisVec), false, 'Sparse basis unit vector must NOT be classified as synthetic constant');
+        assert.equal(isSyntheticConstantVector(new Float32Array(1024).fill(0.05)), true, 'Uniform constant vector must be detected');
+
+        // 11g. stemToken preserves dotted extensions & expandCompositeTokenStems splits [.-]
+        assert.equal(stemToken('routes.ts'), 'routes.ts');
+        assert.equal(stemToken('sqlite-engine.js'), 'sqlite-engine.js');
+        assert.equal(stemToken('foo.rs'), 'foo.rs');
+        const expanded = expandCompositeTokenStems(['sqlite-engine.js', 'routes.ts']);
+        assert.ok(expanded.includes('sqlite-engine.js') && expanded.includes(stemToken('sqlite')) && expanded.includes(stemToken('engine')));
+        assert.ok(expanded.includes('routes.ts') && expanded.includes(stemToken('routes')));
+
+        // 11h. prunePreSynthesis surrogate safety, maxChars: 0 / small ceiling, & Node 20 vs 22 dedup
+        assert.equal(prunePreSynthesis('Hello world', { maxChars: 0 }), '');
+        assert.equal(prunePreSynthesis('Hello world', { maxChars: -5 }), '');
+        const tinyTurn = prunePreSynthesis('[Session 1] USER: Check rocket 🚀 deployment pipeline status | ASSISTANT: Deployed ok.', { maxChars: 32 });
+        assert.ok(tinyTurn.length <= 32, `maxChars: 32 must not overshoot (got ${tinyTurn.length})`);
+        const emojiText = 'Prefix 🚀🔥✨🌟🎉 end';
+        const slicedEmoji = prunePreSynthesis(emojiText, { maxChars: 9 });
+        assert.ok(slicedEmoji.length <= 9);
+        assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(slicedEmoji), false, 'Must not emit lone UTF-16 surrogates');
+
+        const dedupVersions = prunePostRetrieval([
+            { id: 1, content: 'Use Node 20 for production builds' },
+            { id: 2, content: 'Use Node 22 for production builds' }
+        ], { similarityThreshold: 0.88 });
+        assert.equal(dedupVersions.length, 2, 'Node 20 and Node 22 must not collapse as duplicates');
+
+        const dedupDivergentAsst = prunePostRetrieval([
+            { id: 1, content: 'USER: Which database engine should this service use in production? | ASSISTANT: Use PostgreSQL with replication.' },
+            { id: 2, content: 'USER: Which database engine should this service use in production?\nASSISTANT: Use SQLite in embedded WAL mode.' }
+        ], { similarityThreshold: 0.88 });
+        assert.equal(dedupDivergentAsst.length, 2, 'Identical USER prompts with divergent ASSISTANT answers must not collapse');
     });
 });
 

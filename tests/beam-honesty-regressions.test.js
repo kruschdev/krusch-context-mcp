@@ -61,6 +61,22 @@ test('Round 2 Scientific Honesty & Epistemic Regression Suite (BUG-07, BUG-08, A
     assert.deepEqual(conflicts[0].memory_ids, [24, 58]);
   });
 
+  await t.test('2b. C4-03: Newline-delimited ASSISTANT: prose never contaminates USER: conflict detection', () => {
+    const turnA = {
+      id: 1,
+      type: 'memory',
+      status: 'ACTIVE',
+      content: '[Session 1 | Turn #1] USER: How should we handle cache eviction?\nASSISTANT: Always enable aggressive cache eviction.'
+    };
+    const turnB = {
+      id: 2,
+      type: 'memory',
+      status: 'ACTIVE',
+      content: '[Session 2 | Turn #2] USER: How should we handle cache eviction?\nASSISTANT: Never enable aggressive cache eviction.'
+    };
+    assert.equal(detectActiveConflicts([turnA, turnB], ['cache', 'eviction']).length, 0);
+  });
+
   await t.test('3. BUG-08: Enforces strict token budget ceiling including timelineSection on small budgets (limit_tokens=600)', async () => {
     for (let s = 1; s <= 6; s++) {
       await addMemory({

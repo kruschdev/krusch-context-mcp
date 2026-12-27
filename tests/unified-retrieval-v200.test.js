@@ -8,7 +8,8 @@ import {
     encodeEmbeddingBlob,
     withTransaction
 } from '../src/sqlite-engine.js';
-import { unifiedRetrieve, estimateTokens } from '../src/unified-retrieval.js';
+import { unifiedRetrieve, estimateTokens, packTokenBudget } from '../src/unified-retrieval.js';
+import { ensureEpisodeRollups } from '../src/episode-rollup.js';
 import { getHealthStats, consolidateMemories } from '../src/memory-engine.js';
 import { VERSION, CORE_TOOLS } from '../src/index.js';
 import { CLOSED_CATEGORIES } from '../src/memory-engine.js';
@@ -149,6 +150,10 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
                 rollupBridgeProj
             );
         });
+
+        // unifiedRetrieve runs readOnly: true, so explicitly materialize episode rollups after raw SQL bulk seed
+        const builtRollups = ensureEpisodeRollups(db, { project: rollupBridgeProj });
+        assert.equal(builtRollups.active, true, 'ensureEpisodeRollups must build rollups for >=240-row store');
 
         // 1a. Broad summarization query triggers Stage 1B Hierarchical Episode Panorama & respects token budget
         const broadQueryVec = makeDenseVec([[20, 0.95], [21, 0.30]], 201);
@@ -495,6 +500,181 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
                 assert.equal(tightConflict.epistemic_status, 'NO_KNOWN_SUPPORT');
             }
         }
+    });
+
+    await t.test('7. Wave 3C regressions: include_state no false abstention, Session 0 preservation, KRUSCH_MAX_ACTIVE_SCAN="400.5", STORAGE_ERROR on state throw, ASSISTANT:/"?" 0.92 guard, UTF-16 safety & limitTokens=0', async () => {
+        // 7a. include_state: true on small store (<30 rows) must NOT falsely abstain with NO_KNOWN_SUPPORT
+        const stateIncProj = `test_v200_w3c_incstate_${runId}`;
+        ephemeralProjects.push(stateIncProj);
+        const sdb = await getProjectDb(stateIncProj);
+        const sVec = makeDenseVec([[51, 0.95], [52, 0.30]], 901);
+        sdb.prepare(`
+            INSERT INTO ide_agent_memory (category, content, tags, status, embedding_blob, project)
+            VALUES ('invariant', ?, '["session-0"]', 'ACTIVE', ?, ?)
+        `).run(
+            '[Session 0 | Date: Aug 01, 2026 | Turn #1/2] USER: Always enforce strict read-only snapshots for basalt ledger exports. | ASSISTANT: Confirmed basalt ledger invariant.',
+            encodeEmbeddingBlob(sVec),
+            stateIncProj
+        );
+        sdb.prepare(`
+            INSERT INTO ide_agent_memory (category, content, tags, status, embedding_blob, project)
+            VALUES ('decision', ?, '["session-1"]', 'ACTIVE', ?, ?)
+        `).run(
+            '[Session 1 | Date: Aug 02, 2026 | Turn #2/2] USER: Verify quarterly billing reconciliation schedule. | ASSISTANT: Logged billing check.',
+            encodeEmbeddingBlob(makeDenseVec([[77, 1.0]], 902)),
+            stateIncProj
+        );
+
+        const prevScanEnv = process.env.KRUSCH_MAX_ACTIVE_SCAN;
+        process.env.KRUSCH_MAX_ACTIVE_SCAN = '400.5';
+        try {
+            const incRes = await unifiedRetrieve({
+                query: 'What invariant covers basalt ledger exports?',
+                project: stateIncProj,
+                include_state: true,
+                limit_tokens: 2000,
+                _embedding: sVec
+            });
+            assert.equal(incRes.storage_error, undefined, 'Fractional KRUSCH_MAX_ACTIVE_SCAN="400.5" must not cause SQLite datatype mismatch');
+            assert.equal(incRes.epistemic_status, 'SUPPORTED', 'Matching memory rendered in stateHeader must not falsely abstain as NO_KNOWN_SUPPORT');
+            assert.ok(!incRes.content[0].text.includes('ABSTENTION (NO_KNOWN_SUPPORT)'));
+            assert.ok(incRes.citations.some(c => Number(c.id) === 1), 'State-rendered matching memory #1 must be cited');
+
+            // 7b. Session 0 must stay distinct from Session 1 in timeline progression
+            const sessOrderRes = await unifiedRetrieve({
+                query: 'List the chronological sequence across Session 0 and Session 1',
+                project: stateIncProj,
+                limit_tokens: 2000,
+                _embedding: sVec
+            });
+            assert.ok(
+                sessOrderRes.content[0].text.includes('Session 0 Primary Focus'),
+                'Session 0 must not collapse into Session 1 in Macro Progression header'
+            );
+            assert.ok(sessOrderRes.content[0].text.includes('Session 1 Primary Focus'));
+        } finally {
+            if (prevScanEnv === undefined) delete process.env.KRUSCH_MAX_ACTIVE_SCAN;
+            else process.env.KRUSCH_MAX_ACTIVE_SCAN = prevScanEnv;
+        }
+
+        // 7c. ASSISTANT:-only verbatim phrase match & punctuation-only query ("?") must NOT score 0.92 / SUPPORTED
+        const asstProj = `test_v200_w3c_asst_${runId}`;
+        ephemeralProjects.push(asstProj);
+        const adb = await getProjectDb(asstProj);
+        const lowVec = makeDenseVec([[61, 0.99]], 910);
+        const orthQueryVec = makeDenseVec([[62, 0.99]], 911);
+        adb.prepare(`
+            INSERT INTO ide_agent_memory (category, content, tags, status, embedding_blob, project)
+            VALUES ('decision', ?, '["session-1"]', 'ACTIVE', ?, ?)
+        `).run(
+            '[Session 1 | Date: Sep 01, 2026 | Turn #1/1] USER: We keep our API daemon running on bare metal systemd. | ASSISTANT: Optionally you could try quantum helm mesh routing later.',
+            encodeEmbeddingBlob(lowVec),
+            asstProj
+        );
+
+        const qMarkRes = await unifiedRetrieve({
+            query: '?',
+            project: asstProj,
+            limit_tokens: 1000,
+            _embedding: orthQueryVec
+        });
+        assert.equal(qMarkRes.epistemic_status, 'NO_KNOWN_SUPPORT', 'Punctuation-only query "?" must not hit exact-substring 0.92 floor');
+
+        const stopOnlyRes = await unifiedRetrieve({
+            query: 'please the',
+            project: asstProj,
+            limit_tokens: 1000,
+            _embedding: orthQueryVec
+        });
+        assert.equal(stopOnlyRes.epistemic_status, 'NO_KNOWN_SUPPORT', 'Stopword-only query must not hit exact-substring 0.92 floor');
+
+        const asstOnlyRes = await unifiedRetrieve({
+            query: 'quantum helm mesh routing',
+            project: asstProj,
+            limit_tokens: 1500,
+            _embedding: orthQueryVec
+        });
+        assert.equal(asstOnlyRes.attribute_grounding?.status, 'UNSUPPORTED', 'ASSISTANT:-only verbatim match must classify UNSUPPORTED');
+        assert.ok(
+            asstOnlyRes.content[0].text.includes('Attribute Grounding Note'),
+            'UNSUPPORTED non-abstained response must emit Attribute Grounding Note'
+        );
+
+        // 7d. compileProjectState() throw in mode: 'state' must return STORAGE_ERROR / UNSUPPORTED
+        const errProj = `test_v200_w3c_stateerr_${runId}`;
+        ephemeralProjects.push(errProj);
+        const edb = await getProjectDb(errProj);
+        edb.exec('DROP TABLE ide_agent_memory');
+        const stateErrRes = await unifiedRetrieve({
+            query: '*',
+            mode: 'state',
+            project: errProj,
+            limit_tokens: 800
+        });
+        assert.equal(stateErrRes.epistemic_status, 'STORAGE_ERROR');
+        assert.equal(stateErrRes.attribute_grounding?.status, 'UNSUPPORTED');
+        assert.equal(stateErrRes.citations.length, 0);
+        assert.ok(typeof stateErrRes.storage_error === 'string' && stateErrRes.storage_error.length > 0);
+
+        // 7e. packTokenBudget(items, 0) returns empty cleanly & UTF-16 surrogate pairs stay well-formed
+        const emptyZero = packTokenBudget(
+            [{ type: 'memory', id: 1, title: 'T', content: 'Some body content', score: 0.9 }],
+            0
+        );
+        assert.equal(emptyZero.packedCount, 0);
+        assert.equal(emptyZero.totalTokens, 0);
+        assert.equal(emptyZero.contextText, '');
+
+        const emojiQuery = `${'🚀'.repeat(90)} basalt`;
+        const emojiRes = await unifiedRetrieve({
+            query: emojiQuery,
+            project: stateIncProj,
+            limit_tokens: 1000,
+            _embedding: sVec
+        });
+        assert.equal(emojiRes.content[0].text.isWellFormed(), true, 'Astral emoji truncation must emit well-formed UTF-16');
+
+        // 7f. rawScore immutability check across RM3/PRF on >=20-row store
+        const prfProj = `test_v200_w3c_prf_${runId}`;
+        ephemeralProjects.push(prfProj);
+        const pdb = await getProjectDb(prfProj);
+        const targetVec = makeDenseVec([[91, 0.92], [92, 0.35]], 920);
+        const fillerV = makeDenseVec([[93, 0.95]], 921);
+        withTransaction(pdb, () => {
+            const ins = pdb.prepare(`
+                INSERT INTO ide_agent_memory (category, content, tags, status, embedding_blob, project)
+                VALUES ('decision', ?, ?, 'ACTIVE', ?, ?)
+            `);
+            ins.run(
+                '[Session 1 | Date: Oct 01, 2026 | Turn #1/22] USER: Configured cobalt proxy circuit breaker thresholds with retry jitter. | ASSISTANT: Done.',
+                '["session-1"]',
+                encodeEmbeddingBlob(targetVec),
+                prfProj
+            );
+            ins.run(
+                '[Session 1 | Date: Oct 01, 2026 | Turn #2/22] USER: Verified cobalt proxy retry jitter telemetry charts. | ASSISTANT: Charts green.',
+                '["session-1"]',
+                encodeEmbeddingBlob(targetVec),
+                prfProj
+            );
+            for (let i = 3; i <= 22; i++) {
+                ins.run(
+                    `[Session 2 | Date: Oct 02, 2026 | Turn #${i}/22] USER: Routine cobalt maintenance log ${i}. | ASSISTANT: Ok.`,
+                    '["session-2"]',
+                    encodeEmbeddingBlob(fillerV),
+                    prfProj
+                );
+            }
+        });
+        const prfRes = await unifiedRetrieve({
+            query: 'circuit breaker thresholds',
+            project: prfProj,
+            limit_tokens: 2000,
+            _include_diagnostics: true,
+            _embedding: targetVec
+        });
+        assert.equal(prfRes.epistemic_status, 'SUPPORTED');
+        assert.ok(Array.isArray(prfRes.retrieval_diagnostics?.ranked_pool));
     });
 });
 

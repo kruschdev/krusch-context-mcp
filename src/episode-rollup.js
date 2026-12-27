@@ -18,6 +18,7 @@ import {
 } from './sqlite-engine.js';
 import { calibrateQuerySimilarity } from './embedding-helper.js';
 import { prunePreSynthesis } from './prune-helper.js';
+import { parseSessionId, sliceUtf16Safe } from './text-utils.js';
 import {
     STOP_WORDS,
     TEMPORAL_CUE_WORDS,
@@ -99,11 +100,24 @@ export function stripTurnCitations(text = '') {
     return out;
 }
 
+function parsePositiveInt(val, fallback, minVal) {
+    if (val === undefined || val === null || typeof val === 'boolean') return fallback;
+    if (typeof val === 'string' && val.trim() === '') return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    return Math.max(minVal, Math.floor(n));
+}
+
+function isFts5UnsupportedError(err) {
+    const msg = String(err?.message || err || '');
+    return /no such module:\s*fts5/i.test(msg);
+}
+
 /**
  * Idempotently creates `ide_episode_rollups`, bounds/session indexes, and the optional
  * external-content Porter FTS5 index (`ide_episode_rollups_fts`) with sync triggers.
  * Caches initialized `db` handles in a `WeakSet` for O(1) repeat checks and returns `false`
- * gracefully on invalid or read-only database handles.
+ * gracefully on invalid or read-only database handles. Retries FTS5 init after transient errors.
  * @param {import('node:sqlite').DatabaseSync} db
  * @returns {boolean}
  */
@@ -140,6 +154,8 @@ export function ensureRollupSchema(db) {
         return false;
     }
 
+    let ftsReady = false;
+    let ftsUnsupported = false;
     try {
         const ftsExisted = Boolean(
             db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ide_episode_rollups_fts'`).get()
@@ -160,7 +176,8 @@ export function ensureRollupSchema(db) {
                 INSERT INTO ide_episode_rollups_fts(ide_episode_rollups_fts, rowid, summary, top_stems_json)
                 VALUES ('delete', old.id, old.summary, old.top_stems_json);
             END;
-            CREATE TRIGGER IF NOT EXISTS trg_episode_rollups_fts_au AFTER UPDATE OF summary, top_stems_json ON ide_episode_rollups BEGIN
+            DROP TRIGGER IF EXISTS trg_episode_rollups_fts_au;
+            CREATE TRIGGER trg_episode_rollups_fts_au AFTER UPDATE OF id, summary, top_stems_json ON ide_episode_rollups BEGIN
                 INSERT INTO ide_episode_rollups_fts(ide_episode_rollups_fts, rowid, summary, top_stems_json)
                 VALUES ('delete', old.id, old.summary, old.top_stems_json);
                 INSERT INTO ide_episode_rollups_fts(rowid, summary, top_stems_json)
@@ -172,11 +189,15 @@ export function ensureRollupSchema(db) {
         if ((!ftsExisted && rollupCount > 0) || docsizeCount !== rollupCount) {
             db.exec(`INSERT INTO ide_episode_rollups_fts(ide_episode_rollups_fts) VALUES ('rebuild');`);
         }
-    } catch {
-        // Gracefully degrade when SQLite runtime lacks FTS5 support
+        ftsReady = true;
+    } catch (err) {
+        // Gracefully degrade when SQLite runtime lacks FTS5 support; retry on transient errors (e.g. SQLITE_BUSY)
+        ftsUnsupported = isFts5UnsupportedError(err);
     }
 
-    initializedRollupDbs.add(db);
+    if (ftsReady || ftsUnsupported) {
+        initializedRollupDbs.add(db);
+    }
     return true;
 }
 
@@ -199,7 +220,7 @@ function extractInformativeStemCounts(text, weight = 1, targetMap = new Map()) {
     if (!text) return targetMap;
     const bounded = text.length <= 2400
         ? text
-        : `${text.slice(0, 1600)} ${text.slice(-800)}`;
+        : `${sliceUtf16Safe(text, 1600)} ${sliceUtf16Safe(text, 800, true)}`;
     const rawTokens = bounded.toLowerCase().split(/[^a-z0-9_]+/);
     for (let i = 0; i < rawTokens.length; i++) {
         const tok = rawTokens[i];
@@ -215,54 +236,47 @@ function parseRowMetadata(row) {
     const rawContent = String(row.content || '');
     const rawTags = row.tags ? String(row.tags) : '';
 
-    let sessionId = null;
+    let sessionId = parseSessionId(rawContent);
     let dateLabel = null;
     let bodyWithoutHeader = rawContent;
 
     const leadingBracket = rawContent.match(/^\[([^\]]+)\]\s*/);
     if (leadingBracket) {
         const headerInner = leadingBracket[1];
-        const sessMatch = headerInner.match(/\bSession[\s_-]*(\d+)\b/i);
-        if (sessMatch) {
-            const parsed = Number(sessMatch[1]);
-            if (Number.isFinite(parsed)) sessionId = parsed;
-        }
+        const hasHeaderSession = parseSessionId(`[${headerInner}]`) !== null;
         const dateMatch = headerInner.match(/\bDate:\s*([^|\]]+?)(?:\s*\||$)/i);
         if (dateMatch) {
             const cleanedDate = stripTurnCitations(dateMatch[1]).trim();
-            if (cleanedDate && !/^session\s+\d+$/i.test(cleanedDate)) {
+            if (cleanedDate && !/^session[\s_:-]*\d+$/i.test(cleanedDate)) {
                 dateLabel = cleanedDate;
             }
         }
-        if (sessMatch || dateMatch || /\bTurn\s*#\s*\d+/i.test(headerInner)) {
+        if (hasHeaderSession || dateMatch || /\bTurn\s*#\s*\d+/i.test(headerInner)) {
             bodyWithoutHeader = rawContent.slice(leadingBracket[0].length);
         }
     }
 
-    if (sessionId === null) {
-        const inlineSess = rawContent.match(/\[[^\]]*\bSession[\s_-]*(\d+)\b[^\]]*\]/i);
-        if (inlineSess) {
-            const parsed = Number(inlineSess[1]);
-            if (Number.isFinite(parsed)) sessionId = parsed;
-        }
-    }
-
     if (sessionId === null && rawTags) {
-        const tagSess = rawTags.match(/\bsession[\s_-]*(\d+)\b/i);
-        if (tagSess) {
-            const parsed = Number(tagSess[1]);
-            if (Number.isFinite(parsed)) sessionId = parsed;
+        sessionId = parseSessionId(rawTags);
+        if (sessionId === null) {
+            const tagSess = rawTags.match(/\bsession[\s_:-]*(\d+)\b/i);
+            if (tagSess) {
+                const parsed = Number(tagSess[1]);
+                if (Number.isSafeInteger(parsed) && parsed >= 0) sessionId = parsed;
+            }
         }
     }
 
+    // Split USER / ASSISTANT on both pipe and newline boundaries BEFORE collapsing newlines in stripTurnCitations.
+    const rawDialogueMatch = bodyWithoutHeader.match(/^(?:[\s\S]*?\b)?USER:\s*([\s\S]*?)(?:(?:\s*\||\r?\n)\s*ASSISTANT:\s*([\s\S]*))?$/i);
+    const hasDialogue = Boolean(rawDialogueMatch);
     const sanitizedBody = stripTurnCitations(bodyWithoutHeader);
-    const dialogueMatch = sanitizedBody.match(/^(?:[\s\S]*?\b)?USER:\s*([\s\S]*?)(?:\s*\|\s*ASSISTANT:\s*([\s\S]*))?$/i);
-    const hasDialogue = Boolean(dialogueMatch);
-    const userClause = hasDialogue ? dialogueMatch[1].trim() : sanitizedBody.trim();
-    const assistantClause = (hasDialogue && dialogueMatch[2]) ? dialogueMatch[2].trim() : '';
+    const userClause = hasDialogue ? stripTurnCitations(rawDialogueMatch[1]).trim() : sanitizedBody.trim();
+    const assistantClause = (hasDialogue && rawDialogueMatch[2]) ? stripTurnCitations(rawDialogueMatch[2]).trim() : '';
+    const isAssistantOnly = !hasDialogue && /^\s*ASSISTANT:\s*/i.test(bodyWithoutHeader);
 
     const isDirective = row.category === 'invariant' || (hasDialogue && DIRECTIVE_REGEX.test(userClause));
-    const isStateTransition = STATE_TRANSITION_REGEX.test(userClause);
+    const isStateTransition = !isAssistantOnly && STATE_TRANSITION_REGEX.test(userClause);
 
     const stemCounts = new Map();
     extractInformativeStemCounts(userClause, 1.5, stemCounts);
@@ -302,11 +316,11 @@ function extractMatchingSentence(text, regex, maxLen = 120) {
         .filter(Boolean);
     for (const s of sentences) {
         if (regex.test(s)) {
-            return s.length <= maxLen ? s : `${s.slice(0, maxLen - 3).trim()}...`;
+            return s.length <= maxLen ? s : `${sliceUtf16Safe(s, Math.max(0, maxLen - 3)).trim()}...`;
         }
     }
     const pruned = stripTurnCitations(prunePreSynthesis(clean, { maxChars: maxLen }));
-    return pruned.length <= maxLen ? pruned : `${pruned.slice(0, maxLen - 3).trim()}...`;
+    return pruned.length <= maxLen ? pruned : `${sliceUtf16Safe(pruned, Math.max(0, maxLen - 3)).trim()}...`;
 }
 
 function stemSetOverlapRatio(setA, setB) {
@@ -321,10 +335,13 @@ function stemSetOverlapRatio(setA, setB) {
 
 function truncateCleanly(text, maxLen) {
     const clean = stripTurnCitations(text);
-    if (clean.length <= maxLen) return clean;
-    const cut = clean.slice(0, Math.max(0, maxLen - 3));
+    const cap = Math.max(0, Math.floor(Number(maxLen) || 0));
+    if (cap === 0) return '';
+    if (clean.length <= cap) return clean;
+    if (cap <= 3) return sliceUtf16Safe(clean, cap);
+    const cut = sliceUtf16Safe(clean, cap - 3);
     const lastSpace = cut.lastIndexOf(' ');
-    const base = lastSpace >= Math.floor(maxLen * 0.65) ? cut.slice(0, lastSpace) : cut;
+    const base = lastSpace >= Math.floor(cap * 0.65) ? sliceUtf16Safe(cut, lastSpace) : cut;
     return stripTurnCitations(`${base.trim()}...`);
 }
 
@@ -372,10 +389,10 @@ function buildExtractiveEpisodeSummary(windowRows, corpusIdf) {
         return true;
     };
 
-    // 1. Condensed opener USER: goal
-    const openerRow = windowRows.find((r, idx) => idx <= 2 && r.userClause.length >= 12) || windowRows[0];
+    // 1. Condensed opener USER: goal (never fabricate USER: prefix on non-dialogue / assistant-only rows)
+    const openerRow = windowRows.find((r, idx) => idx <= 2 && r.hasDialogue && r.userClause.length >= 12) || windowRows[0];
     if (openerRow) {
-        const openerSource = openerRow.userClause
+        const openerSource = (openerRow.hasDialogue && openerRow.userClause)
             ? `USER: ${openerRow.userClause}`
             : openerRow.sanitizedBody;
         const condensedOpener = prunePreSynthesis(openerSource, { maxChars: 155 });
@@ -397,7 +414,7 @@ function buildExtractiveEpisodeSummary(windowRows, corpusIdf) {
     for (const r of salientRows) {
         if (addedSalient >= 2) break;
         const regex = r.isStateTransition ? STATE_TRANSITION_REGEX : DIRECTIVE_REGEX;
-        const snippet = extractMatchingSentence(r.userClause || r.sanitizedBody, regex, 118);
+        const snippet = extractMatchingSentence(r.hasDialogue ? r.userClause : r.sanitizedBody, regex, 118);
         if (tryAddClause(snippet, r.stemCounts, 118)) {
             usedRowIds.add(r.id);
             addedSalient++;
@@ -524,15 +541,18 @@ function computeWindowTimeRange(windowRows) {
     return stripTurnCitations(`${firstLabel} -> ${lastLabel}`);
 }
 
-function purgeStaleRollupsIfPresent(db) {
+function purgeStaleRollupsIfPresent(db, { readOnly = false } = {}) {
     try {
         const hasTable = db
             .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ide_episode_rollups'`)
             .get();
-        if (hasTable) {
-            db.prepare(`DELETE FROM ide_episode_rollups`).run();
-        }
-    } catch {}
+        if (!hasTable) return true;
+        if (readOnly) return false;
+        db.prepare(`DELETE FROM ide_episode_rollups`).run();
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 function computeActiveStoreFingerprint(db) {
@@ -542,10 +562,18 @@ function computeActiveStoreFingerprint(db) {
                    category,
                    content,
                    COALESCE(tags, '') AS tags,
+                   COALESCE(created_at, '') AS created_at,
+                   COALESCE(updated_at, '') AS updated_at,
                    COALESCE(LENGTH(embedding_blob), 0) AS blen,
-                   COALESCE(HEX(SUBSTR(embedding_blob, 1, 16)), '') AS bhead,
-                   COALESCE(HEX(SUBSTR(embedding_blob, -16, 16)), '') AS btail,
-                   COALESCE(LENGTH(embedding), 0) AS elen
+                   COALESCE(HEX(SUBSTR(embedding_blob, 1, 16)), '') AS b0,
+                   COALESCE(HEX(SUBSTR(embedding_blob, 1 + CAST(LENGTH(embedding_blob) / 4 AS INTEGER), 16)), '') AS b1,
+                   COALESCE(HEX(SUBSTR(embedding_blob, 1 + CAST(LENGTH(embedding_blob) / 2 AS INTEGER), 16)), '') AS b2,
+                   COALESCE(HEX(SUBSTR(embedding_blob, 1 + CAST((LENGTH(embedding_blob) * 3) / 4 AS INTEGER), 16)), '') AS b3,
+                   COALESCE(HEX(SUBSTR(embedding_blob, -16, 16)), '') AS b4,
+                   COALESCE(LENGTH(embedding), 0) AS elen,
+                   COALESCE(SUBSTR(embedding, 1, 24), '') AS e0,
+                   COALESCE(SUBSTR(embedding, 1 + CAST(LENGTH(embedding) / 2 AS INTEGER), 24), '') AS e1,
+                   COALESCE(SUBSTR(embedding, -24, 24), '') AS e2
             FROM ide_agent_memory
             WHERE status = 'ACTIVE'
             ORDER BY id ASC
@@ -555,7 +583,7 @@ function computeActiveStoreFingerprint(db) {
             const r = rows[i];
             rolling = String(
                 fnv1a32(
-                    `${rolling}|${r.id}:${r.category}:${fnv1a32(String(r.content || ''))}:${fnv1a32(String(r.tags || ''))}:${r.blen}:${r.bhead}:${r.btail}:${r.elen}`
+                    `${rolling}|${r.id}:${r.category}:${r.created_at}:${r.updated_at}:${fnv1a32(String(r.content || ''))}:${fnv1a32(String(r.tags || ''))}:${r.blen}:${r.b0}:${r.b1}:${r.b2}:${r.b3}:${r.b4}:${r.elen}:${fnv1a32(String(r.e0))}:${fnv1a32(String(r.e1))}:${fnv1a32(String(r.e2))}`
                 )
             );
         }
@@ -565,8 +593,8 @@ function computeActiveStoreFingerprint(db) {
     }
 }
 
-function backfillRollupProjectIfNeeded(db, project) {
-    if (!project) return;
+function backfillRollupProjectIfNeeded(db, project, { readOnly = false, isCallerTx = false } = {}) {
+    if (!project || readOnly || isCallerTx) return;
     try {
         db.prepare(`UPDATE ide_episode_rollups SET project = ? WHERE project IS NULL`).run(project);
     } catch {}
@@ -583,6 +611,7 @@ function backfillRollupProjectIfNeeded(db, project) {
  * @param {number} [options.minRows]
  * @param {number} [options.maxWindowTurns=64]
  * @param {boolean} [options.forceRebuild=false]
+ * @param {boolean} [options.readOnly=false]
  * @returns {{ ok: boolean, active: boolean, rollupCount: number, directiveCount: number, rebuilt: boolean }}
  */
 export function ensureEpisodeRollups(db, options = {}) {
@@ -590,22 +619,36 @@ export function ensureEpisodeRollups(db, options = {}) {
         return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
     }
 
-    const resolvedMinRows = Math.max(
-        20,
-        Number(options.minRows ?? process.env.KRUSCH_ROLLUP_MIN_ROWS) || DEFAULT_MIN_ROWS
+    const resolvedMinRows = parsePositiveInt(
+        options.minRows ?? process.env.KRUSCH_ROLLUP_MIN_ROWS,
+        DEFAULT_MIN_ROWS,
+        20
     );
-    const resolvedMaxWindow = Math.max(8, Number(options.maxWindowTurns) || DEFAULT_MAX_WINDOW_TURNS);
+    const resolvedMaxWindow = parsePositiveInt(options.maxWindowTurns, DEFAULT_MAX_WINDOW_TURNS, 8);
     const forceRebuild = Boolean(options.forceRebuild);
+    const readOnly = Boolean(options.readOnly);
+    const isCallerTx = Boolean(db.isTransaction);
     const project = options.project ?? null;
 
+    if (readOnly && forceRebuild) {
+        return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
+    }
+
     const stmts = getCachedStatements(db);
-    const cached = rollupWatermarkCache.get(db);
-    if (!forceRebuild && cached) {
+    const cached = isCallerTx ? null : rollupWatermarkCache.get(db);
+    const projectCompatible = !project || !cached?.project || cached.project === project;
+    if (!forceRebuild && cached && projectCompatible) {
         const counterKey = readChangeCounters(db, stmts);
         if (counterKey !== null && cached.counterKey === counterKey) {
             if (cached.cnt < resolvedMinRows) {
                 if (cached.active) {
-                    purgeStaleRollupsIfPresent(db);
+                    if (readOnly) {
+                        return { ok: true, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
+                    }
+                    const purged = purgeStaleRollupsIfPresent(db, { readOnly });
+                    if (!purged) {
+                        return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
+                    }
                     cached.active = false;
                     cached.rollupCount = 0;
                     cached.directiveCount = 0;
@@ -615,8 +658,8 @@ export function ensureEpisodeRollups(db, options = {}) {
                 return { ok: true, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
             }
             if (cached.active && cached.maxWindow === resolvedMaxWindow) {
-                if (project && cached.project !== project) {
-                    backfillRollupProjectIfNeeded(db, project);
+                if (project && cached.project === null && !readOnly) {
+                    backfillRollupProjectIfNeeded(db, project, { readOnly, isCallerTx });
                     cached.project = project;
                     cached.counterKey = readChangeCounters(db, stmts);
                 }
@@ -650,17 +693,24 @@ export function ensureEpisodeRollups(db, options = {}) {
 
     const cnt = Number(stats?.cnt || 0);
     if (cnt < resolvedMinRows) {
-        purgeStaleRollupsIfPresent(db);
-        rollupWatermarkCache.set(db, {
-            counterKey: readChangeCounters(db, stmts),
-            cnt,
-            active: false,
-            maxWindow: resolvedMaxWindow,
-            watermark: '',
-            rollupCount: 0,
-            directiveCount: 0,
-            project
-        });
+        if (!readOnly) {
+            const purged = purgeStaleRollupsIfPresent(db, { readOnly });
+            if (!purged) {
+                return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
+            }
+        }
+        if (!isCallerTx && !readOnly) {
+            rollupWatermarkCache.set(db, {
+                counterKey: readChangeCounters(db, stmts),
+                cnt,
+                active: false,
+                maxWindow: resolvedMaxWindow,
+                watermark: '',
+                rollupCount: 0,
+                directiveCount: 0,
+                project
+            });
+        }
         return { ok: true, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
     }
 
@@ -668,9 +718,22 @@ export function ensureEpisodeRollups(db, options = {}) {
     const maxId = Number(stats.max_id || 0);
     const maxUpd = String(stats.max_upd || '');
     const storeFingerprint = computeActiveStoreFingerprint(db);
-    const watermark = `${cnt}:${minId}:${maxId}:${maxUpd}:${resolvedMaxWindow}:${storeFingerprint}`;
+    const expectedHashSuffix = `:w${resolvedMaxWindow}:${storeFingerprint}`;
+    const watermark = `${cnt}:${minId}:${maxId}:${maxUpd}:${resolvedMaxWindow}:${project || ''}:${storeFingerprint}`;
 
-    if (!ensureRollupSchema(db)) {
+    if (readOnly) {
+        let hasTable = false;
+        try {
+            hasTable = Boolean(
+                db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ide_episode_rollups'`).get()
+            );
+        } catch {
+            return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
+        }
+        if (!hasTable) {
+            return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
+        }
+    } else if (!ensureRollupSchema(db)) {
         return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
     }
 
@@ -690,32 +753,38 @@ export function ensureEpisodeRollups(db, options = {}) {
             const totals = stmts.rollupTotals.get();
             const rc = Number(totals?.rc || 0);
             const firstHashRow = rc > 0
-                ? db.prepare(`SELECT source_hash FROM ide_episode_rollups ORDER BY id ASC LIMIT 1`).get()
+                ? db.prepare(`SELECT source_hash, project FROM ide_episode_rollups ORDER BY id ASC LIMIT 1`).get()
                 : null;
             const fingerprintMatches = Boolean(
                 firstHashRow?.source_hash &&
-                String(firstHashRow.source_hash).endsWith(`:${storeFingerprint}`)
+                String(firstHashRow.source_hash).endsWith(expectedHashSuffix)
             );
+            const rowProjectMatches = !project || !firstHashRow?.project || firstHashRow.project === project;
             const boundsMatch =
                 rc > 0 &&
                 fingerprintMatches &&
+                rowProjectMatches &&
                 Number(totals.smin) === minId &&
                 Number(totals.emax) === maxId &&
                 Number(totals.tsum) === cnt &&
                 Number(totals.tmax) <= resolvedMaxWindow;
 
             if (cached && cached.watermark === watermark && boundsMatch && rc === cached.rollupCount) {
-                backfillRollupProjectIfNeeded(db, project);
-                rollupWatermarkCache.set(db, {
-                    counterKey: readChangeCounters(db, stmts),
-                    cnt,
-                    active: true,
-                    maxWindow: resolvedMaxWindow,
-                    watermark,
-                    rollupCount: cached.rollupCount,
-                    directiveCount: cached.directiveCount,
-                    project: project ?? cached.project ?? null
-                });
+                if (!readOnly && !isCallerTx && project && firstHashRow?.project === null) {
+                    backfillRollupProjectIfNeeded(db, project, { readOnly, isCallerTx });
+                }
+                if (!isCallerTx && !readOnly) {
+                    rollupWatermarkCache.set(db, {
+                        counterKey: readChangeCounters(db, stmts),
+                        cnt,
+                        active: true,
+                        maxWindow: resolvedMaxWindow,
+                        watermark,
+                        rollupCount: cached.rollupCount,
+                        directiveCount: cached.directiveCount,
+                        project: project ?? cached.project ?? null
+                    });
+                }
                 return {
                     ok: true,
                     active: true,
@@ -725,26 +794,27 @@ export function ensureEpisodeRollups(db, options = {}) {
                 };
             }
 
-            if (!cached && boundsMatch) {
-                backfillRollupProjectIfNeeded(db, project);
+            if (boundsMatch) {
+                if (!readOnly && !isCallerTx && project && firstHashRow?.project === null) {
+                    backfillRollupProjectIfNeeded(db, project, { readOnly, isCallerTx });
+                }
                 const dirRows = db.prepare(`SELECT directive_ids_json FROM ide_episode_rollups`).all();
                 let directiveCount = 0;
                 for (const dr of dirRows) {
-                    try {
-                        const arr = JSON.parse(dr.directive_ids_json);
-                        if (Array.isArray(arr)) directiveCount += arr.length;
-                    } catch {}
+                    directiveCount += safeParseIntArray(dr.directive_ids_json).length;
                 }
-                rollupWatermarkCache.set(db, {
-                    counterKey: readChangeCounters(db, stmts),
-                    cnt,
-                    active: true,
-                    maxWindow: resolvedMaxWindow,
-                    watermark,
-                    rollupCount: rc,
-                    directiveCount,
-                    project
-                });
+                if (!isCallerTx && !readOnly) {
+                    rollupWatermarkCache.set(db, {
+                        counterKey: readChangeCounters(db, stmts),
+                        cnt,
+                        active: true,
+                        maxWindow: resolvedMaxWindow,
+                        watermark,
+                        rollupCount: rc,
+                        directiveCount,
+                        project: project ?? firstHashRow?.project ?? null
+                    });
+                }
                 return {
                     ok: true,
                     active: true,
@@ -758,151 +828,158 @@ export function ensureEpisodeRollups(db, options = {}) {
         }
     }
 
-    let rawRows;
-    try {
-        rawRows = db.prepare(`
-            SELECT id, category, content, tags, embedding, embedding_blob, created_at
-            FROM ide_agent_memory
-            WHERE status = 'ACTIVE'
-            ORDER BY id ASC
-        `).all();
-    } catch {
+    if (readOnly) {
         return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
     }
 
-    if (rawRows.length < resolvedMinRows) {
-        purgeStaleRollupsIfPresent(db);
-        return { ok: true, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
-    }
-
-    const parsedRows = new Array(rawRows.length);
-    const corpusDf = new Map();
-
-    for (let i = 0; i < rawRows.length; i++) {
-        const meta = parseRowMetadata(rawRows[i]);
-        parsedRows[i] = meta;
-        for (const stem of meta.stemCounts.keys()) {
-            corpusDf.set(stem, (corpusDf.get(stem) || 0) + 1);
-        }
-    }
-
-    const totalDocs = parsedRows.length;
-    const corpusIdf = new Map();
-    for (const [stem, df] of corpusDf) {
-        corpusIdf.set(stem, Math.log(1 + totalDocs / (1 + df)));
-    }
-
-    // Group contiguous rows by session_id (or contiguous null-session runs), assign cumulative sessionPos, then chunk into maxWindowTurns
-    const windows = [];
-    const sessionPosBySession = new Map();
-    const winIdxBySession = new Map();
-    let nullWinIdx = 0;
-    let runStart = 0;
-    while (runStart < parsedRows.length) {
-        const runSessionId = parsedRows[runStart].sessionId;
-        let runEnd = runStart + 1;
-        while (runEnd < parsedRows.length && parsedRows[runEnd].sessionId === runSessionId) {
-            runEnd++;
-        }
-        if (runSessionId === null) {
-            for (let k = runStart; k < runEnd; k++) {
-                parsedRows[k].sessionPos = Infinity;
-            }
-            for (let offset = runStart; offset < runEnd; offset += resolvedMaxWindow) {
-                const slice = parsedRows.slice(offset, Math.min(runEnd, offset + resolvedMaxWindow));
-                windows.push({
-                    sessionId: null,
-                    windowIndex: nullWinIdx++,
-                    rows: slice
-                });
-            }
-        } else {
-            let nextPos = sessionPosBySession.get(runSessionId) || 0;
-            for (let k = runStart; k < runEnd; k++) {
-                parsedRows[k].sessionPos = nextPos++;
-            }
-            sessionPosBySession.set(runSessionId, nextPos);
-
-            let winIdx = winIdxBySession.get(runSessionId) || 0;
-            for (let offset = runStart; offset < runEnd; offset += resolvedMaxWindow) {
-                const slice = parsedRows.slice(offset, Math.min(runEnd, offset + resolvedMaxWindow));
-                windows.push({
-                    sessionId: runSessionId,
-                    windowIndex: winIdx++,
-                    rows: slice
-                });
-            }
-            winIdxBySession.set(runSessionId, winIdx);
-        }
-        runStart = runEnd;
-    }
-
-    const reusableAcc = new Float64Array(CENTROID_DIM);
-    const rollupRecords = [];
-    let totalDirectiveCount = 0;
-
-    for (const win of windows) {
-        const { sessionId, windowIndex, rows } = win;
-        const startMemoryId = rows[0].id;
-        const endMemoryId = rows[rows.length - 1].id;
-        const childIds = rows.map(r => r.id);
-        const directiveIds = [];
-        const windowTf = new Map();
-        const hashParts = [`${sessionId ?? 'null'}:${windowIndex}:${startMemoryId}:${endMemoryId}`];
-
-        for (const r of rows) {
-            if (r.isDirective) directiveIds.push(r.id);
-            const rowBoost = r.isDirective ? 1.35 : (r.isStateTransition ? 1.25 : 1.0);
-            for (const [stem, tf] of r.stemCounts) {
-                windowTf.set(stem, (windowTf.get(stem) || 0) + tf * rowBoost);
-            }
-            hashParts.push(`${r.id}:${fnv1a32(r.sanitizedBody)}`);
-        }
-
-        totalDirectiveCount += directiveIds.length;
-
-        const scoredStems = [];
-        for (const [stem, tf] of windowTf) {
-            const idf = corpusIdf.get(stem) || 1;
-            scoredStems.push([stem, tf * idf]);
-        }
-        scoredStems.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-        const topStems = scoredStems.slice(0, TOP_STEM_LIMIT).map(entry => entry[0]);
-
-        const summary = buildExtractiveEpisodeSummary(rows, corpusIdf);
-        const timeRange = computeWindowTimeRange(rows);
-        const embeddingBlob = computeSalienceCentroidBlob(rows, reusableAcc);
-        const sourceHash = `${fnv1a32(hashParts.join('|'))}:${storeFingerprint}`;
-
-        rollupRecords.push({
-            project,
-            sessionId,
-            windowIndex,
-            startMemoryId,
-            endMemoryId,
-            turnCount: rows.length,
-            childIdsJson: JSON.stringify(childIds),
-            directiveIdsJson: JSON.stringify(directiveIds),
-            timeRange,
-            summary,
-            topStemsJson: JSON.stringify(topStems),
-            embeddingBlob,
-            sourceHash
-        });
-    }
-
+    let rebuildOutcome;
     try {
-        const clearStmt = db.prepare(`DELETE FROM ide_episode_rollups`);
-        const insertStmt = db.prepare(`
-            INSERT INTO ide_episode_rollups (
-                project, session_id, window_index, start_memory_id, end_memory_id,
-                turn_count, child_ids_json, directive_ids_json, time_range,
-                summary, top_stems_json, embedding_blob, source_hash
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
+        rebuildOutcome = withTransaction(db, () => {
+            const rawRows = db.prepare(`
+                SELECT id, category, content, tags, embedding, embedding_blob, created_at
+                FROM ide_agent_memory
+                WHERE status = 'ACTIVE'
+                ORDER BY id ASC
+            `).all();
 
-        withTransaction(db, () => {
+            if (rawRows.length < resolvedMinRows) {
+                const purged = purgeStaleRollupsIfPresent(db, { readOnly: false });
+                if (!purged) {
+                    return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false, commitWatermark: '' };
+                }
+                return { ok: true, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false, commitCnt: rawRows.length, commitWatermark: '' };
+            }
+
+            const txStats = stmts.activeStats.get();
+            const txFingerprint = computeActiveStoreFingerprint(db);
+            const txWatermark = `${Number(txStats?.cnt || rawRows.length)}:${Number(txStats?.min_id || 0)}:${Number(txStats?.max_id || 0)}:${String(txStats?.max_upd || '')}:${resolvedMaxWindow}:${project || ''}:${txFingerprint}`;
+
+            const parsedRows = new Array(rawRows.length);
+            const corpusDf = new Map();
+
+            for (let i = 0; i < rawRows.length; i++) {
+                const meta = parseRowMetadata(rawRows[i]);
+                parsedRows[i] = meta;
+                for (const stem of meta.stemCounts.keys()) {
+                    corpusDf.set(stem, (corpusDf.get(stem) || 0) + 1);
+                }
+            }
+
+            const totalDocs = parsedRows.length;
+            const corpusIdf = new Map();
+            for (const [stem, df] of corpusDf) {
+                corpusIdf.set(stem, Math.log(1 + totalDocs / (1 + df)));
+            }
+
+            // Group contiguous rows by session_id (or contiguous null-session runs), assign cumulative sessionPos, then chunk into maxWindowTurns
+            const windows = [];
+            const sessionPosBySession = new Map();
+            const winIdxBySession = new Map();
+            let nullWinIdx = 0;
+            let runStart = 0;
+            while (runStart < parsedRows.length) {
+                const runSessionId = parsedRows[runStart].sessionId;
+                let runEnd = runStart + 1;
+                while (runEnd < parsedRows.length && parsedRows[runEnd].sessionId === runSessionId) {
+                    runEnd++;
+                }
+                if (runSessionId === null) {
+                    for (let k = runStart; k < runEnd; k++) {
+                        parsedRows[k].sessionPos = Infinity;
+                    }
+                    for (let offset = runStart; offset < runEnd; offset += resolvedMaxWindow) {
+                        const slice = parsedRows.slice(offset, Math.min(runEnd, offset + resolvedMaxWindow));
+                        windows.push({
+                            sessionId: null,
+                            windowIndex: nullWinIdx++,
+                            rows: slice
+                        });
+                    }
+                } else {
+                    let nextPos = sessionPosBySession.get(runSessionId) || 0;
+                    for (let k = runStart; k < runEnd; k++) {
+                        parsedRows[k].sessionPos = nextPos++;
+                    }
+                    sessionPosBySession.set(runSessionId, nextPos);
+
+                    let winIdx = winIdxBySession.get(runSessionId) || 0;
+                    for (let offset = runStart; offset < runEnd; offset += resolvedMaxWindow) {
+                        const slice = parsedRows.slice(offset, Math.min(runEnd, offset + resolvedMaxWindow));
+                        windows.push({
+                            sessionId: runSessionId,
+                            windowIndex: winIdx++,
+                            rows: slice
+                        });
+                    }
+                    winIdxBySession.set(runSessionId, winIdx);
+                }
+                runStart = runEnd;
+            }
+
+            const reusableAcc = new Float64Array(CENTROID_DIM);
+            const rollupRecords = [];
+            let totalDirectiveCount = 0;
+
+            for (const win of windows) {
+                const { sessionId, windowIndex, rows } = win;
+                const startMemoryId = rows[0].id;
+                const endMemoryId = rows[rows.length - 1].id;
+                const childIds = rows.map(r => r.id);
+                const directiveIds = [];
+                const windowTf = new Map();
+                const hashParts = [`${sessionId ?? 'null'}:${windowIndex}:${startMemoryId}:${endMemoryId}`];
+
+                for (const r of rows) {
+                    if (r.isDirective) directiveIds.push(r.id);
+                    const rowBoost = r.isDirective ? 1.35 : (r.isStateTransition ? 1.25 : 1.0);
+                    for (const [stem, tf] of r.stemCounts) {
+                        windowTf.set(stem, (windowTf.get(stem) || 0) + tf * rowBoost);
+                    }
+                    hashParts.push(`${r.id}:${fnv1a32(r.sanitizedBody)}`);
+                }
+
+                totalDirectiveCount += directiveIds.length;
+
+                const scoredStems = [];
+                for (const [stem, tf] of windowTf) {
+                    const idf = corpusIdf.get(stem) || 1;
+                    scoredStems.push([stem, tf * idf]);
+                }
+                scoredStems.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+                const topStems = scoredStems.slice(0, TOP_STEM_LIMIT).map(entry => entry[0]);
+
+                const summary = buildExtractiveEpisodeSummary(rows, corpusIdf);
+                const timeRange = computeWindowTimeRange(rows);
+                const embeddingBlob = computeSalienceCentroidBlob(rows, reusableAcc);
+                const sourceHash = `${fnv1a32(hashParts.join('|'))}:w${resolvedMaxWindow}:${txFingerprint}`;
+
+                rollupRecords.push({
+                    project,
+                    sessionId,
+                    windowIndex,
+                    startMemoryId,
+                    endMemoryId,
+                    turnCount: rows.length,
+                    childIdsJson: JSON.stringify(childIds),
+                    directiveIdsJson: JSON.stringify(directiveIds),
+                    timeRange,
+                    summary,
+                    topStemsJson: JSON.stringify(topStems),
+                    embeddingBlob,
+                    sourceHash
+                });
+            }
+
+            const clearStmt = db.prepare(`DELETE FROM ide_episode_rollups`);
+            const insertStmt = db.prepare(`
+                INSERT INTO ide_episode_rollups (
+                    project, session_id, window_index, start_memory_id, end_memory_id,
+                    turn_count, child_ids_json, directive_ids_json, time_range,
+                    summary, top_stems_json, embedding_blob, source_hash
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `);
+
             clearStmt.run();
             for (const rec of rollupRecords) {
                 insertStmt.run(
@@ -921,28 +998,44 @@ export function ensureEpisodeRollups(db, options = {}) {
                     rec.sourceHash
                 );
             }
+
+            return {
+                ok: true,
+                active: true,
+                rollupCount: rollupRecords.length,
+                directiveCount: totalDirectiveCount,
+                rebuilt: true,
+                commitCnt: rawRows.length,
+                commitWatermark: txWatermark
+            };
         });
     } catch {
         return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
     }
 
-    rollupWatermarkCache.set(db, {
-        counterKey: readChangeCounters(db, stmts),
-        cnt: rawRows.length,
-        active: true,
-        maxWindow: resolvedMaxWindow,
-        watermark,
-        rollupCount: rollupRecords.length,
-        directiveCount: totalDirectiveCount,
-        project
-    });
+    if (!rebuildOutcome.ok) {
+        return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
+    }
+
+    if (!isCallerTx) {
+        rollupWatermarkCache.set(db, {
+            counterKey: readChangeCounters(db, stmts),
+            cnt: rebuildOutcome.commitCnt,
+            active: rebuildOutcome.active,
+            maxWindow: resolvedMaxWindow,
+            watermark: rebuildOutcome.commitWatermark,
+            rollupCount: rebuildOutcome.rollupCount,
+            directiveCount: rebuildOutcome.directiveCount,
+            project
+        });
+    }
 
     return {
         ok: true,
-        active: true,
-        rollupCount: rollupRecords.length,
-        directiveCount: totalDirectiveCount,
-        rebuilt: true
+        active: rebuildOutcome.active,
+        rollupCount: rebuildOutcome.rollupCount,
+        directiveCount: rebuildOutcome.directiveCount,
+        rebuilt: rebuildOutcome.rebuilt
     };
 }
 
@@ -953,8 +1046,13 @@ function safeParseIntArray(jsonStr) {
         if (!Array.isArray(arr)) return [];
         const out = [];
         for (let i = 0; i < arr.length; i++) {
-            const n = Number(arr[i]);
-            if (Number.isFinite(n)) out.push(n);
+            const v = arr[i];
+            if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) {
+                out.push(v);
+            } else if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
+                const n = Number(v.trim());
+                if (Number.isSafeInteger(n) && n >= 0) out.push(n);
+            }
         }
         return out;
     } catch {
@@ -1072,10 +1170,11 @@ export function searchEpisodeRollups(db, options = {}) {
         sequenceOrderMode = false,
         generativeAdvisoryMode = false,
         maxPanoramaTokens = 360,
-        minRows
+        minRows,
+        readOnly = false
     } = options;
 
-    const ensured = ensureEpisodeRollups(db, { minRows, project });
+    const ensured = ensureEpisodeRollups(db, { minRows, project, readOnly: Boolean(readOnly) });
     if (!ensured.active) {
         return emptyResult(ensured.ok);
     }
@@ -1393,7 +1492,16 @@ export function searchEpisodeRollups(db, options = {}) {
 
     // Build chronological panoramaMarkdown on macro/sequence queries when >= 4 episodes & budget >= 80 tokens
     let panoramaMarkdown = '';
-    const resolvedPanoramaBudget = Number(maxPanoramaTokens) || 0;
+    const resolvedPanoramaBudget = (
+        maxPanoramaTokens !== undefined &&
+        maxPanoramaTokens !== null &&
+        typeof maxPanoramaTokens !== 'boolean' &&
+        !(typeof maxPanoramaTokens === 'string' && maxPanoramaTokens.trim() === '') &&
+        Number.isFinite(Number(maxPanoramaTokens)) &&
+        Number(maxPanoramaTokens) > 0
+    )
+        ? Math.floor(Number(maxPanoramaTokens))
+        : 0;
     if (isMacroMode && selectedEpisodes.length >= 4 && resolvedPanoramaBudget >= 80) {
         const chronological = [...selectedEpisodes].sort((a, b) => a.startMemoryId - b.startMemoryId || a.id - b.id);
         const header = '#### 🗂️ Hierarchical Episode Panorama\n';
@@ -1412,17 +1520,38 @@ export function searchEpisodeRollups(db, options = {}) {
                 metaParts.push(ep.timeRange);
             }
             const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(' · ')})` : '';
+            const linePrefix = `- **Episode #${ep.ordinal}${metaSuffix}**: `;
             const cleanSum = truncateCleanly(ep.summary, perLineSummaryChars);
-            const line = `- **Episode #${ep.ordinal}${metaSuffix}**: ${cleanSum}`;
+            const line = `${linePrefix}${cleanSum}`;
             const nextCandidate = `${header}${[...bulletLines, line].join('\n')}\n`;
             if (estimateTokens(nextCandidate) > resolvedPanoramaBudget) {
-                if (bulletLines.length === 0) {
-                    const fallbackChars = Math.max(32, resolvedPanoramaBudget * 4 - header.length - 36);
-                    const minLine = `- **Episode #${ep.ordinal}${metaSuffix}**: ${truncateCleanly(ep.summary, fallbackChars)}`;
-                    const minCandidate = `${header}${minLine}\n`;
-                    if (estimateTokens(minCandidate) <= resolvedPanoramaBudget) {
-                        bulletLines.push(minLine);
+                const usedChars = header.length + bulletLines.reduce((acc, l) => acc + l.length + 1, 0);
+                const remainingChars = resolvedPanoramaBudget * 4 - usedChars - 1;
+                if (remainingChars >= 32) {
+                    let effectivePrefix = linePrefix;
+                    if (remainingChars - effectivePrefix.length < 24 && metaSuffix.length > 0) {
+                        const basePrefixLen = `- **Episode #${ep.ordinal} ()**: `.length;
+                        const maxMetaLen = Math.max(0, remainingChars - basePrefixLen - 24);
+                        if (maxMetaLen >= 8) {
+                            const compactMeta = truncateCleanly(metaParts.join(' · '), maxMetaLen);
+                            effectivePrefix = `- **Episode #${ep.ordinal} (${compactMeta})**: `;
+                        } else {
+                            effectivePrefix = `- **Episode #${ep.ordinal}**: `;
+                        }
                     }
+                    const fallbackChars = Math.max(0, remainingChars - effectivePrefix.length);
+                    if (fallbackChars >= 16) {
+                        const minLine = `${effectivePrefix}${truncateCleanly(ep.summary, fallbackChars)}`;
+                        const minCandidate = `${header}${[...bulletLines, minLine].join('\n')}\n`;
+                        if (estimateTokens(minCandidate) <= resolvedPanoramaBudget) {
+                            bulletLines.push(minLine);
+                            continue;
+                        }
+                    }
+                }
+                if (bulletLines.length === 0) {
+                    // Skip an oversized Episode #1 so subsequent episodes can still populate the panorama
+                    continue;
                 }
                 break;
             }

@@ -26,9 +26,11 @@ import {
     normalizeGovernanceContract,
     computeSpanProximityFeatures,
     extractRelationalGraphAnchors,
+    probeRelationalMemoryGraph,
     calibrateMultiArmFusion,
     calibrateInformationTheoreticRelevance
 } from '../src/unified-retrieval.js';
+import { hasProvenanceColumn } from '../src/retrieval-calibration.js';
 import { pool } from '../db/pool.js';
 
 function makeDenseVec(components = [], seed = 1, dim = 1024) {
@@ -1062,5 +1064,180 @@ test('Pillar 4 (INV-V2-09): Zero-LLM Calibrated Feature Fusion (FERN) & Relation
         assert.equal(evaluateMemRsiKeepGate(baseMetrics, abstRegressed).keep, false);
         assert.match(evaluateMemRsiKeepGate(baseMetrics, abstRegressed).reason, /ABSTENTION_REGRESSION/);
         assert.equal(evaluateMemRsiKeepGate(baseMetrics, marginalMetrics).keep, false);
+    });
+
+    await t.test('7. Wave 3B Regressions: rawScore immutability, <0.50 cap, EXPLICIT_MEMORY_ID_RE, 0.58 cliff, evalPool filters, [.-] spans, config idempotency & MemRSI edge cases', () => {
+        // C4-01 + S5-01 + S5-02: rawScore stays strictly immutable, <0.50 capped strictly <0.50, NaN doesn't poison pool
+        const capPool = [
+            { id: 10, category: 'lesson', content: 'alpha beta gamma', rawScore: 0.485, score: 0.485, rawSemanticScore: 0.65, semanticScore: 0.85, idfOverlap: 0.9, userOverlap: 0.9 },
+            { id: 20, category: 'lesson', content: 'alpha beta gamma', rawScore: 0.80, score: 0.80, rawSemanticScore: 0.75, semanticScore: 0.85, idfOverlap: 0.9, userOverlap: 0.9 },
+            { id: 30, category: 'lesson', content: 'noise row', rawScore: NaN, score: 0.10, rawSemanticScore: NaN, semanticScore: NaN, idfOverlap: NaN, userOverlap: NaN }
+        ];
+        calibrateMultiArmFusion(capPool, { evalStems: ['alpha', 'beta', 'gamma'], distinctiveStems: ['alpha', 'beta', 'gamma'], hasRealQueryEmbedding: true });
+        assert.equal(capPool[0].rawScore, 0.485, 'rawScore must be immutable');
+        assert.ok(capPool[0].score < 0.50, `Pre-cal rawScore < 0.50 must stay < 0.50, got ${capPool[0].score}`);
+        assert.equal(capPool[1].rawScore, 0.80, 'rawScore >= 0.50 must also stay immutable');
+        assert.equal(Number.isFinite(capPool[1].score), true, 'NaN feature must not poison pool');
+        assert.equal(capPool[2].score, 0.10, 'NaN rawScore must not climb to 0.46');
+
+        // S5-11: infoWeight: 0 is a strict no-op (no score clamp or _unclampedScore drift)
+        const zeroInfoPool = [
+            { id: 1, content: 'alpha beta', rawScore: 1.0, score: 1.0, _unclampedScore: 1.0 },
+            { id: 2, content: 'gamma delta', rawScore: 0.8, score: 0.8, _unclampedScore: 0.8 }
+        ];
+        const zeroOut = calibrateInformationTheoreticRelevance('alpha beta', zeroInfoPool, { infoWeight: 0 });
+        assert.equal(zeroOut.calibratedCount, 0);
+        assert.equal(zeroInfoPool[0].score, 1.0);
+        assert.equal(zeroInfoPool[0]._unclampedScore, 1.0);
+
+        // C4-01 on calibrateInformationTheoreticRelevance: rawScore immutable & <0.50 capped <0.50
+        const infoCapPool = [
+            { id: 1, content: 'alpha raretoken', rawScore: 0.48, score: 0.48, _unclampedScore: 0.48, idfOverlap: 0.9, userOverlap: 0.9 },
+            { id: 2, content: 'generic filler '.repeat(20), rawScore: 0.70, score: 0.70, _unclampedScore: 0.70, idfOverlap: 0.1, userOverlap: 0.1 }
+        ];
+        calibrateInformationTheoreticRelevance('alpha raretoken', infoCapPool, { infoWeight: 0.40 });
+        assert.equal(infoCapPool[0].rawScore, 0.48);
+        assert.ok(infoCapPool[0].score < 0.50);
+        assert.equal(infoCapPool[1].rawScore, 0.70);
+
+        // S5-12: omitting harnessConfig vs {} vs DEFAULT produces identical lexical scores
+        const makeLexPool = () => ([
+            { id: 1, content: 'alpha beta', rawScore: 0.70, score: 0.70, idfOverlap: 0.8, userOverlap: 0.8 },
+            { id: 2, content: 'alpha only', rawScore: 0.60, score: 0.60, idfOverlap: 0.4, userOverlap: 0.4 }
+        ]);
+        const pOmit = makeLexPool();
+        const pEmpty = makeLexPool();
+        const pDef = makeLexPool();
+        calibrateMultiArmFusion(pOmit, { evalStems: ['alpha', 'beta'], hasRealQueryEmbedding: false });
+        calibrateMultiArmFusion(pEmpty, { evalStems: ['alpha', 'beta'], hasRealQueryEmbedding: false, harnessConfig: {} });
+        calibrateMultiArmFusion(pDef, { evalStems: ['alpha', 'beta'], hasRealQueryEmbedding: false, harnessConfig: DEFAULT_RETRIEVAL_HARNESS_CONFIG });
+        assert.equal(pOmit[0].score, pEmpty[0].score);
+        assert.equal(pOmit[0].score, pDef[0].score);
+
+        // S5-13 + S5-34: normalizeRetrievalHarnessConfig idempotency & whitespace/array rejection
+        const extremeCfg = normalizeRetrievalHarnessConfig({
+            rrfK: '  ',
+            rrfWeight: 0.70,
+            semZWeight: 0.02,
+            idfZWeight: 0.02,
+            spanWeight: 0.02,
+            concordanceWeight: [],
+            priorWeight: 0,
+            deltaScale: '   '
+        });
+        assert.equal(extremeCfg.rrfK, DEFAULT_RETRIEVAL_HARNESS_CONFIG.rrfK);
+        assert.equal(extremeCfg.deltaScale, DEFAULT_RETRIEVAL_HARNESS_CONFIG.deltaScale);
+        assert.ok(extremeCfg.rrfWeight <= 0.70 + 1e-6);
+        assert.deepEqual(normalizeRetrievalHarnessConfig(extremeCfg), extremeCfg);
+
+        // S5-14: tied candidates break ties newest-ID-first inside buildPositiveArmRanks
+        const tiedPool = [
+            { id: 5, content: 'alpha beta', rawScore: 0.70, score: 0.70, idfOverlap: 0.8, userOverlap: 0.8 },
+            { id: 50, content: 'alpha beta', rawScore: 0.70, score: 0.70, idfOverlap: 0.8, userOverlap: 0.8 }
+        ];
+        calibrateMultiArmFusion(tiedPool, { evalStems: ['alpha', 'beta'], hasRealQueryEmbedding: false });
+        assert.ok(tiedPool[1]._fernScore > tiedPool[0]._fernScore, 'Newer ID #50 must beat older tied ID #5');
+
+        // S5-16: EXPLICIT_MEMORY_ID_RE ignores Turn #2 / pass #18 / PR #2 while keeping Memory #17 / rule #5 / ref #17
+        const noisyAnchors = extractRelationalGraphAnchors({
+            id: 99,
+            content: '[Session 4 | Turn #2] Reviewed pass #18 and PR #2; see Memory #17, rule #5, and (ref #42).'
+        });
+        assert.deepEqual(noisyAnchors.explicitMemoryIds.sort((a, b) => a - b), [5, 17, 42]);
+
+        // C4-02 + S5-33: [.-] dotted/hyphenated tokens & consistent (matchedStemCount, minWindowTokens)
+        const dotSpan = computeSpanProximityFeatures('fixed sha-256 drift in sqlite-engine.js', ['sqlite-engine.js', 'sha-256']);
+        assert.ok(dotSpan.spanTightness > 0.5, `Expected high tightness on [.-] tokens, got ${dotSpan.spanTightness}`);
+        const blendSpan = computeSpanProximityFeatures(
+            'alpha ' + 'pad '.repeat(12) + 'beta',
+            ['alpha', 'beta'],
+            'alpha'
+        );
+        assert.ok(blendSpan.minWindowTokens >= blendSpan.matchedStemCount, `Impossible tuple: ${JSON.stringify(blendSpan)}`);
+
+        // S5-03 + S5-04 + S5-15 + S5-17 + C4-05: probeRelationalMemoryGraph checks
+        const qVec = makeDenseVec([[0, 1.0]], 11);
+        const posVec = makeDenseVec([[0, 0.25], [3, 0.96]], 12); // positive cosine
+        const negVec = makeDenseVec([[0, -0.60], [4, 0.80]], 13); // negative cosine
+        const seedVec = makeDenseVec([[0, 0.95], [5, 0.31]], 14);
+        const rows = [
+            { id: 1, category: 'decision', status: 'ACTIVE', content: 'Primary seed memory with zero outgoing refs.', embedding: JSON.stringify(seedVec) },
+            { id: 2, category: 'invariant', status: 'ACTIVE', content: 'Reverse ref citing Memory #1 with positive vector.', embedding: JSON.stringify(posVec) },
+            { id: 3, category: 'invariant', status: 'ACTIVE', content: 'Reverse ref citing Memory #1 with negative vector.', embedding: JSON.stringify(negVec) },
+            { id: 4, category: 'invariant', status: 'SUPERSEDED', content: 'Superseded reverse ref citing Memory #1.', embedding: JSON.stringify(posVec) },
+            { id: 5, category: 'lesson', status: 'ACTIVE', content: 'Wrong category reverse ref citing Memory #1.', embedding: JSON.stringify(posVec) },
+            { id: 6, category: 'invariant', status: 'ACTIVE', content: 'Isotropic neighbor citing Memory #1.', _isEntityOnlyIsotropicNeighbor: true, embedding: JSON.stringify(posVec) }
+        ];
+        const mockDb = {
+            prepare(sql) {
+                if (sql.includes('PRAGMA table_info')) return { all: () => [{ name: 'provenance' }] };
+                return { all: () => [] };
+            }
+        };
+        const probeOut = probeRelationalMemoryGraph(mockDb, {
+            rawQuery: 'test query',
+            queryEmbedding: qVec,
+            hasRealQueryEmbedding: true,
+            distinctiveStems: ['seed', 'alpha'],
+            evalStems: ['seed', 'alpha'],
+            hop1Items: [{ id: 1, rawScore: 0.72, score: 0.72, content: rows[0].content, category: 'decision', status: 'ACTIVE' }],
+            candidateMap: new Map(rows.map(r => [r.id, r])),
+            allCandidateRows: rows,
+            normCategory: null
+        });
+        assert.equal(probeOut.ok, true);
+        assert.ok(probeOut.relationalBoostById.has(2), 'REVERSE_ID_REF must trigger even when seed has no outgoing links');
+        assert.ok(!probeOut.relationalBoostById.has(4), 'SUPERSEDED row must be filtered out of evalPool');
+        assert.ok(!probeOut.relationalBoostById.has(6), 'Entity-only isotropic neighbor must be excluded without uncovered stem');
+        if (probeOut.relationalBoostById.has(3)) {
+            assert.ok(
+                probeOut.relationalBoostById.get(2).probeScore > probeOut.relationalBoostById.get(3).probeScore,
+                'Positive cosine must beat negative cosine (no 0.58 zero-cosine cliff)'
+            );
+        }
+
+        const catOut = probeRelationalMemoryGraph(mockDb, {
+            rawQuery: 'test query',
+            queryEmbedding: qVec,
+            hasRealQueryEmbedding: true,
+            distinctiveStems: ['seed'],
+            evalStems: ['seed'],
+            hop1Items: [{ id: 1, rawScore: 0.72, score: 0.72, content: rows[0].content, category: 'decision', status: 'ACTIVE' }],
+            candidateMap: new Map(rows.map(r => [r.id, r])),
+            allCandidateRows: rows,
+            normCategory: 'invariant'
+        });
+        assert.ok(!catOut.relationalBoostById.has(5), 'normCategory filter must exclude wrong-category rows from evalPool');
+
+        // S5-25: transient PRAGMA error must not latch hasProvenanceColumn = false
+        let pragmaCalls = 0;
+        const flakyDb = {
+            prepare() {
+                pragmaCalls++;
+                if (pragmaCalls === 1) throw new Error('SQLITE_BUSY');
+                return { all: () => [{ name: 'provenance' }] };
+            }
+        };
+        assert.equal(hasProvenanceColumn(flakyDb), false);
+        assert.equal(hasProvenanceColumn(flakyDb), true);
+
+        // S5-28: best_packed_rank > 5 with omitted rankedPool preserves best_packed_rank
+        const deepPacked = diagnoseRetrievalFailureTrace({
+            goldIds: ['G1'],
+            packedIds: ['A', 'B', 'C', 'D', 'E', 'F', 'G1'],
+            rankedPool: []
+        });
+        assert.equal(deepPacked.best_packed_rank, 7);
+        assert.equal(deepPacked.failure_mode, 'deep_rank_miss');
+
+        // S5-10 + S5-27: evaluateMemRsiKeepGate validates metrics & uses symmetric epsilon
+        const baseMetrics = { hit_at_1_pct: 42.0, hit_at_5_pct: 64.0, mrr_pct: 51.0, packed_recall_pct: 63.0, abstention_rate_pct: 0.0 };
+        assert.equal(evaluateMemRsiKeepGate({ hit_at_1_pct: 50 }, { hit_at_1_pct: 60 }).keep, false);
+        assert.equal(evaluateMemRsiKeepGate(baseMetrics, { ...baseMetrics, abstention_rate_pct: NaN }).reason, 'REJECTED_INVALID_METRICS');
+        assert.equal(evaluateMemRsiKeepGate(baseMetrics, { ...baseMetrics, hit_at_1_pct: 105 }).reason, 'REJECTED_INVALID_METRICS');
+        assert.equal(evaluateMemRsiKeepGate(baseMetrics, baseMetrics, { minUtilityGainPct: 0 }).keep, false);
+        const epsBase = { hit_at_1_pct: 50, hit_at_5_pct: 90, mrr_pct: 50, packed_recall_pct: 50, abstention_rate_pct: 0 };
+        const epsCand = { hit_at_1_pct: 51, hit_at_5_pct: 89.85, mrr_pct: 50, packed_recall_pct: 50, abstention_rate_pct: 0 };
+        assert.equal(evaluateMemRsiKeepGate(epsBase, epsCand, { maxHit5DropPct: 0.15 }).keep, true);
     });
 });

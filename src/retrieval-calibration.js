@@ -49,10 +49,97 @@ export const DEFAULT_RETRIEVAL_HARNESS_CONFIG = Object.freeze({
 });
 
 function clampFiniteNumber(val, fallback, min, max) {
-    if (typeof val === 'boolean' || val === null || val === undefined || val === '') return fallback;
-    const num = Number(val);
-    if (!Number.isFinite(num)) return fallback;
-    return Math.min(max, Math.max(min, num));
+    if (typeof val === 'number') {
+        if (!Number.isFinite(val)) return fallback;
+        return Math.min(max, Math.max(min, val));
+    }
+    if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (trimmed === '') return fallback;
+        const num = Number(trimmed);
+        if (!Number.isFinite(num)) return fallback;
+        return Math.min(max, Math.max(min, num));
+    }
+    return fallback;
+}
+
+/**
+ * Projects a non-negative weight vector onto the bounded probability simplex:
+ * sum(w_i) === 1 and min_i <= w_i <= max_i for every component.
+ * Guarantees idempotent normalization without violating per-weight bounds.
+ */
+function projectBoundedSimplex(rawWeights, mins, maxs) {
+    const n = rawWeights.length;
+    const w = rawWeights.slice();
+    const fixed = new Array(n).fill(false);
+
+    let total = w.reduce((acc, v) => acc + v, 0);
+    if (!Number.isFinite(total) || total <= 0) {
+        return [
+            DEFAULT_RETRIEVAL_HARNESS_CONFIG.rrfWeight,
+            DEFAULT_RETRIEVAL_HARNESS_CONFIG.semZWeight,
+            DEFAULT_RETRIEVAL_HARNESS_CONFIG.idfZWeight,
+            DEFAULT_RETRIEVAL_HARNESS_CONFIG.spanWeight,
+            DEFAULT_RETRIEVAL_HARNESS_CONFIG.concordanceWeight,
+            DEFAULT_RETRIEVAL_HARNESS_CONFIG.priorWeight
+        ];
+    }
+
+    // Normalize first so proportional ratios are preserved before enforcing bounds
+    for (let i = 0; i < n; i++) w[i] = w[i] / total;
+
+    for (let iter = 0; iter < n + 2; iter++) {
+        let clampedAny = false;
+        let fixedSum = 0;
+        let freeSum = 0;
+        for (let i = 0; i < n; i++) {
+            if (fixed[i]) {
+                fixedSum += w[i];
+            } else {
+                freeSum += w[i];
+            }
+        }
+        const targetFree = Math.max(0, 1 - fixedSum);
+        if (freeSum > 0) {
+            const scale = targetFree / freeSum;
+            for (let i = 0; i < n; i++) {
+                if (!fixed[i]) w[i] *= scale;
+            }
+        }
+        for (let i = 0; i < n; i++) {
+            if (fixed[i]) continue;
+            if (w[i] < mins[i] - 1e-12) {
+                w[i] = mins[i];
+                fixed[i] = true;
+                clampedAny = true;
+            } else if (w[i] > maxs[i] + 1e-12) {
+                w[i] = maxs[i];
+                fixed[i] = true;
+                clampedAny = true;
+            }
+        }
+        if (!clampedAny) break;
+    }
+
+    const rounded = w.map(v => Number(v.toFixed(6)));
+    // Absorb tiny 1e-6 rounding residual into the largest component with headroom so sum === 1.0 and normalization is strictly idempotent
+    const roundedSum = rounded.reduce((acc, v) => acc + v, 0);
+    const residual = Number((1 - roundedSum).toFixed(6));
+    if (residual !== 0 && Math.abs(residual) <= 1e-4) {
+        let bestIdx = -1;
+        let bestVal = -1;
+        for (let i = 0; i < n; i++) {
+            const candidate = Number((rounded[i] + residual).toFixed(6));
+            if (candidate >= mins[i] && candidate <= maxs[i] && rounded[i] > bestVal) {
+                bestVal = rounded[i];
+                bestIdx = i;
+            }
+        }
+        if (bestIdx >= 0) {
+            rounded[bestIdx] = Number((rounded[bestIdx] + residual).toFixed(6));
+        }
+    }
+    return rounded;
 }
 
 /**
@@ -71,24 +158,28 @@ export function normalizeRetrievalHarnessConfig(rawConfig) {
     const rrfK = Math.round(
         clampFiniteNumber(readOwn('rrfK') ?? readOwn('rrf_k'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.rrfK, 8, 200)
     );
-    const rawRrf = clampFiniteNumber(readOwn('rrfWeight') ?? readOwn('rrf_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.rrfWeight, 0.02, 0.70);
-    const rawSem = clampFiniteNumber(readOwn('semZWeight') ?? readOwn('sem_z_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.semZWeight, 0.02, 0.70);
-    const rawIdf = clampFiniteNumber(readOwn('idfZWeight') ?? readOwn('idf_z_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.idfZWeight, 0.02, 0.70);
-    const rawSpan = clampFiniteNumber(readOwn('spanWeight') ?? readOwn('span_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.spanWeight, 0.02, 0.70);
-    const rawConc = clampFiniteNumber(readOwn('concordanceWeight') ?? readOwn('concordance_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.concordanceWeight, 0.0, 0.50);
-    const rawPrior = clampFiniteNumber(readOwn('priorWeight') ?? readOwn('prior_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.priorWeight, 0.0, 0.30);
-
-    const weightSum = rawRrf + rawSem + rawIdf + rawSpan + rawConc + rawPrior;
-    const invSum = weightSum > 0 ? 1 / weightSum : 1;
+    const rawWeights = [
+        clampFiniteNumber(readOwn('rrfWeight') ?? readOwn('rrf_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.rrfWeight, 0.0, 100.0),
+        clampFiniteNumber(readOwn('semZWeight') ?? readOwn('sem_z_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.semZWeight, 0.0, 100.0),
+        clampFiniteNumber(readOwn('idfZWeight') ?? readOwn('idf_z_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.idfZWeight, 0.0, 100.0),
+        clampFiniteNumber(readOwn('spanWeight') ?? readOwn('span_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.spanWeight, 0.0, 100.0),
+        clampFiniteNumber(readOwn('concordanceWeight') ?? readOwn('concordance_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.concordanceWeight, 0.0, 100.0),
+        clampFiniteNumber(readOwn('priorWeight') ?? readOwn('prior_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.priorWeight, 0.0, 100.0)
+    ];
+    const [rrfWeight, semZWeight, idfZWeight, spanWeight, concordanceWeight, priorWeight] = projectBoundedSimplex(
+        rawWeights,
+        [0.02, 0.02, 0.02, 0.02, 0.0, 0.0],
+        [0.70, 0.70, 0.70, 0.70, 0.50, 0.30]
+    );
 
     return Object.freeze({
         rrfK,
-        rrfWeight: Number((rawRrf * invSum).toFixed(6)),
-        semZWeight: Number((rawSem * invSum).toFixed(6)),
-        idfZWeight: Number((rawIdf * invSum).toFixed(6)),
-        spanWeight: Number((rawSpan * invSum).toFixed(6)),
-        concordanceWeight: Number((rawConc * invSum).toFixed(6)),
-        priorWeight: Number((rawPrior * invSum).toFixed(6)),
+        rrfWeight,
+        semZWeight,
+        idfZWeight,
+        spanWeight,
+        concordanceWeight,
+        priorWeight,
         deltaScale: Number(
             clampFiniteNumber(readOwn('deltaScale') ?? readOwn('delta_scale'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.deltaScale, 0.06, 0.28).toFixed(6)
         ),
@@ -123,15 +214,66 @@ const INVARIANT_CODE_RE =
     /\b((?:INV-[A-Z0-9]+(?:-[A-Z0-9.]+)*)|(?:CTX-\d{1,4})|(?:GH-EVO-\d{1,4})|(?:SEC-\d{1,4})|(?:ARCH-\d{1,4}))\b/g;
 
 const EXPLICIT_MEMORY_ID_RE =
-    /(?:\bMemory\s*#(\d{1,7})\b)|(?:(?:^|[\s(\[,])#(\d{1,7})(?!\s*\/\s*\d+)\b)/gi;
+    /\b(?:memory|mem|rule|decision|invariant|lesson|bug|blocker|ref)\s*#(\d{1,7})\b/gi;
 
 const GENERIC_TAG_RE = /^(?:session[\s_:-]*\d+|turn[\s_:-]*\d+|general|note|notes|default|misc|memory)$/i;
+
+const CALIBRATION_VECTOR_DIM = 1024;
+const DEFAULT_SELECT_COLS = 'id, category, content, tags, provenance, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob';
+const ALLOWED_SELECT_COLS = new Set([
+    'id', 'category', 'content', 'tags', 'provenance', 'status',
+    'supersedes_id', 'superseded_by', 'invalidated_reason',
+    'created_at', 'updated_at', 'embedding', 'embedding_blob', 'project'
+]);
+
+function isValidCalibrationVec1024(vec) {
+    if (!vec || typeof vec.length !== 'number' || vec.length !== CALIBRATION_VECTOR_DIM) return false;
+    const first = vec[0];
+    if (typeof first !== 'number' || !Number.isFinite(first)) return false;
+    let allSame = true;
+    for (let i = 1; i < CALIBRATION_VECTOR_DIM; i++) {
+        const val = vec[i];
+        if (typeof val !== 'number' || !Number.isFinite(val)) return false;
+        if (allSame && Math.abs(val - first) >= 1e-9) {
+            allSame = false;
+        }
+    }
+    return !allSame;
+}
+
+function sanitizeSelectCols(rawCols, dbHasProv = true) {
+    const parts = String(rawCols || '').split(',').map(c => c.trim()).filter(Boolean);
+    const safe = parts.filter(c => ALLOWED_SELECT_COLS.has(c) && (c !== 'provenance' || dbHasProv));
+    if (safe.length > 0) return safe.join(', ');
+    return DEFAULT_SELECT_COLS
+        .split(',')
+        .map(c => c.trim())
+        .filter(c => c !== 'provenance' || dbHasProv)
+        .join(', ');
+}
+
+function expandSpanQueryStems(queryStems) {
+    const out = new Set();
+    for (const raw of Array.isArray(queryStems) ? queryStems : []) {
+        const clean = String(raw || '').toLowerCase().trim();
+        if (!clean) continue;
+        if (/[.-]/.test(clean)) {
+            for (const part of clean.split(/[^a-z0-9_]+/)) {
+                if (part.length >= 2) out.add(stemToken(part));
+            }
+        } else if (clean.length >= 2) {
+            out.add(stemToken(clean));
+        }
+    }
+    return [...out];
+}
 
 const relationalAnchorCache = new WeakMap();
 const provenanceColumnSupportCache = new WeakMap();
 
 /**
  * Checks once per SQLite handle whether `ide_agent_memory` exposes a `provenance` column.
+ * Does not cache `false` on transient `PRAGMA` errors so subsequent calls can retry.
  *
  * @param {object} db
  * @returns {boolean}
@@ -141,15 +283,14 @@ export function hasProvenanceColumn(db) {
     if (provenanceColumnSupportCache.has(db)) {
         return provenanceColumnSupportCache.get(db);
     }
-    let supported = false;
     try {
         const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
-        supported = Array.isArray(cols) && cols.some(c => String(c?.name || '').toLowerCase() === 'provenance');
+        const supported = Array.isArray(cols) && cols.some(c => String(c?.name || '').toLowerCase() === 'provenance');
+        provenanceColumnSupportCache.set(db, supported);
+        return supported;
     } catch {
-        supported = false;
+        return false;
     }
-    provenanceColumnSupportCache.set(db, supported);
-    return supported;
 }
 
 /**
@@ -167,11 +308,7 @@ export function hasProvenanceColumn(db) {
  * }}
  */
 export function computeSpanProximityFeatures(textLower = '', queryStems = [], userTextLower = '') {
-    const uniqueStems = [...new Set(
-        (Array.isArray(queryStems) ? queryStems : [])
-            .map(s => String(s || '').toLowerCase().trim())
-            .filter(s => s.length >= 2)
-    )];
+    const uniqueStems = expandSpanQueryStems(queryStems);
     if (uniqueStems.length === 0 || (!textLower && !userTextLower)) {
         return {
             matchedStemCount: 0,
@@ -269,10 +406,14 @@ export function computeSpanProximityFeatures(textLower = '', queryStems = [], us
     if (userFeat.spanTightness >= fullFeat.spanTightness) {
         return userFeat;
     }
+    const bestCountFeat = userFeat.matchedStemCount > fullFeat.matchedStemCount ? userFeat : fullFeat;
+    const minWindowTokens = Number.isFinite(bestCountFeat.minWindowTokens)
+        ? Math.max(bestCountFeat.matchedStemCount, bestCountFeat.minWindowTokens)
+        : Infinity;
     return {
-        matchedStemCount: Math.max(fullFeat.matchedStemCount, userFeat.matchedStemCount),
-        coverageRatio: Math.max(fullFeat.coverageRatio, userFeat.coverageRatio),
-        minWindowTokens: Math.min(fullFeat.minWindowTokens, userFeat.minWindowTokens),
+        matchedStemCount: bestCountFeat.matchedStemCount,
+        coverageRatio: bestCountFeat.coverageRatio,
+        minWindowTokens,
         spanTightness: 0.62 * userFeat.spanTightness + 0.38 * fullFeat.spanTightness
     };
 }
@@ -357,11 +498,11 @@ export function extractRelationalGraphAnchors(row) {
             invSet.add(im[1].toUpperCase());
         }
 
-        // 4. Explicit cross-memory `#<id>` / `Memory #<id>` citations
+        // 4. Explicit cross-memory citations (requires explicit noun/ref prefix)
         EXPLICIT_MEMORY_ID_RE.lastIndex = 0;
         let mm;
         while ((mm = EXPLICIT_MEMORY_ID_RE.exec(rawContent)) !== null) {
-            const refId = Number(mm[1] || mm[2]);
+            const refId = Number(mm[1]);
             if (Number.isFinite(refId) && refId > 0 && refId !== selfId) {
                 idSet.add(refId);
             }
@@ -434,9 +575,9 @@ function computeMeanAndStd(values) {
 function buildPositiveArmRanks(items, getter) {
     const valid = [];
     for (let i = 0; i < items.length; i++) {
-        const v = Number(getter(items[i]) || 0);
+        const v = parseFiniteNum(getter(items[i]), 0);
         if (Number.isFinite(v) && v > 1e-6) {
-            valid.push({ idx: i, val: v, id: Number(items[i]?.id || 0) });
+            valid.push({ idx: i, val: v, id: parseFiniteNum(items[i]?.id, 0) });
         }
     }
     valid.sort((a, b) => {
@@ -489,16 +630,16 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
 
     const queryStems = distinctiveStems.length > 0 ? distinctiveStems : evalStems;
 
-    // 1. Extract per-candidate multi-arm feature vector
+    // 1. Extract per-candidate multi-arm feature vector (finite-guarded to avoid NaN pool poisoning)
     const features = candidates.map((item) => {
         const rawSem = hasRealQueryEmbedding
-            ? Number(item.rawSemanticScore ?? item.semanticScore ?? 0)
+            ? parseFiniteNum(item.rawSemanticScore ?? item.semanticScore, 0)
             : 0;
         const calSem = hasRealQueryEmbedding
-            ? Number(item.semanticScore ?? 0)
+            ? parseFiniteNum(item.semanticScore, 0)
             : 0;
-        const userOverlap = Number(item.userOverlap ?? 0);
-        const idfOverlap = Number(item.idfOverlap ?? 0);
+        const userOverlap = parseFiniteNum(item.userOverlap, 0);
+        const idfOverlap = parseFiniteNum(item.idfOverlap, 0);
 
         const lowerContent = typeof item._lowerContent === 'string'
             ? item._lowerContent
@@ -513,7 +654,10 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
         if (distinctiveStems.length > 0) {
             const stems = item._stems instanceof Set ? item._stems : null;
             for (const ds of distinctiveStems) {
-                if ((stems && stems.has(ds)) || lowerContent.includes(ds)) {
+                const expandedDs = expandSpanQueryStems([ds]);
+                if (expandedDs.length > 0 && stems && expandedDs.every(s => stems.has(s))) {
+                    distHits++;
+                } else if (!stems && lowerContent.includes(ds)) {
                     distHits++;
                 }
             }
@@ -534,11 +678,12 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
         }
 
         return {
+            id: parseFiniteNum(item.id, 0),
             rawSem,
             calSem,
             userOverlap,
             idfOverlap,
-            spanTightness: span.spanTightness,
+            spanTightness: parseFiniteNum(span.spanTightness, 0),
             distinctiveCoverage,
             structuralPrior: Math.min(1, structuralPrior)
         };
@@ -572,10 +717,10 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
     let topFernScore = 0;
 
     const nonSemSum = resolvedCfg.rrfWeight + resolvedCfg.idfZWeight + resolvedCfg.spanWeight + resolvedCfg.priorWeight;
-    const lexRrfW = nonSemSum > 0 ? resolvedCfg.rrfWeight / nonSemSum : 0.32;
-    const lexIdfW = nonSemSum > 0 ? resolvedCfg.idfZWeight / nonSemSum : 0.26;
-    const lexSpanW = nonSemSum > 0 ? resolvedCfg.spanWeight / nonSemSum : 0.32;
-    const lexPriorW = nonSemSum > 0 ? resolvedCfg.priorWeight / nonSemSum : 0.10;
+    const lexRrfW = nonSemSum > 0 ? resolvedCfg.rrfWeight / nonSemSum : 0.393939;
+    const lexIdfW = nonSemSum > 0 ? resolvedCfg.idfZWeight / nonSemSum : 0.242424;
+    const lexSpanW = nonSemSum > 0 ? resolvedCfg.spanWeight / nonSemSum : 0.303030;
+    const lexPriorW = nonSemSum > 0 ? resolvedCfg.priorWeight / nonSemSum : 0.060606;
 
     const fernScores = new Float64Array(candidates.length);
     for (let i = 0; i < candidates.length; i++) {
@@ -610,24 +755,15 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
                 resolvedCfg.priorWeight * f.structuralPrior
             )
             : (
-                harnessConfig
-                    ? (
-                        lexRrfW * rrfNorm +
-                        lexIdfW * zIdfUnit +
-                        lexSpanW * (0.68 * f.spanTightness + 0.32 * zSpanUnit) +
-                        lexPriorW * f.structuralPrior
-                    )
-                    : (
-                        0.32 * rrfNorm +
-                        0.26 * zIdfUnit +
-                        0.32 * (0.68 * f.spanTightness + 0.32 * zSpanUnit) +
-                        0.10 * f.structuralPrior
-                    )
+                lexRrfW * rrfNorm +
+                lexIdfW * zIdfUnit +
+                lexSpanW * (0.68 * f.spanTightness + 0.32 * zSpanUnit) +
+                lexPriorW * f.structuralPrior
             );
 
         fernScores[i] = fernScore;
         item._fernScore = fernScore;
-        const baseRaw = Number(item.rawScore ?? item.score ?? 0);
+        const baseRaw = parseFiniteNum(item.rawScore ?? item.score, 0);
         if (baseRaw >= EPISTEMIC_SAFE_FLOOR && !item._isEntityOnlyIsotropicNeighbor && fernScore > topFernScore) {
             topFernScore = fernScore;
         }
@@ -636,7 +772,7 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
     for (let i = 0; i < candidates.length; i++) {
         const item = candidates[i];
         const fernScore = fernScores[i];
-        const baseRaw = Number(item.rawScore ?? item.score ?? 0);
+        const baseRaw = parseFiniteNum(item.rawScore ?? item.score, 0);
         // INV-V2-09A: Never lift ungrounded / low-support candidates across epistemic abstention gates
         if (baseRaw < EPISTEMIC_SAFE_FLOOR || item._isEntityOnlyIsotropicNeighbor) {
             continue;
@@ -647,20 +783,22 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
         const rawDelta = centeredSignal * resolvedCfg.deltaScale;
         const boundedDelta = Math.max(-0.022, Math.min(0.082, rawDelta));
         const itemCeiling = (knowledgeUpdateMode && item._hasStateTransition) ? 1.0 : 0.995;
+        const preCapCeiling = baseRaw < 0.50 ? Math.min(itemCeiling, 0.4999) : itemCeiling;
         const frontierGap = Math.max(0, topFernScore - fernScore);
         const frontierRelief = baseRaw >= 0.85 ? Math.min(0.045, frontierGap * resolvedCfg.frontierSlope) : 0;
 
         item._unclampedScore =
-            Number(item._unclampedScore ?? baseRaw) +
+            parseFiniteNum(item._unclampedScore, baseRaw) +
             boundedDelta +
             0.22 * fernScore -
             0.14 * frontierGap;
-        const rawTarget = Math.min(itemCeiling, Number(item.score ?? baseRaw) + boundedDelta) - frontierRelief;
-        const adjusted = Math.max(EPISTEMIC_SAFE_FLOOR, rawTarget);
+        const currentScore = parseFiniteNum(item.score, baseRaw);
+        const rawTarget = Math.min(preCapCeiling, currentScore + boundedDelta) - frontierRelief;
+        const adjusted = baseRaw < 0.50
+            ? Math.max(EPISTEMIC_SAFE_FLOOR, Math.min(0.4999, rawTarget))
+            : Math.max(EPISTEMIC_SAFE_FLOOR, rawTarget);
+        // Keep pre-calibration item.rawScore strictly immutable (C4-01)
         item.score = adjusted;
-        if (adjusted > item.rawScore) {
-            item.rawScore = adjusted;
-        }
         calibratedCount++;
     }
 
@@ -700,11 +838,11 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         candidateMap = new Map(),
         allCandidateRows = [],
         normCategory = null,
-        selectCols = 'id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at'
+        selectCols = DEFAULT_SELECT_COLS
     } = options || {};
 
-    const emptyResult = () => ({
-        ok: true,
+    const emptyResult = (ok = true) => ({
+        ok,
         triggered: false,
         uncertaintyScore: 0,
         probedEdgeCount: 0,
@@ -721,21 +859,24 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         return emptyResult();
     }
 
+    const dbHasProv = hasProvenanceColumn(db);
+    const safeSelectCols = sanitizeSelectCols(selectCols, dbHasProv);
+
     const sortedHop1 = [...hop1Items].sort((a, b) => {
-        const uDiff = Number(b?._unclampedScore ?? b?.score ?? 0) - Number(a?._unclampedScore ?? a?.score ?? 0);
+        const uDiff = parseFiniteNum(b?._unclampedScore ?? b?.score, 0) - parseFiniteNum(a?._unclampedScore ?? a?.score, 0);
         if (Math.abs(uDiff) > 1e-9) return uDiff;
-        return Number(b?.id || 0) - Number(a?.id || 0);
+        return parseFiniteNum(b?.id, 0) - parseFiniteNum(a?.id, 0);
     });
 
     const top1 = sortedHop1[0];
-    const top1Base = Number(top1?.rawScore ?? top1?.score ?? 0);
+    const top1Base = parseFiniteNum(top1?.rawScore ?? top1?.score, 0);
     // Epistemic Abstention Gate: never probe graph edges if Hop-1 itself lacks grounded support
     if (!top1 || top1Base < 0.52) {
         return emptyResult();
     }
 
     const topSeeds = sortedHop1
-        .filter(it => Number(it?.rawScore ?? it?.score ?? 0) >= 0.50)
+        .filter(it => !it?._isEntityOnlyIsotropicNeighbor && parseFiniteNum(it?.rawScore ?? it?.score, 0) >= 0.50)
         .slice(0, 5);
     if (topSeeds.length === 0) {
         return emptyResult();
@@ -751,30 +892,44 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         for (const st of stems) coveredByTopSeeds.add(st);
     }
 
-    const targetStems = distinctiveStems.length > 0 ? distinctiveStems : evalStems;
+    const rawTargetStems = distinctiveStems.length > 0 ? distinctiveStems : evalStems;
+    const targetStems = expandSpanQueryStems(rawTargetStems);
     const uncoveredStems = targetStems.filter(st => st && !coveredByTopSeeds.has(st));
     const uncoveredRatio = targetStems.length > 0 ? uncoveredStems.length / targetStems.length : 0;
 
     const top4Score = sortedHop1.length >= 4
-        ? Number(sortedHop1[3]?.score ?? 0)
+        ? parseFiniteNum(sortedHop1[3]?.score, 0)
         : 0;
-    const scoreDispersion = top4Score > 0 ? Math.max(0, 1 - Math.min(1, (top1.score - top4Score) / 0.18)) : 0.25;
+    const scoreDispersion = top4Score > 0 ? Math.max(0, 1 - Math.min(1, (parseFiniteNum(top1.score, 0) - top4Score) / 0.18)) : 0.25;
 
     // 2. Harvest Typed Relational Graph Edges from Top Seeds
     const seedIdSet = new Set(topSeeds.map(s => Number(s.id)));
+    const topSeed0Id = Number(topSeeds[0]?.id);
+    const topSeed1Id = topSeeds[1] ? Number(topSeeds[1].id) : NaN;
     const explicitTargetIds = new Map(); // targetId -> seedWeight
     const invariantEdgeWeights = new Map(); // invCode -> seedWeight
     const fileEdgeWeights = new Map(); // fileAnchor -> seedWeight
     const tagEdgeWeights = new Map(); // tag -> seedWeight
 
     // Compute document frequencies of files/tags across candidate pool so overly common tags don't fan out noisily
+    // Also detect reverse ID citations so seeds without outgoing links still probe REVERSE_ID_REF edges (S5-15)
     const corpusN = Math.max(1, allCandidateRows.length);
     const fileDf = new Map();
     const tagDf = new Map();
+    let reverseRefCandidateCount = 0;
     for (let i = 0; i < allCandidateRows.length; i++) {
-        const anchors = extractRelationalGraphAnchors(allCandidateRows[i]);
+        const row = allCandidateRows[i];
+        const anchors = extractRelationalGraphAnchors(row);
         for (const f of anchors.provenanceFiles) fileDf.set(f, (fileDf.get(f) || 0) + 1);
         for (const t of anchors.structuredTags) tagDf.set(t, (tagDf.get(t) || 0) + 1);
+        if (!seedIdSet.has(Number(row?.id))) {
+            for (const refId of anchors.explicitMemoryIds) {
+                if (refId === topSeed0Id || refId === topSeed1Id) {
+                    reverseRefCandidateCount++;
+                    break;
+                }
+            }
+        }
     }
     const maxFileDf = Math.max(5, Math.floor(corpusN * 0.18));
     const maxTagDf = Math.max(4, Math.floor(corpusN * 0.12));
@@ -783,7 +938,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         const seed = topSeeds[sIdx];
         const srcRow = (candidateMap instanceof Map ? candidateMap.get(Number(seed.id)) : null) || seed;
         const rankDecay = Math.max(0.55, 1 - sIdx * 0.12);
-        const seedWeight = Number(seed.score || 0.6) * rankDecay;
+        const seedWeight = parseFiniteNum(seed.score, 0.6) * rankDecay;
         const anchors = extractRelationalGraphAnchors(srcRow);
 
         if (sIdx < 3) {
@@ -814,7 +969,8 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         explicitTargetIds.size +
         invariantEdgeWeights.size +
         fileEdgeWeights.size +
-        tagEdgeWeights.size;
+        tagEdgeWeights.size +
+        reverseRefCandidateCount;
 
     const uncertaintyScore = Number(
         Math.min(1, 0.55 * uncoveredRatio + 0.25 * scoreDispersion + (probedEdgeCount > 0 ? 0.20 : 0)).toFixed(4)
@@ -828,7 +984,8 @@ export function probeRelationalMemoryGraph(db, options = {}) {
     const hasHighPrecisionStructuralEdge =
         explicitTargetIds.size > 0 ||
         invariantEdgeWeights.size > 0 ||
-        fileEdgeWeights.size > 0;
+        fileEdgeWeights.size > 0 ||
+        reverseRefCandidateCount > 0;
     if (!hasHighPrecisionStructuralEdge && uncoveredStems.length === 0) {
         return emptyResult();
     }
@@ -836,6 +993,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
     // 3. Off-Scan SQLite Graph Rescue (explicit IDs + FTS5 lookup on invariant/file/uncovered tokens)
     const rescuedRows = [];
     const seenRescueIds = new Set();
+    let hadSqlError = false;
 
     const missingExplicitIds = [...explicitTargetIds.keys()].filter(
         id => !(candidateMap instanceof Map && candidateMap.has(id))
@@ -844,7 +1002,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         try {
             const boundedIds = missingExplicitIds.slice(0, 16);
             const placeholders = boundedIds.map(() => '?').join(',');
-            let idSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE id IN (${placeholders}) AND status = 'ACTIVE'`;
+            let idSql = `SELECT ${safeSelectCols} FROM ide_agent_memory WHERE id IN (${placeholders}) AND status = 'ACTIVE'`;
             const idParams = [...boundedIds];
             if (normCategory) {
                 idSql += ` AND category = ?`;
@@ -858,11 +1016,11 @@ export function probeRelationalMemoryGraph(db, options = {}) {
                 }
             }
         } catch {
-            // Gracefully continue on custom/minimal schemas
+            hadSqlError = true;
         }
     }
 
-    if (fileEdgeWeights.size > 0 && hasProvenanceColumn(db) && allCandidateRows.length >= 25) {
+    if (fileEdgeWeights.size > 0 && dbHasProv && allCandidateRows.length >= 25) {
         try {
             const fileBasenames = [...new Set(
                 [...fileEdgeWeights.keys()].map(f => f.split('/').pop()).filter(Boolean)
@@ -870,7 +1028,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
             if (fileBasenames.length > 0) {
                 const likeClauses = fileBasenames.map(() => `LOWER(provenance) LIKE ? ESCAPE '\\'`);
                 const likeParams = fileBasenames.map(fn => `%${fn.replace(/[\\%_]/g, '\\$&')}%`);
-                let provSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE' AND provenance IS NOT NULL AND (${likeClauses.join(' OR ')})`;
+                let provSql = `SELECT ${safeSelectCols} FROM ide_agent_memory WHERE status = 'ACTIVE' AND provenance IS NOT NULL AND (${likeClauses.join(' OR ')})`;
                 if (normCategory) {
                     provSql += ` AND category = ?`;
                     likeParams.push(normCategory);
@@ -885,14 +1043,15 @@ export function probeRelationalMemoryGraph(db, options = {}) {
                 }
             }
         } catch {
-            // Gracefully continue if provenance lookup fails
+            hadSqlError = true;
         }
     }
 
+    const uncoveredSet = new Set(uncoveredStems);
     const ftsProbeTerms = [
         ...invariantEdgeWeights.keys(),
         ...[...fileEdgeWeights.keys()].map(f => f.split('/').pop()),
-        ...distinctiveTerms.filter(t => uncoveredStems.includes(stemToken(t)))
+        ...distinctiveTerms.filter(t => expandSpanQueryStems([t]).some(st => uncoveredSet.has(st)))
     ].filter(Boolean).slice(0, 8);
 
     if (ftsProbeTerms.length > 0 && allCandidateRows.length >= 25) {
@@ -901,7 +1060,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
                 includeSuperseded: false,
                 includeAllActive: true,
                 category: normCategory,
-                selectCols,
+                selectCols: safeSelectCols,
                 limit: 36
             });
             if (Array.isArray(ftsRows)) {
@@ -914,31 +1073,35 @@ export function probeRelationalMemoryGraph(db, options = {}) {
                 }
             }
         } catch {
-            // Ignore FTS unavailability
+            hadSqlError = true;
         }
     }
 
-    // Compute optional Gram-Schmidt residual vector for semantic verification of probed graph neighbors
+    // Compute optional Gram-Schmidt residual vector for semantic verification of probed graph neighbors (1024d validated)
+    const validQueryVec = hasRealQueryEmbedding && isValidCalibrationVec1024(queryEmbedding)
+        ? queryEmbedding
+        : null;
     let residualVector = null;
-    if (hasRealQueryEmbedding && queryEmbedding) {
+    if (validQueryVec) {
         const seedVecs = [];
         for (const seed of topSeeds.slice(0, 3)) {
             const srcRow = (candidateMap instanceof Map ? candidateMap.get(Number(seed.id)) : null) || seed;
             const vec = getParsedEmbedding(srcRow?.embedding, srcRow?.embedding_blob);
-            if (vec) seedVecs.push(vec);
+            if (isValidCalibrationVec1024(vec)) seedVecs.push(vec);
         }
-        residualVector = computeResidualBridgeVector(queryEmbedding, seedVecs, 0.72);
+        residualVector = computeResidualBridgeVector(validQueryVec, seedVecs, 0.72);
     }
 
     // 4. Fine-Grained Relational Evidence Verification across candidate pool + rescued rows
     const evalPool = [...allCandidateRows, ...rescuedRows];
-    const uncoveredSet = new Set(uncoveredStems);
     const evalStemSet = new Set(targetStems);
     const relationalBoostById = new Map();
 
     for (const row of evalPool) {
         const numId = Number(row?.id);
         if (!Number.isFinite(numId) || seedIdSet.has(numId)) continue;
+        if (String(row?.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') continue;
+        if (normCategory && row?.category !== normCategory) continue;
 
         const anchors = extractRelationalGraphAnchors(row);
         const edgeTypes = [];
@@ -951,9 +1114,12 @@ export function probeRelationalMemoryGraph(db, options = {}) {
 
         // Reverse check: does this candidate explicitly cite one of our top-2 Hop-1 seed IDs?
         for (const refId of anchors.explicitMemoryIds) {
-            if (refId === Number(topSeeds[0]?.id) || refId === Number(topSeeds[1]?.id)) {
+            if (refId === topSeed0Id) {
                 edgeTypes.push('REVERSE_ID_REF');
-                edgeStrength = Math.max(edgeStrength, 0.84 * Number(topSeeds[0]?.score || 0.7));
+                edgeStrength = Math.max(edgeStrength, 0.84 * parseFiniteNum(topSeeds[0]?.score, 0.7));
+            } else if (refId === topSeed1Id) {
+                edgeTypes.push('REVERSE_ID_REF');
+                edgeStrength = Math.max(edgeStrength, 0.84 * parseFiniteNum(topSeeds[1]?.score, 0.7));
             }
         }
 
@@ -990,7 +1156,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         const matchedUncoveredStems = [];
         let matchedAnyQueryStem = 0;
         for (const st of evalStemSet) {
-            if (rowStems.has(st) || lowerContent.includes(st)) {
+            if (rowStems.has(st)) {
                 matchedAnyQueryStem++;
                 if (uncoveredSet.has(st)) {
                     matchedUncoveredStems.push(st);
@@ -998,13 +1164,20 @@ export function probeRelationalMemoryGraph(db, options = {}) {
             }
         }
 
+        // Exclude isotropic entity-only neighbors unless they cover at least one uncovered stem (S5-03)
+        if (row?._isEntityOnlyIsotropicNeighbor && matchedUncoveredStems.length === 0) {
+            continue;
+        }
+
         let directCalSim = 0;
         let residualCalSim = 0;
-        if (hasRealQueryEmbedding && (row.embedding || row.embedding_blob)) {
+        let hasMeasuredVecSim = false;
+        if (validQueryVec && (row.embedding || row.embedding_blob)) {
             const vec = getParsedEmbedding(row.embedding, row.embedding_blob);
-            if (vec && queryEmbedding) {
-                const rawCos = cosineSimilarity(queryEmbedding, vec);
-                directCalSim = calibrateQuerySimilarity(rawCos, { queryVec: queryEmbedding });
+            if (isValidCalibrationVec1024(vec)) {
+                hasMeasuredVecSim = true;
+                const rawCos = cosineSimilarity(validQueryVec, vec);
+                directCalSim = calibrateQuerySimilarity(rawCos, { queryVec: validQueryVec });
                 if (residualVector) {
                     const resCos = cosineSimilarity(residualVector, vec);
                     residualCalSim = calibrateQuerySimilarity(resCos, { queryVec: residualVector });
@@ -1039,12 +1212,14 @@ export function probeRelationalMemoryGraph(db, options = {}) {
             ? (matchedUncoveredStems.length / uncoveredSet.size) * 0.16
             : 0;
         const semSupport = Math.max(directCalSim, residualCalSim * 0.95);
+        // Apply 0.58 neutral prior ONLY when candidate lacks a valid measured embedding (C4-05)
+        const semTerm = hasMeasuredVecSim ? semSupport : 0.58;
         const ruleBonus = isAuthoritativeRule ? 0.06 : 0;
 
         const probeScore = Math.min(
             0.94,
             0.52 * edgeStrength +
-            0.30 * (semSupport > 0 ? semSupport : 0.58) +
+            0.30 * semTerm +
             multiEdgeBonus +
             uncoveredBonus +
             ruleBonus
@@ -1067,7 +1242,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
     const rescuedVerifiedRows = rescuedRows.filter(r => relationalBoostById.has(Number(r.id)));
 
     return {
-        ok: true,
+        ok: !hadSqlError,
         triggered: relationalBoostById.size > 0,
         uncertaintyScore,
         probedEdgeCount,
@@ -1084,10 +1259,14 @@ const INFO_EXTRA_STOPWORDS = new Set([
 const infoTokenSetCache = new WeakMap();
 
 function parseFiniteNum(value, fallback = null) {
-    if (typeof value === 'boolean' || value === null || value === undefined) return fallback;
-    if (typeof value === 'string' && value.trim() === '') return fallback;
-    const num = Number(value);
-    return Number.isFinite(num) ? num : fallback;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed === '') return fallback;
+        const num = Number(trimmed);
+        return Number.isFinite(num) ? num : fallback;
+    }
+    return fallback;
 }
 
 function tokenizeInfoTerms(text) {
@@ -1165,6 +1344,9 @@ export function calibrateInformationTheoreticRelevance(query, candidates = [], o
     const opts = options && typeof options === 'object' ? options : {};
     const parsedWeight = parseFiniteNum(opts.infoWeight, null);
     const infoWeight = parsedWeight !== null ? Math.max(0, Math.min(1, parsedWeight)) : 0.40;
+    if (infoWeight <= 0) {
+        return { calibratedCount: 0, topInfoScore: 0, infoWeight: 0 };
+    }
     const hasRealQueryEmbedding = Boolean(opts.hasRealQueryEmbedding);
     const knowledgeUpdateMode = Boolean(opts.knowledgeUpdateMode);
 
@@ -1297,20 +1479,19 @@ export function calibrateInformationTheoreticRelevance(query, candidates = [], o
         const maxShift = Math.min(0.18, Math.max(0.04, infoWeight * 0.30));
         const boundedDelta = Math.max(-maxShift, Math.min(maxShift, blendedTarget - clampedBase));
         const itemCeiling = (knowledgeUpdateMode && item._hasStateTransition) ? 1.0 : 0.995;
+        const preCapCeiling = baseRaw < 0.50 ? Math.min(itemCeiling, 0.4999) : itemCeiling;
 
         const currentScore = parseFiniteNum(item.score, clampedBase);
         const adjusted = Math.max(
             EPISTEMIC_SAFE_FLOOR,
-            Math.min(itemCeiling, currentScore + boundedDelta)
+            Math.min(preCapCeiling, currentScore + boundedDelta)
         );
         item._unclampedScore =
             parseFiniteNum(item._unclampedScore, clampedBase) +
             boundedDelta +
             0.18 * (infoRelevanceScore - 0.5);
+        // Keep pre-calibration item.rawScore strictly immutable (C4-01)
         item.score = Number(adjusted.toFixed(6));
-        if (item.score > baseRaw) {
-            item.rawScore = item.score;
-        }
         calibratedCount++;
     }
 
@@ -1366,9 +1547,11 @@ export function diagnoseRetrievalFailureTrace(trace = {}) {
     const packedRecall = packedHits / goldSet.size;
 
     let bestPackedRank = null;
+    let bestPackedId = null;
     for (let i = 0; i < packedList.length; i++) {
         if (goldSet.has(packedList[i])) {
             bestPackedRank = i + 1;
+            bestPackedId = packedList[i];
             break;
         }
     }
@@ -1379,9 +1562,14 @@ export function diagnoseRetrievalFailureTrace(trace = {}) {
         const entry = rankedPool[i];
         const k = normKey(entry?.id);
         if (goldSet.has(k)) {
-            bestPoolRank = i + 1;
-            bestGoldEntry = entry;
-            break;
+            if (bestPoolRank === null) {
+                bestPoolRank = i + 1;
+                bestGoldEntry = entry;
+            }
+            if (bestPackedId === null || k === bestPackedId) {
+                bestGoldEntry = entry;
+                break;
+            }
         }
     }
 
@@ -1434,7 +1622,7 @@ export function diagnoseRetrievalFailureTrace(trace = {}) {
         };
     }
 
-    if (bestPoolRank !== null) {
+    if (bestPoolRank !== null || bestPackedRank !== null) {
         const dRank = Number(bestGoldEntry?.denseRank ?? Infinity);
         const sRank = Number(bestGoldEntry?.spanRank ?? bestGoldEntry?.lexRank ?? Infinity);
         let mode = 'deep_rank_miss';
@@ -1504,18 +1692,46 @@ export function summarizeMemRsiFailureCohort(diagnostics = []) {
 export function evaluateMemRsiKeepGate(baseline, candidate, options = {}) {
     const minGain = clampFiniteNumber(options?.minUtilityGainPct, 0.05, 0.0, 5.0);
     const maxHit5Drop = clampFiniteNumber(options?.maxHit5DropPct, 0.15, 0.0, 2.0);
-    const scoreUtility = (m) => (
-        0.40 * parseFiniteNum(m?.hit_at_1_pct, 0) +
-        0.35 * parseFiniteNum(m?.mrr_pct, 0) +
-        0.25 * parseFiniteNum(m?.packed_recall_pct, 0)
-    );
+    const parsePct = (val) => {
+        const n = parseFiniteNum(val, null);
+        return (n !== null && n >= 0 && n <= 100) ? n : null;
+    };
+    const parseOptionalPct = (obj, key) => {
+        if (!obj || typeof obj !== 'object' || !Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === undefined) {
+            return 0;
+        }
+        return parsePct(obj[key]);
+    };
 
-    const uBase = scoreUtility(baseline);
-    const uCand = scoreUtility(candidate);
+    const baseHit1 = parsePct(baseline?.hit_at_1_pct);
+    const baseHit5 = parsePct(baseline?.hit_at_5_pct);
+    const baseMrr = parsePct(baseline?.mrr_pct);
+    const baseRecall = parsePct(baseline?.packed_recall_pct);
+    const baseAbst = parseOptionalPct(baseline, 'abstention_rate_pct');
+
+    const candHit1 = parsePct(candidate?.hit_at_1_pct);
+    const candHit5 = parsePct(candidate?.hit_at_5_pct);
+    const candMrr = parsePct(candidate?.mrr_pct);
+    const candRecall = parsePct(candidate?.packed_recall_pct);
+    const candAbst = parseOptionalPct(candidate, 'abstention_rate_pct');
+
+    if (
+        baseHit1 === null || baseHit5 === null || baseMrr === null || baseRecall === null || baseAbst === null ||
+        candHit1 === null || candHit5 === null || candMrr === null || candRecall === null || candAbst === null
+    ) {
+        return {
+            keep: false,
+            utility_baseline: NaN,
+            utility_candidate: NaN,
+            utility_delta: NaN,
+            reason: 'REJECTED_INVALID_METRICS'
+        };
+    }
+
+    const uBase = 0.40 * baseHit1 + 0.35 * baseMrr + 0.25 * baseRecall;
+    const uCand = 0.40 * candHit1 + 0.35 * candMrr + 0.25 * candRecall;
     const uDelta = uCand - uBase;
-    const baseAbst = parseFiniteNum(baseline?.abstention_rate_pct, 0);
-    const candAbst = parseFiniteNum(candidate?.abstention_rate_pct, 0);
-    const hit5Delta = parseFiniteNum(candidate?.hit_at_5_pct, 0) - parseFiniteNum(baseline?.hit_at_5_pct, 0);
+    const hit5Delta = candHit5 - baseHit5;
 
     if (candAbst > baseAbst + 1e-6) {
         return {
@@ -1526,7 +1742,7 @@ export function evaluateMemRsiKeepGate(baseline, candidate, options = {}) {
             reason: `REJECTED_ABSTENTION_REGRESSION (+${(candAbst - baseAbst).toFixed(2)} pp)`
         };
     }
-    if (hit5Delta < -maxHit5Drop) {
+    if (hit5Delta + 1e-9 < -maxHit5Drop) {
         return {
             keep: false,
             utility_baseline: Number(uBase.toFixed(4)),
@@ -1535,7 +1751,10 @@ export function evaluateMemRsiKeepGate(baseline, candidate, options = {}) {
             reason: `REJECTED_HIT5_DROP (${hit5Delta.toFixed(2)} pp)`
         };
     }
-    if (uDelta + 1e-9 < minGain) {
+    const insufficientGain = minGain <= 0
+        ? (uDelta <= 1e-9)
+        : (uDelta + 1e-9 < minGain);
+    if (insufficientGain) {
         return {
             keep: false,
             utility_baseline: Number(uBase.toFixed(4)),

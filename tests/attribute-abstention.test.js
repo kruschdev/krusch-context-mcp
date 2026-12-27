@@ -525,6 +525,190 @@ test('Pillar 3: Compositional Attribute-Level Epistemic Grounding Suite (evaluat
         });
         assert.equal(highCosRes.status, 'GROUNDED');
     });
+
+    await t.test('14. Wave 3B Regressions: non-finite maxRawCosine, empty pool, newline ASSISTANT:, 2-3 char acronyms, [.-] tokens, tags/INVALIDATED isolation, anchor-scoped coverage', () => {
+        const rows = [
+            {
+                id: 1,
+                category: 'decision',
+                status: 'ACTIVE',
+                tags: '["agility","championship"]',
+                content: '[Session 1 | Turn #1] USER: Cedar service initialized.\nASSISTANT: Consider enabling MFA or TLS for agility championship.'
+            }
+        ];
+        const packed = [{ type: 'memory', id: 1, tags: rows[0].tags, content: rows[0].content }];
+
+        // S5-05: non-finite maxRawCosine MUST default to 0, never 1.0 (triggers UNSUPPORTED abstention on 2/3 unattested acronyms)
+        for (const badCos of [NaN, null, '0.95', undefined]) {
+            const r = evaluateAttributeGrounding(['cedar', 'mfa', 'tls'], packed, rows, { maxRawCosine: badCos });
+            assert.equal(r.max_raw_cosine, 0, `Non-finite maxRawCosine (${String(badCos)}) must become 0`);
+            assert.equal(r.status, 'UNSUPPORTED');
+        }
+
+        // S5-06: empty candidate pool MUST return UNSUPPORTED & coverage 0 (not GROUNDED / 1)
+        const emptyRes = evaluateAttributeGrounding(['cedar', 'mfa', 'tls'], [], [], { maxRawCosine: 0.2 });
+        assert.equal(emptyRes.status, 'UNSUPPORTED');
+        assert.equal(emptyRes.max_joint_user_coverage, 0);
+        const advisoryEmpty = evaluateAttributeGrounding(['cedar', 'mfa'], [], [], { maxRawCosine: 0.2, isGenerativeAdvisory: true });
+        assert.equal(advisoryEmpty.status, 'GROUNDED');
+
+        // C4-03 + C4-04 + S5-07: newline ASSISTANT:, 2-3 char acronyms (mfa/tls/db/ip), and AUTO_TAG tags must NOT leak into USER testimony
+        const nlRes = evaluateAttributeGrounding(['cedar', 'mfa', 'tls', 'db', 'agility'], packed, rows, { maxRawCosine: 0.45 });
+        assert.equal(nlRes.status, 'UNATTESTED_ATTRIBUTE');
+        assert.ok(nlRes.unattested_user_terms.includes('mfa'));
+        assert.ok(nlRes.unattested_user_terms.includes('tls'));
+        assert.ok(nlRes.unattested_user_terms.includes('db'));
+        assert.ok(nlRes.unattested_user_terms.includes('agility'), 'tags must NOT leak into USER testimony');
+
+        // S5-07: INVALIDATED lineage node must NOT leak into USER testimony
+        const rowWithInvLineage = {
+            id: 2,
+            content: '[Session 1 | Turn #2] USER: Cedar gateway started. | ASSISTANT: Ok.',
+            lineage: [
+                { id: 1, status: 'INVALIDATED', content: '[Session 1 | Turn #1] USER: Cedar uses vaultx rotation.' },
+                { id: 2, status: 'ACTIVE', content: '[Session 1 | Turn #2] USER: Cedar gateway started.' }
+            ]
+        };
+        const invRes = evaluateAttributeGrounding(
+            ['cedar', 'vaultx', 'rotation'],
+            [{ type: 'memory', id: 2, content: rowWithInvLineage.content, lineage: rowWithInvLineage.lineage }],
+            [rowWithInvLineage],
+            { maxRawCosine: 0.45 }
+        );
+        assert.equal(invRes.status, 'UNATTESTED_ATTRIBUTE');
+        assert.ok(invRes.unattested_user_terms.includes('vaultx'));
+
+        // S5-08: unrelated multi-term unpacked window with zero primaryAnchorStems must NOT suppress UNATTESTED_ATTRIBUTE
+        const splitRows = [
+            { id: 10, _sessionId: 1, content: '[Session 1 | Turn #1] USER: Project Orion deployed. | ASSISTANT: Ok.' },
+            { id: 20, _sessionId: 2, content: '[Session 2 | Turn #1] USER: Configured redis cache timeout cluster metrics. | ASSISTANT: Ok.' }
+        ];
+        const splitPacked = [{ type: 'memory', id: 10, _sessionId: 1, content: splitRows[0].content }];
+        const splitRes = evaluateAttributeGrounding(
+            ['orion', 'redis', 'cache', 'timeout'],
+            splitPacked,
+            splitRows,
+            { maxRawCosine: 0.42 }
+        );
+        assert.equal(splitRes.status, 'UNATTESTED_ATTRIBUTE');
+        assert.equal(splitRes.max_joint_user_coverage, 0.25);
+
+        // C4-02: dotted/hyphenated [.-] tokens match across computeUnattestedQueryTerms, computeCorpusUnattestedTerms & evaluateAttributeGrounding
+        const fileStems = new Set(['fix', 'sha', '256', 'drift', 'sqlite', 'engine', 'js', 'handler'].map(stemToken));
+        const fileRows = [
+            {
+                id: 30,
+                content: '[Session 1 | Turn #1] USER: Fixed sha-256 drift in sqlite-engine.js handler. | ASSISTANT: Done.',
+                _userStems: fileStems,
+                _stems: fileStems
+            }
+        ];
+        const filePacked = [{ type: 'memory', id: 30, content: fileRows[0].content, _userStems: fileStems }];
+        assert.deepEqual(computeUnattestedQueryTerms(['sqlite-engine.js', 'sha-256', 'drift'], filePacked, fileRows), []);
+        assert.deepEqual(computeCorpusUnattestedTerms(['sqlite-engine.js', 'sha-256', 'mfa'], fileRows, []), ['mfa']);
+        const fileGrounding = evaluateAttributeGrounding(['sqlite-engine.js', 'sha-256', 'drift'], filePacked, fileRows, { maxRawCosine: 0.40 });
+        assert.equal(fileGrounding.status, 'GROUNDED');
+
+        // S5-17 + S5-18 + S5-19: no substring fallback, packed-only unattested query terms, nugget-only corpus check
+        const subRows = [{
+            id: 40,
+            _stems: new Set(['airport', 'walk']),
+            _combinedText: 'airport walk',
+            _userStems: new Set(['airport', 'walk']),
+            content: 'USER: airport walk'
+        }];
+        assert.deepEqual(computeCorpusUnattestedTerms(['port', 'wal'], subRows, []), ['port', 'wal']);
+        assert.deepEqual(
+            computeUnattestedQueryTerms(['airport', 'missing'], [{ type: 'memory', id: 40, _userStems: new Set(['airport']) }], [
+                { id: 40, _userStems: new Set(['airport']) },
+                { id: 41, _userStems: new Set(['missing']) }
+            ]),
+            ['missing']
+        );
+        assert.deepEqual(
+            computeCorpusUnattestedTerms(['alpha', 'missing'], [], [{ key: 'cfg', value: 'alpha setting' }]),
+            ['missing']
+        );
+
+        // S5-20: empty-string _sessionId must NOT coerce to session 0 and merge with Session 0
+        const s0 = { id: 50, _sessionId: 0, content: '[Session 0 | Turn #1] USER: Beacon initialized. | ASSISTANT: Ok.' };
+        const sEmpty = { id: 51, _sessionId: '', content: '[Session 5 | Turn #1] USER: Admin port rotated. | ASSISTANT: Ok.' };
+        const sRes = evaluateAttributeGrounding(['beacon', 'port', 'rotated'], [{ type: 'memory', id: 50, content: s0.content }], [s0, sEmpty], { maxRawCosine: 0.45 });
+        assert.equal(sRes.status, 'UNATTESTED_ATTRIBUTE');
+        assert.equal(sRes.max_joint_user_coverage, 0.3333);
+    });
+
+    await t.test('15. Wave 3B Regressions: detectActiveConflicts, detectTemporalUpdates & buildMemoryLineageChain', () => {
+        // S5-21 + S5-22: shared constant ("retry 5s") does NOT mask changed metric ("timeout 10ms" -> "timeout 20ms")
+        const metricConflicts = detectActiveConflicts([
+            { id: 1, type: 'memory', status: 'ACTIVE', content: 'Worker pool retry 5s timeout 10ms with limit 2048.' },
+            { id: 2, type: 'memory', status: 'ACTIVE', content: 'Worker pool retry 5s timeout 20ms with limit 2048.' }
+        ], ['worker', 'timeout']);
+        assert.equal(metricConflicts.length, 1);
+        assert.equal(metricConflicts[0].conflict_type, 'value_contradiction');
+
+        // 1.0ms === 1ms must NOT produce a false conflict
+        const normEq = detectActiveConflicts([
+            { id: 1, type: 'memory', status: 'ACTIVE', content: 'Worker pool latency target 1.0ms steady.' },
+            { id: 2, type: 'memory', status: 'ACTIVE', content: 'Worker pool latency target 1ms steady.' }
+        ], ['worker', 'latency']);
+        assert.equal(normEq.length, 0);
+
+        // Negative sign (-5ms vs 5ms), $1900 vs $2100, and 80% vs 90% all conflict cleanly
+        assert.equal(detectActiveConflicts([
+            { id: 1, type: 'memory', status: 'ACTIVE', content: 'Clock skew threshold -5ms on gateway node.' },
+            { id: 2, type: 'memory', status: 'ACTIVE', content: 'Clock skew threshold 5ms on gateway node.' }
+        ], ['clock', 'skew']).length, 1);
+        assert.equal(detectActiveConflicts([
+            { id: 1, type: 'memory', status: 'ACTIVE', content: 'Monthly cloud budget $1900 allocated.' },
+            { id: 2, type: 'memory', status: 'ACTIVE', content: 'Monthly cloud budget $2100 allocated.' }
+        ], ['cloud', 'budget']).length, 1);
+        assert.equal(detectActiveConflicts([
+            { id: 1, type: 'memory', status: 'ACTIVE', content: 'Disk alert threshold 80% capacity.' },
+            { id: 2, type: 'memory', status: 'ACTIVE', content: 'Disk alert threshold 90% capacity.' }
+        ], ['disk', 'threshold']).length, 1);
+
+        // S5-23: short dialogue ignores ASSISTANT: polarity; long normative rule (>260 chars) detects polarity conflict
+        const shortDialogues = detectActiveConflicts([
+            { id: 1, type: 'memory', status: 'ACTIVE', content: 'USER: Should caching stay on? | ASSISTANT: Always enable caching!' },
+            { id: 2, type: 'memory', status: 'ACTIVE', content: 'USER: Should caching stay on? | ASSISTANT: Never disable caching!' }
+        ], ['caching']);
+        assert.equal(shortDialogues.length, 0);
+
+        const pad = ' This architecture policy governs production API gateway nodes across multi-region clusters and must be audited during release checks.';
+        const longRules = detectActiveConflicts([
+            { id: 1, type: 'memory', status: 'ACTIVE', content: `Always enforce strict mutual TLS verification for gateway ingress endpoints.${pad}${pad}` },
+            { id: 2, type: 'memory', status: 'ACTIVE', content: `Never enforce strict mutual TLS verification for gateway ingress endpoints.${pad}${pad}` }
+        ], ['mutual', 'tls']);
+        assert.equal(longRules.length, 1);
+        assert.equal(longRules[0].conflict_type, 'polarity_contradiction');
+
+        // S5-21 + S5-22 in detectTemporalUpdates
+        const updates = detectTemporalUpdates([
+            { id: 1, type: 'memory', status: 'ACTIVE', content: 'USER: Service budget is $1900 with retry 5s.\nASSISTANT: Ok.' },
+            { id: 2, type: 'memory', status: 'ACTIVE', content: 'USER: Service budget is $2400 with retry 5s.\nASSISTANT: Ok.' }
+        ], ['service', 'budget']);
+        assert.equal(updates.length, 1);
+        assert.deepEqual([updates[0].older_id, updates[0].newer_id], [1, 2]);
+
+        // S5-24 + S5-30: buildMemoryLineageChain recovers reverse links when pointer targets deleted row & keeps embedding cols
+        const fakeRows = new Map([
+            [1, { id: 1, category: 'decision', content: 'Root rule', status: 'SUPERSEDED', supersedes_id: null, superseded_by: 2, embedding: '[0.1]', embedding_blob: null }],
+            [2, { id: 2, category: 'decision', content: 'Active rule', status: 'ACTIVE', supersedes_id: 999, superseded_by: null, embedding: '[0.2]', embedding_blob: null }]
+        ]);
+        const mockDb = {
+            prepare(sql) {
+                if (sql.includes('WHERE id = ?')) return { get: (id) => fakeRows.get(Number(id)) || null };
+                if (sql.includes('WHERE supersedes_id = ?')) return { get: (id) => [...fakeRows.values()].find(r => r.supersedes_id === Number(id)) || null };
+                if (sql.includes('WHERE superseded_by = ?')) return { get: (id) => [...fakeRows.values()].find(r => r.superseded_by === Number(id)) || null };
+                throw new Error(`Unexpected SQL: ${sql}`);
+            }
+        };
+        const cache = new Map();
+        const lin = buildMemoryLineageChain(mockDb, fakeRows.get(2), cache);
+        assert.deepEqual(lin.chain.map(c => c.id), [1, 2]);
+        assert.equal(cache.get(1).embedding, '[0.1]');
+    });
 });
 
 

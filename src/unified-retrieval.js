@@ -10,7 +10,8 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { getEmbedding, calibrateQuerySimilarity } from './embedding-helper.js';
+import { getEmbedding, calibrateQuerySimilarity, getConfiguredEmbeddingDim, PRIORITY } from './embedding-helper.js';
+import { sliceUtf16Safe, parseSessionId } from './text-utils.js';
 import { prunePreRetrieval, prunePostRetrieval, prunePreSynthesis } from './prune-helper.js';
 import { detectCurrentProject } from './project-helper.js';
 import {
@@ -25,7 +26,8 @@ import {
     getParsedEmbedding,
     searchMemoryFts,
     isHydraEnabled,
-    queryHydraProjectContext
+    queryHydraProjectContext,
+    parseUtcTimestamp
 } from './sqlite-engine.js';
 import {
     CHARS_PER_ESTIMATED_TOKEN,
@@ -137,6 +139,19 @@ function formatCompactTimelineEntry(rawContent, maxChars = 190) {
  * @returns {{contextText: string, packedCount: number, totalTokens: number, citations: Array, packedItems: Array, conflicts: Array}}
  */
 export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], packOptions = {}) {
+    const numLimit = Number(limitTokens);
+    if (!Number.isFinite(numLimit) || numLimit <= 0 || !Array.isArray(items) || items.length === 0) {
+        return {
+            contextText: '',
+            packedEntries: [],
+            packedCount: 0,
+            totalTokens: 0,
+            citations: [],
+            packedItems: [],
+            conflicts: []
+        };
+    }
+    const effectiveLimitTokens = Math.floor(numLimit);
     const rawFacetBonus = packOptions && typeof packOptions === 'object'
         ? packOptions.submodularFacetBonus
         : undefined;
@@ -153,7 +168,7 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
             normalizeMemoryItemIdKey(a.id ?? '')
         );
     });
-    const maxCandidates = Math.min(sorted.length, Math.max(160, Math.ceil(limitTokens / 20)));
+    const maxCandidates = Math.min(sorted.length, Math.max(160, Math.ceil(effectiveLimitTokens / 20)));
 
     // Ensure multi-arm recall: union of top hybrid-scored, top semantic, top user-IDF, and top full-IDF candidates
     const poolSet = new Set(sorted.slice(0, maxCandidates));
@@ -232,13 +247,13 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
             }
         }
 
-        if (deduped.length > 4 && limitTokens >= 2000) {
+        if (deduped.length > 4 && effectiveLimitTokens >= 2000) {
             const isBroad = deduped.some(x => x._isBroad);
             const isGenAdvisory = deduped.some(x => x._generativeAdvisoryMode);
             // Build session-stratified round-robin order for multi-session coverage
             const bySess = new Map();
             for (const x of deduped) {
-                const sKey = x._sessionId ?? 0;
+                const sKey = (typeof x._sessionId === 'number' && Number.isFinite(x._sessionId)) ? x._sessionId : -1;
                 if (!bySess.has(sKey)) bySess.set(sKey, []);
                 bySess.get(sKey).push(x);
             }
@@ -318,7 +333,7 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
     const packed = [];
     const citations = [];
     const packedItems = [];
-    const isLargeEpisodic = items.length >= 30 && limitTokens >= 4000;
+    const isLargeEpisodic = items.length >= 30 && effectiveLimitTokens >= 4000;
     for (const item of orderedCandidates) {
         // Substantive USER + ASSISTANT dialogue turns across all tiers (no user-only header stubs):
         // Tier 1 (Top 8): 680 chars | Tier 2 (9..20): 440 chars | Tier 3 (21+): 320 chars
@@ -340,24 +355,27 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
         let entryText = `### [${item.type.toUpperCase()}] ${item.title} (Score: ${(item.score * 100).toFixed(1)}%)\n${bodyText}\n\n---\n`;
         let itemTokens = estimateTokens(entryText);
 
-        if (currentTokens + itemTokens > limitTokens) {
+        if (currentTokens + itemTokens > effectiveLimitTokens) {
             if (packed.length > 0) {
                 break; // Stop packing once budget is reached
             }
             const entryPrefix = `### [${item.type.toUpperCase()}] ${item.title} (Score: ${(item.score * 100).toFixed(1)}%)\n`;
             const entrySuffix = `\n\n---\n`;
-            const totalMaxChars = Math.max(12, Math.floor(Math.max(1, limitTokens) * CHARS_PER_ESTIMATED_TOKEN) - 2);
+            const totalMaxChars = Math.max(0, Math.floor(effectiveLimitTokens * CHARS_PER_ESTIMATED_TOKEN) - 2);
             const remainingBodyChars = totalMaxChars - entryPrefix.length - entrySuffix.length;
             if (remainingBodyChars >= 8) {
-                bodyText = bodyText.slice(0, remainingBodyChars).trimEnd();
+                bodyText = sliceUtf16Safe(bodyText, remainingBodyChars).trimEnd();
                 entryText = `${entryPrefix}${bodyText}${entrySuffix}`;
             } else {
-                entryText = clampTextToTokenBudget(entryText, limitTokens);
+                entryText = clampTextToTokenBudget(entryText, effectiveLimitTokens);
             }
-            if (estimateTokens(entryText) > limitTokens) {
-                entryText = clampTextToTokenBudget(entryText, limitTokens);
+            if (estimateTokens(entryText) > effectiveLimitTokens) {
+                entryText = clampTextToTokenBudget(entryText, effectiveLimitTokens);
             }
             itemTokens = estimateTokens(entryText);
+            if (!entryText || itemTokens > effectiveLimitTokens) {
+                break;
+            }
         }
 
         packed.push(entryText);
@@ -395,14 +413,18 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
  */
 function clampTextToTokenBudget(text = '', maxTokens = 100) {
     const str = String(text || '');
-    const capTokens = Math.max(1, Math.floor(Number(maxTokens) || 1));
-    if (!str || estimateTokens(str) <= capTokens) return str;
-    let maxChars = Math.max(1, Math.floor(capTokens * CHARS_PER_ESTIMATED_TOKEN) - 2);
-    let out = str.slice(0, maxChars).trimEnd();
+    const rawNum = Number(maxTokens);
+    if (!Number.isFinite(rawNum) || rawNum <= 0 || !str) return '';
+    const capTokens = Math.floor(rawNum);
+    if (capTokens <= 0) return '';
+    if (estimateTokens(str) <= capTokens) return str;
+    let maxChars = Math.max(0, Math.floor(capTokens * CHARS_PER_ESTIMATED_TOKEN) - 2);
+    if (maxChars <= 0) return '';
+    let out = sliceUtf16Safe(str, maxChars).trimEnd();
     if (out.length + 1 <= maxChars) out += '\n';
-    while (out.length > 1 && estimateTokens(out) > capTokens) {
-        maxChars = Math.max(1, maxChars - 6);
-        out = str.slice(0, maxChars).trimEnd();
+    while (out.length > 0 && estimateTokens(out) > capTokens) {
+        maxChars = Math.max(0, maxChars - 6);
+        out = maxChars > 0 ? sliceUtf16Safe(str, maxChars).trimEnd() : '';
     }
     return out;
 }
@@ -435,7 +457,18 @@ function compareMemoryItemIds(idA, idB) {
     const bNum = typeof idB === 'number' && Number.isFinite(idB);
     if (aNum && bNum) return idA - idB;
     if (aNum !== bNum) return aNum ? -1 : 1;
-    return String(idA ?? '').localeCompare(String(idB ?? ''));
+    return String(idA ?? '').localeCompare(String(idB ?? ''), undefined, { numeric: true });
+}
+
+function compareChronologicalEvents(a, b) {
+    const ta = parseUtcTimestamp(a?.created_at)?.getTime();
+    const tb = parseUtcTimestamp(b?.created_at)?.getTime();
+    const aValid = typeof ta === 'number' && Number.isFinite(ta);
+    const bValid = typeof tb === 'number' && Number.isFinite(tb);
+    if (aValid && bValid && ta !== tb) {
+        return ta - tb;
+    }
+    return compareMemoryItemIds(a?.id, b?.id);
 }
 
 function extractClueItemStems(item) {
@@ -475,11 +508,12 @@ function extractClueItemStems(item) {
         addCompoundTokens(userText, userStems);
     }
 
-    const sessMatch = content.match(/\[[^\]]*\bsession[\s_-]+(\d+)\b/i)
-        || (tags ? tags.match(/\bsession[\s_-]*(\d+)\b/i) : null);
-    const sessionId = Number.isFinite(Number(item?._sessionId))
-        ? Number(item._sessionId)
-        : (sessMatch ? Number(sessMatch[1]) : null);
+    const rawMetaSession = (item && Object.prototype.hasOwnProperty.call(item, '_sessionId'))
+        ? item._sessionId
+        : null;
+    const sessionId = (typeof rawMetaSession === 'number' && Number.isInteger(rawMetaSession) && rawMetaSession >= 0)
+        ? rawMetaSession
+        : (parseSessionId(content, null) ?? parseSessionId(tags, null));
     const out = { allStems, userStems, sessionId };
     if (item && typeof item === 'object') {
         clueStemWeakCache.set(item, out);
@@ -509,7 +543,7 @@ function formatCluePackedEntry(item, isLargeEpisodic, rankIdx) {
  * Bathys Conditional Round-2 Clue-Reformulation & Token-Neutral Evidence Displacement (`arXiv:2611.32660`).
  * Fires at most once (`<= 1` bounded local retry, `0` network calls) ONLY when Round-1 packed items
  * leave an attested query clue unpacked or `evaluateAttributeGrounding` flags `UNATTESTED_ATTRIBUTE`.
- * Protects top-2 Hop-1 anchors (`Hit@1` locked), sole-carrier query-stem turns, and conflict pairs.
+ * Protects top-1 Hop-1 anchor (`Hit@1` locked; top-5 when `packedItems.length >= 6`), sole-carrier query-stem turns, and conflict pairs.
  *
  * @param {object} [params={}]
  * @returns {{
@@ -538,8 +572,14 @@ export function executeBathysConditionalClueRetry({
     normCategory = null,
     queryEmbedding = null,
     hasRealQueryEmbedding = false,
-    rowApprovalFilter = null
+    rowApprovalFilter = null,
+    snapshotIds = null
 } = {}) {
+    const safeLimitTokens = (Number.isFinite(Number(limitTokens)) && Number(limitTokens) > 0)
+        ? Math.floor(Number(limitTokens))
+        : 0;
+    const rawAvail = Number.isFinite(Number(availableTokens)) ? Math.floor(Number(availableTokens)) : safeLimitTokens;
+    const safeAvailableTokens = Math.max(0, Math.min(rawAvail, safeLimitTokens));
     const nonTriggered = (cov = 1) => ({
         triggered: false,
         sub_clues: [],
@@ -557,6 +597,7 @@ export function executeBathysConditionalClueRetry({
         || epistemicStatus === 'NO_KNOWN_SUPPORT'
         || epistemicStatus === 'STORAGE_ERROR'
         || distinctiveTerms.length < 2
+        || safeAvailableTokens <= 0
     ) {
         return nonTriggered(attributeGrounding?.max_joint_user_coverage ?? 1);
     }
@@ -587,10 +628,12 @@ export function executeBathysConditionalClueRetry({
         if (!it || it.type !== 'memory') continue;
         const feat = packedFeats[idx];
         for (const s of activeQueryStemSet) {
-            if (feat.userStems.has(s)) packedUserStems.add(s);
+            if (feat.userStems.has(s)) {
+                packedUserStems.add(s);
+                stemCarrierCounts.set(s, (stemCarrierCounts.get(s) || 0) + 1);
+            }
             if (feat.allStems.has(s)) {
                 packedAllStems.add(s);
-                stemCarrierCounts.set(s, (stemCarrierCounts.get(s) || 0) + 1);
             }
         }
     }
@@ -644,33 +687,38 @@ export function executeBathysConditionalClueRetry({
     const anchorStemSet = new Set(pureAnchorTerms.map(stemToken).filter(Boolean));
     const bridgeStemSet = new Set(bridgeEntities.map(stemToken).filter(Boolean));
 
-    // Check whether Round-1 packed items already connect pureAnchorStems <-> unlinkedStemSet directly or via a shared bridge entity
+    // Check whether Round-1 packed items already connect pureAnchorStems <-> ALL unlinkedStemSet directly or via a shared bridge entity
     let packedAlreadyBridgesChain = unlinkedStemSet.size === 0;
     if (!packedAlreadyBridgesChain && anchorStemSet.size > 0) {
+        const unlinkedConnected = new Set();
         const bridgeWithAnchor = new Set();
-        const bridgeWithUnlinked = new Set();
+        const unlinkedByBridge = new Map();
         for (const pf of packedFeats) {
             const hasAnc = [...anchorStemSet].some(s => pf.allStems.has(s));
-            const hasUnl = [...unlinkedStemSet].some(s => pf.allStems.has(s));
-            if (hasAnc && hasUnl) {
-                packedAlreadyBridgesChain = true;
-                break;
+            for (const u of unlinkedStemSet) {
+                if (pf.allStems.has(u)) {
+                    if (hasAnc) unlinkedConnected.add(u);
+                    for (const b of bridgeStemSet) {
+                        if (pf.allStems.has(b)) {
+                            if (!unlinkedByBridge.has(b)) unlinkedByBridge.set(b, new Set());
+                            unlinkedByBridge.get(b).add(u);
+                        }
+                    }
+                }
             }
-            for (const b of bridgeStemSet) {
-                if (pf.allStems.has(b)) {
-                    if (hasAnc) bridgeWithAnchor.add(b);
-                    if (hasUnl) bridgeWithUnlinked.add(b);
+            if (hasAnc) {
+                for (const b of bridgeStemSet) {
+                    if (pf.allStems.has(b)) bridgeWithAnchor.add(b);
                 }
             }
         }
-        if (!packedAlreadyBridgesChain) {
-            for (const b of bridgeWithAnchor) {
-                if (bridgeWithUnlinked.has(b)) {
-                    packedAlreadyBridgesChain = true;
-                    break;
-                }
+        for (const b of bridgeWithAnchor) {
+            const bridgedU = unlinkedByBridge.get(b);
+            if (bridgedU) {
+                for (const u of bridgedU) unlinkedConnected.add(u);
             }
         }
+        packedAlreadyBridgesChain = [...unlinkedStemSet].every(u => unlinkedConnected.has(u));
     }
 
     // Never swap items if every query stem is already covered AND any unlinked facets are already bridged inside packedItems
@@ -704,12 +752,18 @@ export function executeBathysConditionalClueRetry({
     const itemById = new Map();
     for (const it of items) {
         if (it && it.type === 'memory') {
+            if (typeof rowApprovalFilter === 'function' && !rowApprovalFilter(it)) {
+                continue;
+            }
             itemById.set(normalizeMemoryItemIdKey(it.id), it);
         }
     }
     const rowById = new Map();
     for (const r of allCandidateRows) {
         if (r && Number.isFinite(Number(r.id))) {
+            if (typeof rowApprovalFilter === 'function' && !rowApprovalFilter(r)) {
+                continue;
+            }
             rowById.set(Number(r.id), r);
         }
     }
@@ -724,15 +778,37 @@ export function executeBathysConditionalClueRetry({
     if (db) {
         try {
             const ftsTerms = [...new Set(subClues.flatMap(c => c.terms))].slice(0, 8);
-            if (ftsTerms.length > 0) {
+            const hasSnapScope = (snapshotIds instanceof Set || Array.isArray(snapshotIds));
+            const snapIdList = hasSnapScope
+                ? [...new Set([...snapshotIds].map(Number).filter(n => Number.isSafeInteger(n) && n > 0))]
+                : null;
+            if (ftsTerms.length > 0 && (!hasSnapScope || snapIdList.length > 0)) {
                 const clueProvCol = hasProvenanceColumn(db) ? ', provenance' : '';
-                const ftsRows = searchMemoryFts(db, ftsTerms, {
-                    includeSuperseded: false,
-                    includeAllActive: true,
-                    category: normCategory,
-                    selectCols: `id, category, content, tags, status, created_at${clueProvCol}, embedding, embedding_blob`,
-                    limit: 48
-                });
+                const clueSelectCols = `id, category, content, tags, status, created_at${clueProvCol}, embedding, embedding_blob`;
+                let ftsRows = null;
+                if (hasSnapScope) {
+                    const collected = [];
+                    for (let i = 0; i < snapIdList.length; i += 500) {
+                        const batch = snapIdList.slice(i, i + 500);
+                        const ph = batch.map(() => '?').join(',');
+                        let snapSql = `SELECT ${clueSelectCols} FROM ide_agent_memory WHERE status = 'ACTIVE' AND id IN (${ph})`;
+                        const snapParams = [...batch];
+                        if (normCategory) {
+                            snapSql += ` AND category = ?`;
+                            snapParams.push(normCategory);
+                        }
+                        collected.push(...db.prepare(snapSql).all(...snapParams));
+                    }
+                    ftsRows = collected;
+                } else {
+                    ftsRows = searchMemoryFts(db, ftsTerms, {
+                        includeSuperseded: false,
+                        includeAllActive: true,
+                        category: normCategory,
+                        selectCols: clueSelectCols,
+                        limit: 48
+                    });
+                }
                 if (Array.isArray(ftsRows)) {
                     for (const row of ftsRows) {
                         const numId = Number(row?.id);
@@ -743,10 +819,10 @@ export function executeBathysConditionalClueRetry({
                             continue;
                         }
                         let rawCos = null;
-                        let semSim = 0.52;
+                        let semSim = 0.42;
                         if (hasRealQueryEmbedding && queryEmbedding) {
                             const rVec = getParsedEmbedding(row.embedding, row.embedding_blob);
-                            if (rVec && rVec.length === queryEmbedding.length) {
+                            if (rVec && rVec.length === queryEmbedding.length && !isSyntheticConstantVector(rVec)) {
                                 rawCos = cosineSimilarity(queryEmbedding, rVec);
                                 semSim = calibrateQuerySimilarity(rawCos, { queryVec: queryEmbedding });
                             }
@@ -762,7 +838,8 @@ export function executeBathysConditionalClueRetry({
                             title: `Memory #${numId} (${row.category || 'decision'})`,
                             content: row.content || '',
                             tags: row.tags || null,
-                            score: Math.max(0.50, Math.min(0.84, semSim)),
+                            score: Math.max(0, Math.min(0.84, semSim)),
+                            rawScore: Math.max(0, Math.min(0.84, semSim)),
                             rawSemanticScore: rawCos
                         });
                     }
@@ -917,29 +994,32 @@ export function executeBathysConditionalClueRetry({
         for (const cid of c.memory_ids || []) conflictedIdSet.add(normalizeMemoryItemIdKey(cid));
     }
 
-    const isLargeEpisodic = items.length >= 30 && limitTokens >= 4000;
+    const isLargeEpisodic = items.length >= 30 && safeLimitTokens >= 4000;
     const rescuedIds = [];
     const droppedIds = [];
 
     for (const vc of chosen) {
         const minPinnedIdx = packed.packedItems.length >= 6 ? 5 : 1;
+        const canBoostScore = !vc.cand._isEntityOnlyIsotropicNeighbor && Number(vc.cand.score || 0) >= 0.46;
         const boostedItem = {
             ...vc.cand,
-            score: Math.max(Number(vc.cand.score || 0), Math.min(0.86, vc.supportScore * 0.85))
+            rawScore: vc.cand.rawScore ?? vc.cand.score,
+            score: canBoostScore
+                ? Math.max(Number(vc.cand.score || 0), Math.min(0.86, vc.supportScore * 0.85))
+                : Number(vc.cand.score || 0)
         };
-        // Conservative upper-bound formatting (`rankIdx = 0` uses max body chars) during eviction selection
-        const conservativeFormatted = formatCluePackedEntry(boostedItem, isLargeEpisodic, 0);
-        let projectedTokens = packed.totalTokens + conservativeFormatted.tokens;
+        const tailFormatted = formatCluePackedEntry(boostedItem, isLargeEpisodic, packed.packedItems.length);
+        let projectedTokens = packed.totalTokens + tailFormatted.tokens;
 
         const evictIndices = [];
         const tempCarrierCounts = new Map(stemCarrierCounts);
         for (const s of activeQueryStemSet) {
-            if (vc.feat.allStems.has(s)) {
+            if (vc.feat.userStems.has(s)) {
                 tempCarrierCounts.set(s, (tempCarrierCounts.get(s) || 0) + 1);
             }
         }
 
-        if (projectedTokens > availableTokens) {
+        if (projectedTokens > safeAvailableTokens) {
             const bridgeCarrierCount = new Map();
             for (const pIt of packed.packedItems) {
                 if (!pIt || pIt.type !== 'memory') continue;
@@ -971,11 +1051,11 @@ export function executeBathysConditionalClueRetry({
             candidateEvictOrder.sort((a, b) => a.score - b.score || b.idx - a.idx);
 
             for (const candEv of candidateEvictOrder) {
-                if (projectedTokens <= availableTokens) break;
+                if (projectedTokens <= safeAvailableTokens) break;
                 const { exFeat } = candEv;
                 let wouldDropSoleStem = false;
                 for (const s of activeQueryStemSet) {
-                    if (exFeat.allStems.has(s) && (tempCarrierCounts.get(s) || 0) <= 1) {
+                    if (exFeat.userStems.has(s) && (tempCarrierCounts.get(s) || 0) <= 1) {
                         wouldDropSoleStem = true;
                         break;
                     }
@@ -983,10 +1063,15 @@ export function executeBathysConditionalClueRetry({
                 if (wouldDropSoleStem) continue;
 
                 const entryToks = estimateTokens(packed.packedEntries[candEv.idx] || '');
+                void entryToks;
                 evictIndices.push(candEv.idx);
-                projectedTokens -= entryToks;
+                const nextRank = packed.packedItems.length - evictIndices.length;
+                const nextFormatted = formatCluePackedEntry(boostedItem, isLargeEpisodic, nextRank);
+                const keptToks = packed.totalTokens - evictIndices.reduce((acc, ei) => acc + estimateTokens(packed.packedEntries[ei] || ''), 0);
+                projectedTokens = keptToks + nextFormatted.tokens;
+                void entryToks;
                 for (const s of activeQueryStemSet) {
-                    if (exFeat.allStems.has(s)) {
+                    if (exFeat.userStems.has(s)) {
                         tempCarrierCounts.set(s, Math.max(0, (tempCarrierCounts.get(s) || 1) - 1));
                     }
                 }
@@ -1002,7 +1087,7 @@ export function executeBathysConditionalClueRetry({
         const exactPostContextText = `${keptEntriesText}${finalFormatted.entryText}`;
         const exactPostTokens = estimateTokens(exactPostContextText);
 
-        if (exactPostTokens > availableTokens) {
+        if (exactPostTokens > safeAvailableTokens) {
             continue;
         }
 
@@ -1018,7 +1103,7 @@ export function executeBathysConditionalClueRetry({
             packed.citations.splice(evIdx, 1);
         }
 
-        // Append at tail so Hit@1, Hit@3, and Hit@5 top-ranked precision never degrade
+        // Append at tail so pinned top-ranked precision (Hit@1 on small packs, top-5 on >=6 items) never degrades
         const safeInsertIdx = packed.packedItems.length;
         packed.packedItems.splice(safeInsertIdx, 0, boostedItem);
         packed.packedEntries.splice(safeInsertIdx, 0, finalFormatted.entryText);
@@ -1159,29 +1244,63 @@ export function normalizeGovernanceContract(rawGov, envExcludeDrifted = false) {
     }
 
     const readOwn = (obj, k) => (Object.prototype.hasOwnProperty.call(obj, k) ? obj[k] : undefined);
-    const excludeDrifted = Boolean(readOwn(rawGov, 'exclude_drifted') ?? readOwn(rawGov, 'excludeDrifted') ?? envExcludeDrifted);
-    const requireAnchored = Boolean(readOwn(rawGov, 'require_anchored') ?? readOwn(rawGov, 'requireAnchored'));
+    const makeInvalid = (reason, overrides = {}) => ({
+        active: true,
+        invalidReason: reason,
+        excludeDrifted: false,
+        requireAnchored: false,
+        hasSnapshotIds: false,
+        snapshotSet: null,
+        hasSnapshotNuggets: false,
+        snapshotNuggetSet: null,
+        allowNuggets: false,
+        allowRemoteHydra: false,
+        lockCorpusIndex: false,
+        verifyLiveFileHashes: true,
+        expectedManifestHash: null,
+        ...overrides
+    });
+    const readStrictBool = (fieldName, primary, secondary, fallback) => {
+        const val = primary !== undefined ? primary : secondary;
+        if (val === undefined) return { ok: true, value: fallback, provided: false };
+        if (typeof val !== 'boolean') {
+            return {
+                ok: false,
+                error: `INVALID_GOVERNANCE_CONFIG: ${fieldName} must be a strict boolean`
+            };
+        }
+        return { ok: true, value: val, provided: true };
+    };
+
+    const exclRes = readStrictBool(
+        'exclude_drifted',
+        readOwn(rawGov, 'exclude_drifted'),
+        readOwn(rawGov, 'excludeDrifted'),
+        Boolean(envExcludeDrifted)
+    );
+    if (!exclRes.ok) return makeInvalid(exclRes.error);
+    const excludeDrifted = exclRes.value;
+
+    const anchRes = readStrictBool(
+        'require_anchored',
+        readOwn(rawGov, 'require_anchored'),
+        readOwn(rawGov, 'requireAnchored'),
+        false
+    );
+    if (!anchRes.ok) return makeInvalid(anchRes.error, { excludeDrifted });
+    const requireAnchored = anchRes.value;
+
     const ownSnapSnake = readOwn(rawGov, 'snapshot_ids');
-    const rawSnapIds = ownSnapSnake !== undefined ? ownSnapSnake : readOwn(rawGov, 'snapshotIds');
+    const rawSnapIds = ownSnapSnake ?? readOwn(rawGov, 'snapshotIds');
     const hasSnapshotIds = rawSnapIds !== undefined && rawSnapIds !== null;
     let snapshotSet = null;
     if (hasSnapshotIds) {
         if (!Array.isArray(rawSnapIds) && !(rawSnapIds instanceof Set)) {
-            return {
-                active: true,
-                invalidReason: 'INVALID_GOVERNANCE_CONFIG: snapshot_ids must be an Array or Set of positive integer IDs',
+            return makeInvalid('INVALID_GOVERNANCE_CONFIG: snapshot_ids must be an Array or Set of positive integer IDs', {
                 excludeDrifted,
                 requireAnchored,
-                hasSnapshotIds: true,
-                snapshotSet: null,
-                hasSnapshotNuggets: false,
-                snapshotNuggetSet: null,
-                allowNuggets: false,
-                allowRemoteHydra: false,
-                lockCorpusIndex: false,
-                verifyLiveFileHashes: true,
-                expectedManifestHash: null
-            };
+                hasSnapshotIds: true
+            });
         }
         snapshotSet = new Set();
         for (const item of rawSnapIds) {
@@ -1193,121 +1312,115 @@ export function normalizeGovernanceContract(rawGov, envExcludeDrifted = false) {
                 if (Number.isSafeInteger(asNum) && asNum > 0) parsed = asNum;
             }
             if (!Number.isFinite(parsed)) {
-                return {
-                    active: true,
-                    invalidReason: 'INVALID_GOVERNANCE_CONFIG: snapshot_ids contains a non-positive or non-integer ID',
+                return makeInvalid('INVALID_GOVERNANCE_CONFIG: snapshot_ids contains a non-positive or non-integer ID', {
                     excludeDrifted,
                     requireAnchored,
-                    hasSnapshotIds: true,
-                    snapshotSet: null,
-                    hasSnapshotNuggets: false,
-                    snapshotNuggetSet: null,
-                    allowNuggets: false,
-                    allowRemoteHydra: false,
-                    lockCorpusIndex: false,
-                    verifyLiveFileHashes: true,
-                    expectedManifestHash: null
-                };
+                    hasSnapshotIds: true
+                });
             }
             snapshotSet.add(parsed);
         }
     }
 
     const ownNugSnake = readOwn(rawGov, 'snapshot_nugget_keys');
-    const rawNuggetKeys = ownNugSnake !== undefined ? ownNugSnake : readOwn(rawGov, 'snapshotNuggetKeys');
+    const rawNuggetKeys = ownNugSnake ?? readOwn(rawGov, 'snapshotNuggetKeys');
     const hasSnapshotNuggets = rawNuggetKeys !== undefined && rawNuggetKeys !== null;
     let snapshotNuggetSet = null;
     if (hasSnapshotNuggets) {
         if (!Array.isArray(rawNuggetKeys) && !(rawNuggetKeys instanceof Set)) {
-            return {
-                active: true,
-                invalidReason: 'INVALID_GOVERNANCE_CONFIG: snapshot_nugget_keys must be an Array or Set of strings',
+            return makeInvalid('INVALID_GOVERNANCE_CONFIG: snapshot_nugget_keys must be an Array or Set of strings', {
                 excludeDrifted,
                 requireAnchored,
                 hasSnapshotIds,
-                snapshotSet: null,
-                hasSnapshotNuggets: true,
-                snapshotNuggetSet: null,
-                allowNuggets: false,
-                allowRemoteHydra: false,
-                lockCorpusIndex: false,
-                verifyLiveFileHashes: true,
-                expectedManifestHash: null
-            };
+                hasSnapshotNuggets: true
+            });
         }
         snapshotNuggetSet = new Set();
         for (const k of rawNuggetKeys) {
             if (typeof k !== 'string' || !k.trim()) {
-                return {
-                    active: true,
-                    invalidReason: 'INVALID_GOVERNANCE_CONFIG: snapshot_nugget_keys contains a non-empty-string violation',
+                return makeInvalid('INVALID_GOVERNANCE_CONFIG: snapshot_nugget_keys contains a non-empty-string violation', {
                     excludeDrifted,
                     requireAnchored,
                     hasSnapshotIds,
-                    snapshotSet: null,
-                    hasSnapshotNuggets: true,
-                    snapshotNuggetSet: null,
-                    allowNuggets: false,
-                    allowRemoteHydra: false,
-                    lockCorpusIndex: false,
-                    verifyLiveFileHashes: true,
-                    expectedManifestHash: null
-                };
+                    hasSnapshotNuggets: true
+                });
             }
             snapshotNuggetSet.add(k.trim());
         }
     }
 
     const ownHashSnake = readOwn(rawGov, 'expected_manifest_hash');
-    const rawExpectedHash = ownHashSnake !== undefined
-        ? ownHashSnake
-        : readOwn(rawGov, 'expectedManifestHash');
+    const rawExpectedHash = ownHashSnake ?? readOwn(rawGov, 'expectedManifestHash');
     let expectedManifestHash = null;
     if (rawExpectedHash !== undefined && rawExpectedHash !== null) {
         if (typeof rawExpectedHash !== 'string' || !/^[0-9a-f]{64}$/i.test(rawExpectedHash.trim())) {
-            return {
-                active: true,
-                invalidReason: 'INVALID_MANIFEST_HASH: expected_manifest_hash must be a 64-char SHA-256 hex digest',
+            const safeEcho = (typeof rawExpectedHash === 'string' && rawExpectedHash.length <= 128)
+                ? rawExpectedHash
+                : null;
+            return makeInvalid('INVALID_MANIFEST_HASH: expected_manifest_hash must be a 64-char SHA-256 hex digest', {
                 excludeDrifted,
                 requireAnchored,
                 hasSnapshotIds,
-                snapshotSet: null,
                 hasSnapshotNuggets,
-                snapshotNuggetSet: null,
-                allowNuggets: false,
-                allowRemoteHydra: false,
-                lockCorpusIndex: false,
-                verifyLiveFileHashes: true,
-                expectedManifestHash: String(rawExpectedHash)
-            };
+                expectedManifestHash: safeEcho
+            });
         }
         expectedManifestHash = rawExpectedHash.trim().toLowerCase();
     }
 
-    const ownLock = readOwn(rawGov, 'lock_corpus_index') ?? readOwn(rawGov, 'lockCorpusIndex');
-    const lockCorpusIndex = ownLock !== undefined
-        ? Boolean(ownLock)
-        : !hasSnapshotIds;
-    const ownVerifyHashes = readOwn(rawGov, 'verify_live_file_hashes') ?? readOwn(rawGov, 'verifyLiveFileHashes');
-    const verifyLiveFileHashes = ownVerifyHashes !== false;
-    const ownIncludeNuggets = readOwn(rawGov, 'include_nuggets') ?? readOwn(rawGov, 'includeNuggets');
+    const lockRes = readStrictBool(
+        'lock_corpus_index',
+        readOwn(rawGov, 'lock_corpus_index'),
+        readOwn(rawGov, 'lockCorpusIndex'),
+        !hasSnapshotIds
+    );
+    if (!lockRes.ok) return makeInvalid(lockRes.error, { excludeDrifted, requireAnchored, hasSnapshotIds, hasSnapshotNuggets });
+    const lockCorpusIndex = lockRes.value;
+
+    const verifyRes = readStrictBool(
+        'verify_live_file_hashes',
+        readOwn(rawGov, 'verify_live_file_hashes'),
+        readOwn(rawGov, 'verifyLiveFileHashes'),
+        true
+    );
+    if (!verifyRes.ok) return makeInvalid(verifyRes.error, { excludeDrifted, requireAnchored, hasSnapshotIds, hasSnapshotNuggets });
+    const verifyLiveFileHashes = verifyRes.value;
+
+    const incNugRes = readStrictBool(
+        'include_nuggets',
+        readOwn(rawGov, 'include_nuggets'),
+        readOwn(rawGov, 'includeNuggets'),
+        undefined
+    );
+    if (!incNugRes.ok) return makeInvalid(incNugRes.error, { excludeDrifted, requireAnchored, hasSnapshotIds, hasSnapshotNuggets });
     const allowNuggets = hasSnapshotNuggets
         ? true
-        : (hasSnapshotIds ? Boolean(ownIncludeNuggets === true) : ownIncludeNuggets !== false);
-    const ownAllowHydra = readOwn(rawGov, 'allow_remote_hydra') ?? readOwn(rawGov, 'allowRemoteHydra');
+        : (hasSnapshotIds ? Boolean(incNugRes.value === true) : incNugRes.value !== false);
+
+    const allowHydraRes = readStrictBool(
+        'allow_remote_hydra',
+        readOwn(rawGov, 'allow_remote_hydra'),
+        readOwn(rawGov, 'allowRemoteHydra'),
+        undefined
+    );
+    if (!allowHydraRes.ok) return makeInvalid(allowHydraRes.error, { excludeDrifted, requireAnchored, hasSnapshotIds, hasSnapshotNuggets });
+
+    const activeRes = readStrictBool('active', readOwn(rawGov, 'active'), undefined, false);
+    if (!activeRes.ok) return makeInvalid(activeRes.error, { excludeDrifted, requireAnchored, hasSnapshotIds, hasSnapshotNuggets });
+
     const active = Boolean(
         excludeDrifted ||
         requireAnchored ||
         hasSnapshotIds ||
         hasSnapshotNuggets ||
         expectedManifestHash !== null ||
-        ownLock !== undefined ||
-        ownVerifyHashes !== undefined ||
-        ownIncludeNuggets !== undefined ||
-        ownAllowHydra !== undefined ||
-        readOwn(rawGov, 'active') === true
+        lockRes.provided ||
+        verifyRes.provided ||
+        incNugRes.provided ||
+        allowHydraRes.provided ||
+        activeRes.value === true
     );
-    const allowRemoteHydra = active ? Boolean(ownAllowHydra === true) : ownAllowHydra !== false;
+    const allowRemoteHydra = active ? Boolean(allowHydraRes.value === true) : allowHydraRes.value !== false;
 
     return {
         active,
@@ -1363,15 +1476,19 @@ export function inspectRowDriftReadOnly(row, targetProject, verifyLiveFileHashes
     }
     const persistedDrifted = Boolean(parsedProv.is_drifted === true);
     const persistedReason = parsedProv.drift_reason ? String(parsedProv.drift_reason) : null;
-    const storedAnchorHash = parsedProv.anchor_hash ? String(parsedProv.anchor_hash) : null;
-    const hasFileRef = Boolean(parsedProv.file && typeof parsedProv.file === 'string');
+    const storedAnchorHash = (typeof parsedProv.anchor_hash === 'string' && parsedProv.anchor_hash.trim())
+        ? parsedProv.anchor_hash.trim()
+        : null;
+    const hasFileRef = Boolean(parsedProv.file && typeof parsedProv.file === 'string' && parsedProv.file.trim());
+    const hasQuotedSentence = Boolean(parsedProv.quoted_sentence && typeof parsedProv.quoted_sentence === 'string' && parsedProv.quoted_sentence.length > 0);
+    const hasAnchorMaterial = hasFileRef && (Boolean(storedAnchorHash) || hasQuotedSentence);
 
-    if (!hasFileRef && !storedAnchorHash) {
+    if (!hasAnchorMaterial) {
         const unanchored = {
             anchored: false,
             is_drifted: persistedDrifted,
             drift_reason: persistedDrifted ? (persistedReason || 'persisted_drift') : null,
-            anchor_hash: null,
+            anchor_hash: storedAnchorHash,
             live_hash: null
         };
         if (memoKey) provMemo.set(memoKey, unanchored);
@@ -1388,18 +1505,6 @@ export function inspectRowDriftReadOnly(row, targetProject, verifyLiveFileHashes
         };
         if (memoKey) provMemo.set(memoKey, staticRes);
         return staticRes;
-    }
-
-    if (!hasFileRef) {
-        const hashOnly = {
-            anchored: true,
-            is_drifted: persistedDrifted,
-            drift_reason: persistedDrifted ? (persistedReason || 'persisted_drift') : null,
-            anchor_hash: storedAnchorHash,
-            live_hash: storedAnchorHash
-        };
-        if (memoKey) provMemo.set(memoKey, hashOnly);
-        return hashOnly;
     }
 
     const absPath = resolveAnchoredFilePath(parsedProv.file, targetProject);
@@ -1442,7 +1547,11 @@ export function inspectRowDriftReadOnly(row, targetProject, verifyLiveFileHashes
     }
 
     const { fileText, currentHash } = cachedFile;
-    if (storedAnchorHash && currentHash === storedAnchorHash && !persistedDrifted) {
+    const isRecoverableFileDrift =
+        persistedReason === 'file_missing' ||
+        persistedReason === 'file_hash_mutated' ||
+        persistedReason === 'file_unreadable';
+    if (storedAnchorHash && currentHash === storedAnchorHash && (!persistedDrifted || isRecoverableFileDrift)) {
         const exact = {
             anchored: true,
             is_drifted: false,
@@ -1549,6 +1658,9 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
             exclude_drifted: options.exclude_drifted ?? options.excludeDrifted,
             require_anchored: options.require_anchored ?? options.requireAnchored ?? false,
             snapshot_ids: options.snapshot_ids ?? options.snapshotIds,
+            snapshot_nugget_keys: options.snapshot_nugget_keys ?? options.snapshotNuggetKeys,
+            include_nuggets: options.include_nuggets ?? options.includeNuggets,
+            allow_remote_hydra: options.allow_remote_hydra ?? options.allowRemoteHydra,
             lock_corpus_index: options.lock_corpus_index ?? options.lockCorpusIndex,
             verify_live_file_hashes: options.verify_live_file_hashes ?? options.verifyLiveFileHashes
         },
@@ -1558,63 +1670,211 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
         throw new Error(normGov.invalidReason);
     }
 
+    const configuredDim = getConfiguredEmbeddingDim();
+    const expectedBlobBytes = configuredDim * 4;
     const inTx = Boolean(db.isTransaction);
-    const changeStamp = !inTx ? readDbChangeStamp(db) : null;
-    let cachedStore = changeStamp ? manifestDbDigestCache.get(db) : null;
-    if (!cachedStore || cachedStore.changeStamp !== changeStamp) {
-        const provCol = hasProvenanceColumn(db) ? ', provenance' : '';
-        const allRows = db.prepare(`
-            SELECT
-                id,
-                category,
-                content,
-                status${provCol},
-                CASE
-                    WHEN (embedding_blob IS NOT NULL AND LENGTH(embedding_blob) >= 16)
-                      OR (embedding IS NOT NULL AND LENGTH(embedding) >= 12)
-                    THEN 1
-                    ELSE 0
-                END AS has_vec
-            FROM ide_agent_memory
-            WHERE status = 'ACTIVE'
-            ORDER BY id ASC
-        `).all();
-
-        let ftsIndexedCount = null;
+    let startedReadTx = false;
+    if (!inTx) {
         try {
-            const ftsRow = db.prepare(`SELECT COUNT(*) AS cnt FROM ide_agent_memory_fts`).get();
-            if (ftsRow && Number.isFinite(Number(ftsRow.cnt))) {
-                ftsIndexedCount = Number(ftsRow.cnt);
-            }
-        } catch {
-            ftsIndexedCount = null;
-        }
-
-        const rowDigests = allRows.map((r) => ({
-            id: Number(r.id),
-            category: r.category || 'decision',
-            provenance: r.provenance ?? null,
-            has_vec: Boolean(r.has_vec),
-            content_sha256: crypto
-                .createHash('sha256')
-                .update(String(r.content || ''), 'utf8')
-                .digest('hex')
-        }));
-
-        cachedStore = {
-            changeStamp,
-            ftsIndexedCount,
-            rowDigests
-        };
-        if (changeStamp) {
-            manifestDbDigestCache.set(db, cachedStore);
-        }
+            db.exec('BEGIN');
+            startedReadTx = true;
+        } catch {}
     }
 
-    const rows = normCategory
-        ? cachedStore.rowDigests.filter(r => r.category === normCategory)
-        : cachedStore.rowDigests;
-    const ftsIndexedCount = cachedStore.ftsIndexedCount;
+    let totalActiveRows = 0;
+    let rows = [];
+    let ftsIndexedCount = null;
+    let nuggetDigests = [];
+    let outOfScopeIds = [];
+
+    const hasValidRowVector = (r) => {
+        if (r.has_blob_exact) return true;
+        if (typeof r.embedding === 'string' && r.embedding.length >= 4) {
+            const parsed = getParsedEmbedding(r.embedding, null);
+            return Boolean(parsed && parsed.length === configuredDim && !isSyntheticConstantVector(parsed));
+        }
+        return false;
+    };
+
+    const readFtsCountStrict = () => {
+        const tableCheck = db.prepare(
+            `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_memory_fts' LIMIT 1`
+        ).get();
+        if (!tableCheck) return null;
+        const ftsRow = db.prepare(`SELECT COUNT(*) AS cnt FROM ide_agent_memory_fts`).get();
+        if (!ftsRow || !Number.isFinite(Number(ftsRow.cnt))) {
+            throw new Error('FTS5 index count returned a non-finite value');
+        }
+        return Number(ftsRow.cnt);
+    };
+
+    try {
+        const changeStamp = !inTx ? readDbChangeStamp(db) : null;
+        const cacheKey = changeStamp ? `${changeStamp}|dim:${configuredDim}` : null;
+        const useTargetedSnapshotLoad = !normGov.lockCorpusIndex && normGov.hasSnapshotIds;
+        let cachedStore = cacheKey ? manifestDbDigestCache.get(db) : null;
+        const provCol = hasProvenanceColumn(db) ? ', provenance' : '';
+
+        if (useTargetedSnapshotLoad && (!cachedStore || cachedStore.cacheKey !== cacheKey)) {
+            let countSql = `SELECT COUNT(*) AS cnt FROM ide_agent_memory WHERE status = 'ACTIVE'`;
+            const countParams = [];
+            if (normCategory) {
+                countSql += ` AND category = ?`;
+                countParams.push(normCategory);
+            }
+            const cntRow = db.prepare(countSql).get(...countParams);
+            totalActiveRows = cntRow ? Number(cntRow.cnt) : 0;
+
+            const snapList = [...normGov.snapshotSet].sort((a, b) => a - b);
+            const rawSnapRows = [];
+            for (let i = 0; i < snapList.length; i += 500) {
+                const batch = snapList.slice(i, i + 500);
+                const ph = batch.map(() => '?').join(',');
+                let snapSql = `
+                    SELECT
+                        id,
+                        category,
+                        content,
+                        status${provCol},
+                        CASE
+                            WHEN embedding_blob IS NOT NULL AND LENGTH(embedding_blob) = ?
+                            THEN 1
+                            ELSE 0
+                        END AS has_blob_exact,
+                        CASE
+                            WHEN embedding_blob IS NOT NULL AND LENGTH(embedding_blob) = ?
+                            THEN NULL
+                            ELSE embedding
+                        END AS embedding
+                    FROM ide_agent_memory
+                    WHERE status = 'ACTIVE' AND id IN (${ph})
+                `;
+                const snapParams = [expectedBlobBytes, expectedBlobBytes, ...batch];
+                if (normCategory) {
+                    snapSql += ` AND category = ?`;
+                    snapParams.push(normCategory);
+                }
+                snapSql += ` ORDER BY id ASC`;
+                rawSnapRows.push(...db.prepare(snapSql).all(...snapParams));
+            }
+            rows = rawSnapRows.map((r) => ({
+                id: Number(r.id),
+                category: r.category || 'decision',
+                provenance: r.provenance ?? null,
+                has_vec: hasValidRowVector(r),
+                content_sha256: crypto
+                    .createHash('sha256')
+                    .update(String(r.content || ''), 'utf8')
+                    .digest('hex')
+            }));
+            ftsIndexedCount = null;
+
+            let oosSql = `SELECT id FROM ide_agent_memory WHERE status = 'ACTIVE'`;
+            const oosParams = [];
+            if (normCategory) {
+                oosSql += ` AND category = ?`;
+                oosParams.push(normCategory);
+            }
+            for (const oosRow of db.prepare(oosSql).all(...oosParams)) {
+                const nid = Number(oosRow.id);
+                if (!normGov.snapshotSet.has(nid)) outOfScopeIds.push(nid);
+            }
+        } else {
+            if (!cachedStore || cachedStore.cacheKey !== cacheKey) {
+                const allRows = db.prepare(`
+                    SELECT
+                        id,
+                        category,
+                        content,
+                        status${provCol},
+                        CASE
+                            WHEN embedding_blob IS NOT NULL AND LENGTH(embedding_blob) = ?
+                            THEN 1
+                            ELSE 0
+                        END AS has_blob_exact,
+                        CASE
+                            WHEN embedding_blob IS NOT NULL AND LENGTH(embedding_blob) = ?
+                            THEN NULL
+                            ELSE embedding
+                        END AS embedding
+                    FROM ide_agent_memory
+                    WHERE status = 'ACTIVE'
+                    ORDER BY id ASC
+                `).all(expectedBlobBytes, expectedBlobBytes);
+
+                const measuredFtsCount = readFtsCountStrict();
+                const rowDigests = allRows.map((r) => ({
+                    id: Number(r.id),
+                    category: r.category || 'decision',
+                    provenance: r.provenance ?? null,
+                    has_vec: hasValidRowVector(r),
+                    content_sha256: crypto
+                        .createHash('sha256')
+                        .update(String(r.content || ''), 'utf8')
+                        .digest('hex')
+                }));
+
+                cachedStore = {
+                    cacheKey,
+                    changeStamp,
+                    ftsIndexedCount: measuredFtsCount,
+                    rowDigests
+                };
+                if (cacheKey) {
+                    manifestDbDigestCache.set(db, cachedStore);
+                }
+            }
+
+            rows = normCategory
+                ? cachedStore.rowDigests.filter(r => r.category === normCategory)
+                : cachedStore.rowDigests;
+            totalActiveRows = rows.length;
+            ftsIndexedCount = cachedStore.ftsIndexedCount;
+            if (normGov.hasSnapshotIds) {
+                for (const r of rows) {
+                    if (!normGov.snapshotSet.has(r.id)) outOfScopeIds.push(r.id);
+                }
+            }
+        }
+
+        if (normGov.allowNuggets && !normCategory) {
+            try {
+                const nugTable = db.prepare(
+                    `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_nuggets' LIMIT 1`
+                ).get();
+                if (nugTable) {
+                    const nugRows = db.prepare(
+                        `SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at ASC`
+                    ).all();
+                    const nugMap = new Map();
+                    for (const n of nugRows) nugMap.set(String(n.key), n);
+                    const sortedKeys = [...nugMap.keys()].sort();
+                    for (const k of sortedKeys) {
+                        if (normGov.hasSnapshotNuggets && !normGov.snapshotNuggetSet.has(k)) continue;
+                        const n = nugMap.get(k);
+                        nuggetDigests.push({
+                            key: k,
+                            kind: String(n.kind || 'project'),
+                            value_sha256: crypto
+                                .createHash('sha256')
+                                .update(String(n.value || ''), 'utf8')
+                                .digest('hex')
+                        });
+                    }
+                }
+            } catch (nugErr) {
+                throw new Error(`Failed to evaluate governed nugget digests: ${nugErr.message}`);
+            }
+        }
+    } finally {
+        if (startedReadTx) {
+            try {
+                db.exec('COMMIT');
+            } catch {
+                try { db.exec('ROLLBACK'); } catch {}
+            }
+        }
+    }
 
     const seenActiveIds = new Set();
     const approvedIds = [];
@@ -1668,19 +1928,28 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
 
     const manifestPayload = {
         schema: 'governrag-scope-v1',
+        target_project: targetProject,
         mode,
         category: normCategory,
         exclude_drifted: normGov.excludeDrifted,
         require_anchored: normGov.requireAnchored,
+        verify_live_file_hashes: normGov.verifyLiveFileHashes,
+        has_snapshot_ids: normGov.hasSnapshotIds,
+        snapshot_ids: normGov.hasSnapshotIds ? [...normGov.snapshotSet].sort((a, b) => a - b) : null,
+        include_nuggets: normGov.allowNuggets,
+        has_snapshot_nuggets: normGov.hasSnapshotNuggets,
+        snapshot_nugget_keys: normGov.hasSnapshotNuggets ? [...normGov.snapshotNuggetSet].sort() : null,
+        allow_remote_hydra: normGov.allowRemoteHydra,
         lock_corpus_index: normGov.lockCorpusIndex,
         ...(normGov.lockCorpusIndex
             ? {
-                total_active_rows: rows.length,
+                total_active_rows: totalActiveRows,
                 fts_indexed_count: ftsIndexedCount
             }
             : {}),
         missing_snapshot_ids: missingSnapshotIds,
         vector_count: vectorCount,
+        nugget_digests: nuggetDigests,
         approved_rows: approvedDescriptors
     };
 
@@ -1695,8 +1964,9 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
         drifted_ids: driftedIds,
         drifted_reasons: driftedReasons,
         unanchored_ids: unanchoredIds,
+        out_of_scope_ids: outOfScopeIds.sort((a, b) => a - b),
         missing_snapshot_ids: missingSnapshotIds,
-        total_active_rows: rows.length,
+        total_active_rows: totalActiveRows,
         approved_count: approvedIds.length,
         vector_count: vectorCount,
         fts_indexed_count: ftsIndexedCount,
@@ -1744,7 +2014,21 @@ export async function unifiedRetrieve({
     const clueRetryEnabled =
         enable_conditional_clue_retry === true
         || (enable_conditional_clue_retry !== false && process.env.KRUSCH_ENABLE_CLUE_RETRY === 'true');
-    const safeLimitTokens = Math.min(Math.max(100, Number(limit_tokens) || 4000), 32000);
+    const parseSafeLimitTokens = (raw) => {
+        if (raw === undefined || raw === null) return 4000;
+        if (typeof raw === 'string') {
+            const trimmed = raw.trim();
+            if (!trimmed) return 4000;
+            const parsed = Number(trimmed);
+            if (!Number.isFinite(parsed)) return 4000;
+            return Math.min(Math.max(100, Math.floor(parsed)), 32000);
+        }
+        if (typeof raw === 'number' && Number.isFinite(raw)) {
+            return Math.min(Math.max(100, Math.floor(raw)), 32000);
+        }
+        return 4000;
+    };
+    const safeLimitTokens = parseSafeLimitTokens(limit_tokens);
     const targetProject = project || detectCurrentProject();
     const normCategory = category ? normalizeCategory(category) : null;
     const items = [];
@@ -1767,7 +2051,7 @@ export async function unifiedRetrieve({
     let verifiedManifestHash = null;
 
     const buildGovernanceBlockResponse = (blockReason, detailMessage, extraGov = {}) => {
-        const headerDisplay = rawQuery.length > 160 ? `${rawQuery.slice(0, 157)}...` : rawQuery;
+        const headerDisplay = rawQuery.length > 160 ? `${sliceUtf16Safe(rawQuery, 157)}...` : rawQuery;
         const blockText = clampTextToTokenBudget(
             `# 🔍 Unified Context Retrieval: "${headerDisplay}"\n` +
             `**Epistemic Status**: GOVERNANCE_BLOCKED | **Reason**: \`${blockReason}\`\n\n` +
@@ -1844,6 +2128,9 @@ export async function unifiedRetrieve({
                     exclude_drifted: gov.excludeDrifted,
                     require_anchored: gov.requireAnchored,
                     snapshot_ids: gov.hasSnapshotIds ? gov.snapshotSet : undefined,
+                    snapshot_nugget_keys: gov.hasSnapshotNuggets ? gov.snapshotNuggetSet : undefined,
+                    include_nuggets: gov.allowNuggets,
+                    allow_remote_hydra: gov.allowRemoteHydra,
                     lock_corpus_index: gov.lockCorpusIndex,
                     verify_live_file_hashes: gov.verifyLiveFileHashes
                 });
@@ -1889,6 +2176,9 @@ export async function unifiedRetrieve({
                     exclude_drifted: gov.excludeDrifted,
                     require_anchored: gov.requireAnchored,
                     snapshot_ids: gov.hasSnapshotIds ? gov.snapshotSet : undefined,
+                    snapshot_nugget_keys: gov.hasSnapshotNuggets ? gov.snapshotNuggetSet : undefined,
+                    include_nuggets: gov.allowNuggets,
+                    allow_remote_hydra: gov.allowRemoteHydra,
                     lock_corpus_index: gov.lockCorpusIndex,
                     verify_live_file_hashes: gov.verifyLiveFileHashes
                 });
@@ -1899,26 +2189,121 @@ export async function unifiedRetrieve({
                 );
             }
             verifiedManifestHash = verifiedManifestHash || scopedManifest.manifest_hash;
-            const governedStateSummary =
+            const outOfScopeIds = Array.isArray(scopedManifest.out_of_scope_ids) ? scopedManifest.out_of_scope_ids : [];
+            const govHeaderLine =
                 `# 🛡️ Knowledge-Scope Governed State: ${targetProject}\n` +
                 `* **Approved Memories**: ${scopedManifest.approved_count} / ${scopedManifest.total_active_rows}` +
                 ` | **Filtered Drifted**: ${scopedManifest.drifted_ids.length}` +
+                ` | **Out-of-Scope**: ${outOfScopeIds.length}` +
                 ` | **Manifest**: \`${scopedManifest.manifest_hash.slice(0, 16)}...\`\n`;
+
+            const approvedMemRows = [];
+            if (scopedManifest.approved_ids.length > 0) {
+                const sortedApprovedIds = [...scopedManifest.approved_ids].sort((a, b) => b - a);
+                const provColState = hasProvenanceColumn(preOpenedDb) ? ', provenance' : '';
+                for (let i = 0; i < sortedApprovedIds.length; i += 500) {
+                    const batch = sortedApprovedIds.slice(i, i + 500);
+                    const ph = batch.map(() => '?').join(',');
+                    let memStateSql = `SELECT id, category, content, status, created_at${provColState} FROM ide_agent_memory WHERE status = 'ACTIVE' AND id IN (${ph})`;
+                    const memStateParams = [...batch];
+                    if (normCategory) {
+                        memStateSql += ` AND category = ?`;
+                        memStateParams.push(normCategory);
+                    }
+                    approvedMemRows.push(...preOpenedDb.prepare(memStateSql).all(...memStateParams));
+                }
+            }
+            approvedMemRows.sort((a, b) => Number(b.id) - Number(a.id));
+
+            const allowedNuggetRows = [];
+            if (!normCategory && gov.allowNuggets) {
+                try {
+                    const nugTable = preOpenedDb.prepare(
+                        `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_nuggets' LIMIT 1`
+                    ).get();
+                    if (nugTable) {
+                        const rawNugs = preOpenedDb.prepare(
+                            `SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at ASC LIMIT 250`
+                        ).all();
+                        const nMap = new Map();
+                        for (const n of rawNugs) nMap.set(String(n.key), n);
+                        for (const [k, n] of [...nMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+                            if (gov.hasSnapshotNuggets && !gov.snapshotNuggetSet.has(k)) continue;
+                            allowedNuggetRows.push(n);
+                        }
+                    }
+                } catch {}
+            }
+
+            const catOrder = ['invariant', 'decision', 'blocker', 'bug', 'lesson'];
+            const catLabels = {
+                invariant: 'Invariants',
+                decision: 'Decisions',
+                blocker: 'Blockers',
+                bug: 'Bugs',
+                lesson: 'Lessons'
+            };
+            const groupedState = new Map(catOrder.map(c => [c, []]));
+            for (const row of approvedMemRows) {
+                const cat = groupedState.has(row.category) ? row.category : 'decision';
+                const list = groupedState.get(cat);
+                if (list.length < 5) list.push(row);
+            }
+            const govSections = [govHeaderLine];
+            const govCitations = [{ type: 'state', project: targetProject }];
+            for (const cat of catOrder) {
+                const list = groupedState.get(cat);
+                if (!list || list.length === 0) continue;
+                govSections.push(`\n## ${catLabels[cat]}\n`);
+                for (const r of list) {
+                    const snippet = prunePreSynthesis(String(r.content || ''), { maxChars: 280 }).replace(/\s+/g, ' ').trim();
+                    govSections.push(`- **#${r.id}**: ${snippet}\n`);
+                    statePackedIds.add(Number(r.id));
+                    govCitations.push({
+                        type: 'memory',
+                        id: Number(r.id),
+                        category: r.category,
+                        key: null,
+                        title: `Memory #${r.id} (${r.category})`,
+                        score: 1,
+                        status: r.status || 'ACTIVE'
+                    });
+                }
+            }
+            if (allowedNuggetRows.length > 0) {
+                govSections.push(`\n## Steering Nuggets\n`);
+                for (const n of allowedNuggetRows.slice(0, 20)) {
+                    const valSnippet = prunePreSynthesis(String(n.value || ''), { maxChars: 200 }).replace(/\s+/g, ' ').trim();
+                    govSections.push(`- **${n.key}** (${n.kind || 'project'}): ${valSnippet}\n`);
+                    statePackedNuggets.add(String(n.key));
+                    govCitations.push({
+                        type: 'nugget',
+                        id: null,
+                        category: null,
+                        key: String(n.key),
+                        title: `Nugget: ${n.key} (${n.kind || 'project'})`,
+                        score: 1,
+                        status: 'ACTIVE'
+                    });
+                }
+            }
+            const governedStateSummary = govSections.join('');
             if (mode === 'state') {
                 const boundedGovState = clampTextToTokenBudget(governedStateSummary, safeLimitTokens);
+                const hasApprovedSupport = approvedMemRows.length > 0 || allowedNuggetRows.length > 0;
                 return {
                     content: [{ type: "text", text: boundedGovState }],
-                    citations: [{ type: "state", project: targetProject }],
-                    epistemic_status: 'SUPPORTED',
+                    citations: hasApprovedSupport ? govCitations : [],
+                    epistemic_status: hasApprovedSupport ? 'SUPPORTED' : 'NO_KNOWN_SUPPORT',
                     conflicts: [],
-                    chronological_order: [],
+                    chronological_order: approvedMemRows.slice(0, 25).map(r => Number(r.id)),
                     attribute_grounding: {
-                        status: 'GROUNDED',
+                        status: hasApprovedSupport ? 'GROUNDED' : 'UNSUPPORTED',
                         attested_anchors: [],
                         unattested_user_terms: [],
                         unlinked_attribute_terms: [],
-                        max_joint_user_coverage: 1,
-                        max_raw_cosine: 1
+                        max_joint_user_coverage: hasApprovedSupport ? 1 : 0,
+                        max_raw_cosine: 0
                     },
                     governance: {
                         active: true,
@@ -1927,7 +2312,7 @@ export async function unifiedRetrieve({
                         expected_manifest_hash: gov.expectedManifestHash,
                         actual_manifest_hash: scopedManifest.manifest_hash,
                         filtered_drifted_ids: scopedManifest.drifted_ids,
-                        filtered_out_of_scope_ids: [],
+                        filtered_out_of_scope_ids: outOfScopeIds,
                         filtered_unanchored_ids: scopedManifest.unanchored_ids
                     }
                 };
@@ -1980,18 +2365,19 @@ export async function unifiedRetrieve({
                     );
                     return {
                         content: [{ type: "text", text: fallbackState }],
-                        citations: [{ type: "state", project: targetProject }],
-                        epistemic_status: 'SUPPORTED',
+                        citations: [],
+                        epistemic_status: 'STORAGE_ERROR',
                         conflicts: [],
                         chronological_order: [],
                         attribute_grounding: {
-                            status: 'GROUNDED',
+                            status: 'UNSUPPORTED',
                             attested_anchors: [],
                             unattested_user_terms: [],
                             unlinked_attribute_terms: [],
-                            max_joint_user_coverage: 1,
-                            max_raw_cosine: 1
-                        }
+                            max_joint_user_coverage: 0,
+                            max_raw_cosine: 0
+                        },
+                        storage_error: stateErr.message
                     };
                 }
             }
@@ -1999,17 +2385,36 @@ export async function unifiedRetrieve({
     }
 
     // 2. Fetch seed embedding for semantic matching (skip for universal wildcard)
+    const configuredEmbedDim = getConfiguredEmbeddingDim();
     let embeddingArray = _embedding || null;
     if (!embeddingArray && !isWildcard) {
+        const rawDeadline = process.env.KRUSCH_RETRIEVE_EMBED_TIMEOUT_MS;
+        const embedDeadlineMs = (typeof rawDeadline === 'string' && /^\d+$/.test(rawDeadline.trim()))
+            ? Math.min(15000, Math.max(250, Number(rawDeadline.trim())))
+            : 4000;
+        let deadlineTimer = null;
         try {
-            embeddingArray = await getEmbedding(cleanQuery, { mode: 'query', domain: 'memory' });
+            const embedPromise = getEmbedding(cleanQuery, PRIORITY.HIGH, { mode: 'query', domain: 'memory' });
+            embedPromise.catch(() => {});
+            const timeoutPromise = new Promise((_, reject) => {
+                deadlineTimer = setTimeout(() => {
+                    reject(new Error(`Embedding retrieval deadline (${embedDeadlineMs}ms) exceeded`));
+                }, embedDeadlineMs);
+                if (typeof deadlineTimer.unref === 'function') deadlineTimer.unref();
+            });
+            embeddingArray = await Promise.race([embedPromise, timeoutPromise]);
         } catch (embErr) {
             console.warn(`[unified-retrieval] Embedding fallback warning: ${embErr.message}`);
             embeddingArray = null;
+        } finally {
+            if (deadlineTimer) clearTimeout(deadlineTimer);
         }
     }
-    const isRealNonConstantVec = (vec) => {
+    const isRealNonConstantVec = (vec, expectedDim = configuredEmbedDim) => {
         if (!vec || typeof vec.length !== 'number' || vec.length < 4) return false;
+        if (typeof expectedDim === 'number' && Number.isFinite(expectedDim) && vec.length !== expectedDim) {
+            return false;
+        }
         const first = vec[0];
         if (typeof first !== 'number' || !Number.isFinite(first)) return false;
         let allSame = true;
@@ -2022,7 +2427,7 @@ export async function unifiedRetrieve({
         }
         return !allSame;
     };
-    const hasRealQueryEmbedding = Boolean(isRealNonConstantVec(embeddingArray));
+    const hasRealQueryEmbedding = Boolean(isRealNonConstantVec(embeddingArray, configuredEmbedDim));
 
     // 3. Search project memories from local SQLite cache (Full-Store Hybrid Pre-Filter + Lineage Resolution)
     let allCandidateRows = [];
@@ -2038,6 +2443,9 @@ export async function unifiedRetrieve({
     const isBroadQuery = !isWildcard && /\b(order|sequence|chronological|timeline|summary|summarize|comprehensive|throughout|across|progressed|progress)\b/i.test(rawQuery);
     const evaluatedNuggets = [];
     let rollupSearchResult = null;
+    let scanWasCappedOrFiltered = Boolean(normCategory || mode === 'memory' || gov.active);
+    const stateMatchedItems = [];
+    let isPureDialogueTranscript = false;
     let activeDbRef = null;
     let checkCandidateRowApproval = null;
     if (targetProject) {
@@ -2109,84 +2517,221 @@ export async function unifiedRetrieve({
 
                 const candidateMap = new Map();
                 let minVecId = Infinity;
+                scanWasCappedOrFiltered = Boolean(normCategory || mode === 'memory' || gov.active);
+
+                const fetchActiveRowsBySnapshot = (idSet) => {
+                    const out = [];
+                    const idList = [...idSet].sort((a, b) => b - a);
+                    for (let i = 0; i < idList.length; i += 500) {
+                        const batch = idList.slice(i, i + 500);
+                        const ph = batch.map(() => '?').join(',');
+                        let sql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE' AND id IN (${ph})`;
+                        const params = [...batch];
+                        if (normCategory) {
+                            sql += ` AND category = ?`;
+                            params.push(normCategory);
+                        }
+                        sql += ` ORDER BY id DESC`;
+                        out.push(...db.prepare(sql).all(...params));
+                    }
+                    return out;
+                };
+
+                const fetchApprovedDescendingPaginated = (targetCount) => {
+                    const pageSize = Math.max(100, Math.min(1000, targetCount));
+                    let cursorId = Infinity;
+                    let sawMore = false;
+                    let rawReadCount = 0;
+                    while (candidateMap.size < targetCount) {
+                        let sql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
+                        const params = [];
+                        if (normCategory) {
+                            sql += ` AND category = ?`;
+                            params.push(normCategory);
+                        }
+                        if (Number.isFinite(cursorId)) {
+                            sql += ` AND id < ?`;
+                            params.push(cursorId);
+                        }
+                        sql += ` ORDER BY id DESC LIMIT ?`;
+                        params.push(pageSize);
+                        const pageRows = db.prepare(sql).all(...params);
+                        if (pageRows.length === 0) {
+                            sawMore = false;
+                            break;
+                        }
+                        rawReadCount += pageRows.length;
+                        for (const row of pageRows) {
+                            const numId = Number(row.id);
+                            if (numId < cursorId) cursorId = numId;
+                            if (numId < minVecId) minVecId = numId;
+                            rowCache.set(numId, row);
+                            if (!checkCandidateRowApproval(row)) continue;
+                            candidateMap.set(numId, row);
+                            if (candidateMap.size >= targetCount) break;
+                        }
+                        if (pageRows.length < pageSize) {
+                            sawMore = false;
+                            break;
+                        }
+                        sawMore = true;
+                    }
+                    return { sawMore, rawReadCount };
+                };
 
                 if (isWildcard) {
-                    let memSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
-                    const params = [];
-                    if (normCategory) {
-                        memSql += ` AND category = ?`;
-                        params.push(normCategory);
-                    }
-                    memSql += ` ORDER BY id DESC LIMIT 250`;
-                    for (const row of db.prepare(memSql).all(...params)) {
-                        const numId = Number(row.id);
-                        rowCache.set(numId, row);
-                        if (!checkCandidateRowApproval(row)) continue;
-                        candidateMap.set(numId, row);
+                    if (gov.hasSnapshotIds) {
+                        const snapRows = fetchActiveRowsBySnapshot(gov.snapshotSet);
+                        for (const row of snapRows) {
+                            const numId = Number(row.id);
+                            rowCache.set(numId, row);
+                            if (!checkCandidateRowApproval(row)) continue;
+                            candidateMap.set(numId, row);
+                            if (candidateMap.size >= 250) {
+                                scanWasCappedOrFiltered = true;
+                                break;
+                            }
+                        }
+                    } else if (gov.excludeDrifted || gov.requireAnchored) {
+                        const pag = fetchApprovedDescendingPaginated(250);
+                        if (pag.sawMore) scanWasCappedOrFiltered = true;
+                    } else {
+                        let memSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
+                        const params = [];
+                        if (normCategory) {
+                            memSql += ` AND category = ?`;
+                            params.push(normCategory);
+                        }
+                        memSql += ` ORDER BY id DESC LIMIT 250`;
+                        const wildRows = db.prepare(memSql).all(...params);
+                        if (wildRows.length === 250) scanWasCappedOrFiltered = true;
+                        for (const row of wildRows) {
+                            const numId = Number(row.id);
+                            rowCache.set(numId, row);
+                            if (!checkCandidateRowApproval(row)) continue;
+                            candidateMap.set(numId, row);
+                        }
                     }
                 } else {
                     // 3a. Active semantic scan pool first (up to maxActiveVecScan active rows; default 5000)
-                    const maxActiveVecScan = Math.max(400, Number(process.env.KRUSCH_MAX_ACTIVE_SCAN) || 5000);
-                    let vecSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
-                    const vecParams = [];
-                    if (normCategory) {
-                        vecSql += ` AND category = ?`;
-                        vecParams.push(normCategory);
+                    const rawMaxScan = process.env.KRUSCH_MAX_ACTIVE_SCAN;
+                    let parsedMaxScan = 5000;
+                    if (typeof rawMaxScan === 'string' && /^\d+$/.test(rawMaxScan.trim())) {
+                        const n = Number(rawMaxScan.trim());
+                        if (Number.isSafeInteger(n) && n > 0) parsedMaxScan = n;
+                    } else if (typeof rawMaxScan === 'number' && Number.isSafeInteger(rawMaxScan) && rawMaxScan > 0) {
+                        parsedMaxScan = rawMaxScan;
                     }
-                    vecSql += ` ORDER BY id DESC LIMIT ?`;
-                    vecParams.push(maxActiveVecScan);
-                    const vecRows = db.prepare(vecSql).all(...vecParams);
-                    for (const row of vecRows) {
-                        const numId = Number(row.id);
-                        if (numId < minVecId) minVecId = numId;
-                        rowCache.set(numId, row);
-                        if (!checkCandidateRowApproval(row)) continue;
-                        candidateMap.set(numId, row);
+                    const maxActiveVecScan = Math.max(400, parsedMaxScan);
+                    let vecRows = [];
+                    let hasMoreActiveBeyondScan = false;
+
+                    if (gov.hasSnapshotIds) {
+                        vecRows = fetchActiveRowsBySnapshot(gov.snapshotSet);
+                        for (const row of vecRows) {
+                            const numId = Number(row.id);
+                            if (numId < minVecId) minVecId = numId;
+                            rowCache.set(numId, row);
+                            if (!checkCandidateRowApproval(row)) continue;
+                            candidateMap.set(numId, row);
+                        }
+                        hasMoreActiveBeyondScan = false;
+                    } else if (gov.excludeDrifted || gov.requireAnchored) {
+                        const pag = fetchApprovedDescendingPaginated(maxActiveVecScan);
+                        hasMoreActiveBeyondScan = pag.sawMore;
+                        if (hasMoreActiveBeyondScan) scanWasCappedOrFiltered = true;
+                    } else {
+                        let vecSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
+                        const vecParams = [];
+                        if (normCategory) {
+                            vecSql += ` AND category = ?`;
+                            vecParams.push(normCategory);
+                        }
+                        vecSql += ` ORDER BY id DESC LIMIT ?`;
+                        vecParams.push(maxActiveVecScan);
+                        vecRows = db.prepare(vecSql).all(...vecParams);
+                        hasMoreActiveBeyondScan = vecRows.length === maxActiveVecScan;
+                        if (hasMoreActiveBeyondScan) scanWasCappedOrFiltered = true;
+                        for (const row of vecRows) {
+                            const numId = Number(row.id);
+                            if (numId < minVecId) minVecId = numId;
+                            rowCache.set(numId, row);
+                            if (!checkCandidateRowApproval(row)) continue;
+                            candidateMap.set(numId, row);
+                        }
                     }
 
                     // 3b. Full-store lexical scan across SUPERSEDED rows and any deep ACTIVE rows beyond maxActiveVecScan
                     // Uses Porter-stemmed SQLite FTS5 BM25 index first (O(log N) at 1M+ token scale), with LIKE fallback
                     const hasSuperseded = db.prepare(`SELECT 1 FROM ide_agent_memory WHERE status = 'SUPERSEDED' LIMIT 1`).get();
                     const searchTerms = domainTerms.length > 0 ? domainTerms : queryTerms;
-                    if (searchTerms.length > 0 && (hasSuperseded || vecRows.length === maxActiveVecScan)) {
-                        let lexRows = searchMemoryFts(db, searchTerms, {
-                            includeSuperseded: Boolean(hasSuperseded),
-                            includeActiveBeforeId: (vecRows.length === maxActiveVecScan && Number.isFinite(minVecId)) ? minVecId : null,
-                            category: normCategory,
-                            selectCols,
-                            limit: 300
-                        });
-                        if (!lexRows || (lexRows.length === 0 && hasSuperseded)) {
-                            const matchExprs = [];
-                            const matchParams = [];
-                            const likeClauses = [];
-                            const whereParams = [];
-                            for (const term of searchTerms.slice(0, 12)) {
-                                const rootTerm = stemToken(term);
-                                const escaped = rootTerm.replace(/[\\%_]/g, '\\$&');
-                                const pat = `%${escaped}%`;
-                                const clause = `(LOWER(content) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(tags, '')) LIKE ? ESCAPE '\\')`;
-                                matchExprs.push(`(CASE WHEN ${clause} THEN 1 ELSE 0 END)`);
-                                matchParams.push(pat, pat);
-                                likeClauses.push(clause);
-                                whereParams.push(pat, pat);
+                    if (searchTerms.length > 0 && (hasSuperseded || hasMoreActiveBeyondScan)) {
+                        let lexRows = null;
+                        if (gov.hasSnapshotIds) {
+                            if (hasSuperseded && gov.snapshotSet.size > 0) {
+                                const supList = [...gov.snapshotSet].sort((a, b) => b - a);
+                                const collectedSup = [];
+                                for (let i = 0; i < supList.length; i += 500) {
+                                    const batch = supList.slice(i, i + 500);
+                                    const ph = batch.map(() => '?').join(',');
+                                    let supSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'SUPERSEDED' AND id IN (${ph})`;
+                                    const supParams = [...batch];
+                                    if (normCategory) {
+                                        supSql += ` AND category = ?`;
+                                        supParams.push(normCategory);
+                                    }
+                                    collectedSup.push(...db.prepare(supSql).all(...supParams));
+                                }
+                                lexRows = collectedSup;
+                            } else {
+                                lexRows = [];
                             }
-                            const scopeClause = (!lexRows && vecRows.length === maxActiveVecScan)
-                                ? `(status = 'SUPERSEDED' OR (status = 'ACTIVE' AND id < ${Number.isFinite(minVecId) ? minVecId : 0}))`
-                                : `status = 'SUPERSEDED'`;
-                            let lexSql = `
-                                SELECT ${selectCols}, (${matchExprs.join(' + ')}) AS _lex_hits
-                                FROM ide_agent_memory
-                                WHERE ${scopeClause}
-                            `;
-                            const sqlParams = [...matchParams];
-                            if (normCategory) {
-                                lexSql += ` AND category = ?`;
-                                sqlParams.push(normCategory);
+                        } else {
+                            lexRows = searchMemoryFts(db, searchTerms, {
+                                includeSuperseded: Boolean(hasSuperseded),
+                                includeActiveBeforeId: (hasMoreActiveBeyondScan && Number.isFinite(minVecId)) ? minVecId : null,
+                                category: normCategory,
+                                selectCols,
+                                limit: 300
+                            });
+                            if (Array.isArray(lexRows) && lexRows.length === 300) {
+                                scanWasCappedOrFiltered = true;
                             }
-                            sqlParams.push(...whereParams);
-                            lexSql += ` AND (${likeClauses.join(' OR ')}) ORDER BY _lex_hits DESC, id DESC LIMIT 300`;
-                            lexRows = db.prepare(lexSql).all(...sqlParams);
+                            if (!lexRows || (lexRows.length === 0 && hasSuperseded)) {
+                                const matchExprs = [];
+                                const matchParams = [];
+                                const likeClauses = [];
+                                const whereParams = [];
+                                for (const term of searchTerms.slice(0, 12)) {
+                                    const rootTerm = stemToken(term);
+                                    const escaped = rootTerm.replace(/[\\%_]/g, '\\$&');
+                                    const pat = `%${escaped}%`;
+                                    const clause = `(LOWER(content) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(tags, '')) LIKE ? ESCAPE '\\')`;
+                                    matchExprs.push(`(CASE WHEN ${clause} THEN 1 ELSE 0 END)`);
+                                    matchParams.push(pat, pat);
+                                    likeClauses.push(clause);
+                                    whereParams.push(pat, pat);
+                                }
+                                const scopeClause = (!lexRows && hasMoreActiveBeyondScan)
+                                    ? `(status = 'SUPERSEDED' OR (status = 'ACTIVE' AND id < ${Number.isFinite(minVecId) ? minVecId : 0}))`
+                                    : `status = 'SUPERSEDED'`;
+                                let lexSql = `
+                                    SELECT ${selectCols}, (${matchExprs.join(' + ')}) AS _lex_hits
+                                    FROM ide_agent_memory
+                                    WHERE ${scopeClause}
+                                `;
+                                const sqlParams = [...matchParams];
+                                if (normCategory) {
+                                    lexSql += ` AND category = ?`;
+                                    sqlParams.push(normCategory);
+                                }
+                                sqlParams.push(...whereParams);
+                                lexSql += ` AND (${likeClauses.join(' OR ')}) ORDER BY _lex_hits DESC, id DESC LIMIT 300`;
+                                lexRows = db.prepare(lexSql).all(...sqlParams);
+                                if (Array.isArray(lexRows) && lexRows.length === 300) {
+                                    scanWasCappedOrFiltered = true;
+                                }
+                            }
                         }
                         for (const row of lexRows) {
                             rowCache.set(Number(row.id), row);
@@ -2211,43 +2756,43 @@ export async function unifiedRetrieve({
                     }
 
                     // 3c. Stage 1B (v2.0): Two-Level Hierarchical Episode Rollups (O(E) panorama, deep pre-scan child rescue & directive pinning)
-                    rollupSearchResult = searchEpisodeRollups(db, {
-                        project: targetProject,
-                        queryEmbedding: hasRealQueryEmbedding ? embeddingArray : null,
-                        evalTerms,
-                        evalStems,
-                        isBroadQuery,
-                        sequenceOrderMode,
-                        generativeAdvisoryMode,
-                        maxPanoramaTokens: activeHarnessCfg ? activeHarnessCfg.maxPanoramaTokens : 240
-                    });
-                    if (rollupSearchResult.active) {
-                        const rescueIds = [];
-                        const rescueSeen = new Set();
-                        for (const cid of [...rollupSearchResult.childMemoryIds, ...rollupSearchResult.directiveMemoryIds]) {
-                            const numCid = Number(cid);
-                            if (gov.hasSnapshotIds && !gov.snapshotSet.has(numCid)) {
-                                filteredOutOfScopeIds.add(numCid);
-                                continue;
+                    // Bypassed strictly when gov.active === true so governed retrieval stays read-only & scope-isolated (C5-04).
+                    if (!gov.active) {
+                        rollupSearchResult = searchEpisodeRollups(db, {
+                            project: targetProject,
+                            queryEmbedding: hasRealQueryEmbedding ? embeddingArray : null,
+                            evalTerms,
+                            evalStems,
+                            isBroadQuery,
+                            sequenceOrderMode,
+                            generativeAdvisoryMode,
+                            maxPanoramaTokens: activeHarnessCfg ? activeHarnessCfg.maxPanoramaTokens : 240,
+                            readOnly: true
+                        });
+                        if (rollupSearchResult.active) {
+                            const rescueIds = [];
+                            const rescueSeen = new Set();
+                            for (const cid of [...rollupSearchResult.childMemoryIds, ...rollupSearchResult.directiveMemoryIds]) {
+                                const numCid = Number(cid);
+                                if (Number.isFinite(numCid) && !candidateMap.has(numCid) && !rescueSeen.has(numCid)) {
+                                    rescueSeen.add(numCid);
+                                    rescueIds.push(numCid);
+                                }
                             }
-                            if (Number.isFinite(numCid) && !candidateMap.has(numCid) && !rescueSeen.has(numCid)) {
-                                rescueSeen.add(numCid);
-                                rescueIds.push(numCid);
-                            }
-                        }
-                        if (rescueIds.length > 0) {
-                            const placeholders = rescueIds.map(() => '?').join(',');
-                            let rescueSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE id IN (${placeholders}) AND status = 'ACTIVE'`;
-                            const rescueParams = [...rescueIds];
-                            if (normCategory) {
-                                rescueSql += ` AND category = ?`;
-                                rescueParams.push(normCategory);
-                            }
-                            for (const row of db.prepare(rescueSql).all(...rescueParams)) {
-                                const numId = Number(row.id);
-                                rowCache.set(numId, row);
-                                if (!checkCandidateRowApproval(row)) continue;
-                                candidateMap.set(numId, row);
+                            if (rescueIds.length > 0) {
+                                const placeholders = rescueIds.map(() => '?').join(',');
+                                let rescueSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE id IN (${placeholders}) AND status = 'ACTIVE'`;
+                                const rescueParams = [...rescueIds];
+                                if (normCategory) {
+                                    rescueSql += ` AND category = ?`;
+                                    rescueParams.push(normCategory);
+                                }
+                                for (const row of db.prepare(rescueSql).all(...rescueParams)) {
+                                    const numId = Number(row.id);
+                                    rowCache.set(numId, row);
+                                    if (!checkCandidateRowApproval(row)) continue;
+                                    candidateMap.set(numId, row);
+                                }
                             }
                         }
                     }
@@ -2284,7 +2829,7 @@ export async function unifiedRetrieve({
                 const sessionTrueStartId = new Map();
                 if (!isWildcard) {
                     try {
-                        if (rollupSearchResult?.active) {
+                        if (!gov.active && rollupSearchResult?.active) {
                             const openerRollups = db.prepare(`
                                 SELECT session_id, start_memory_id, child_ids_json
                                 FROM ide_episode_rollups
@@ -2308,6 +2853,17 @@ export async function unifiedRetrieve({
                                     } catch {}
                                 }
                             }
+                        } else if (gov.active) {
+                            const perSessSeen = new Map();
+                            for (const lr of allCandidateRows) {
+                                const sid = parseSessionId(lr.content, null) ?? parseSessionId(lr.tags, null);
+                                if (sid !== null) {
+                                    const pos = perSessSeen.get(sid) || 0;
+                                    if (pos === 0) sessionTrueStartId.set(sid, Number(lr.id));
+                                    if (pos <= 2) sessionOpenerPosById.set(Number(lr.id), pos);
+                                    perSessSeen.set(sid, pos + 1);
+                                }
+                            }
                         } else {
                             const lightRows = db.prepare(`
                                 SELECT id, content, tags
@@ -2318,17 +2874,12 @@ export async function unifiedRetrieve({
                             `).all();
                             const perSessSeen = new Map();
                             for (const lr of lightRows) {
-                                const lc = String(lr.content || '');
-                                const sm = lc.match(/\[[^\]]*\bsession[\s_-]+(\d+)\b/i)
-                                    || (lr.tags ? String(lr.tags).match(/\bsession[\s_-]*(\d+)\b/i) : null);
-                                if (sm) {
-                                    const sid = Number(sm[1]);
-                                    if (Number.isFinite(sid)) {
-                                        const pos = perSessSeen.get(sid) || 0;
-                                        if (pos === 0) sessionTrueStartId.set(sid, Number(lr.id));
-                                        if (pos <= 2) sessionOpenerPosById.set(Number(lr.id), pos);
-                                        perSessSeen.set(sid, pos + 1);
-                                    }
+                                const sid = parseSessionId(lr.content, null) ?? parseSessionId(lr.tags, null);
+                                if (sid !== null) {
+                                    const pos = perSessSeen.get(sid) || 0;
+                                    if (pos === 0) sessionTrueStartId.set(sid, Number(lr.id));
+                                    if (pos <= 2) sessionOpenerPosById.set(Number(lr.id), pos);
+                                    perSessSeen.set(sid, pos + 1);
                                 }
                             }
                         }
@@ -2369,9 +2920,7 @@ export async function unifiedRetrieve({
                         const hasStateTransition = hasDialogueTurn
                             ? STATE_TRANSITION_REGEX.test(userRaw)
                             : STATE_TRANSITION_REGEX.test(lowerContent);
-                        const sessMatch = lowerContent.match(/\[[^\]]*\bsession[\s_-]+(\d+)\b/i)
-                            || (lowerTags ? lowerTags.match(/\bsession[\s_-]*(\d+)\b/i) : null);
-                        const sessionId = sessMatch ? Number(sessMatch[1]) : null;
+                        const sessionId = parseSessionId(r.content, null) ?? parseSessionId(r.tags, null);
                         cachedFeat = {
                             lowerContent,
                             lowerTags,
@@ -2446,14 +2995,13 @@ export async function unifiedRetrieve({
                 const directivePinSet = rollupSearchResult?.active
                     ? new Set(rollupSearchResult.directiveMemoryIds.map(Number))
                     : null;
-                const skipStatePacked = include_state && (isWildcard || allCandidateRows.length < 30);
+                isPureDialogueTranscript = !isWildcard
+                    && allCandidateRows.length >= 30
+                    && allCandidateRows.every(r => r._hasDialogueTurn);
+                const skipStatePacked = include_state && Boolean(stateHeader) && !isPureDialogueTranscript && (isWildcard || allCandidateRows.length < 30);
                 const rawScoredMemoryItems = [];
 
                 const scoreCandidateRow = (r, rowIdx, totalRows) => {
-                    if (skipStatePacked && statePackedIds.has(r.id)) {
-                        return null; // Avoid re-packing memories already rendered in compileProjectState on small stores
-                    }
-
                     const lineage = r._lineageChain || null;
                     const lineageText = r._lineageText || '';
 
@@ -2468,7 +3016,7 @@ export async function unifiedRetrieve({
                     if (isWildcard) {
                         score = 0.85;
                         unclampedScore = 0.85;
-                        rawSemanticScore = 1;
+                        rawSemanticScore = 0;
                     } else {
                         if (hasRealQueryEmbedding) {
                             const rowsToScore = [r];
@@ -2481,7 +3029,7 @@ export async function unifiedRetrieve({
                             for (const scoreRow of rowsToScore) {
                                 if (scoreRow.embedding || scoreRow.embedding_blob) {
                                     const vec = getParsedEmbedding(scoreRow.embedding, scoreRow.embedding_blob);
-                                    if (isRealNonConstantVec(vec)) {
+                                    if (isRealNonConstantVec(vec, embeddingArray.length)) {
                                         const rawCos = cosineSimilarity(embeddingArray, vec);
                                         if (rawCos > rawSemanticScore) rawSemanticScore = rawCos;
                                         const sim = calibrateQuerySimilarity(rawCos, { queryVec: embeddingArray });
@@ -2562,7 +3110,9 @@ export async function unifiedRetrieve({
                             ? semanticScore * (0.64 + 0.16 * (userDistinctiveMatches / Math.max(1, distinctiveStems.length)))
                             : semanticScore;
 
-                        if (lowerContent.includes(lowerQuery)) {
+                        const exactSubstringHaystack = r._hasDialogueTurn ? (r._userRaw || '') : lowerContent;
+                        const allowExactSubstringFloor = evalTerms.length >= 1 && lowerQuery.length >= 3;
+                        if (allowExactSubstringFloor && exactSubstringHaystack.includes(lowerQuery)) {
                             score = Math.max(semanticScore, 0.92);
                         } else if (totalMatches > 0 && evalTerms.length > 0) {
                             const directOverlap = directMatches / evalTerms.length;
@@ -2781,6 +3331,7 @@ export async function unifiedRetrieve({
 
                         if (totalPrfWeight > 0) {
                             for (const item of rawScoredMemoryItems) {
+                                if (item.rawScore < 0.46 || item._isEntityOnlyIsotropicNeighbor) continue;
                                 let matchedPrf = 0;
                                 for (const { stem, weight } of topPrf) {
                                     if ((item._userStems && item._userStems.has(stem)) || (item._stems && item._stems.has(stem))) {
@@ -2791,8 +3342,7 @@ export async function unifiedRetrieve({
                                     const prfOverlap = matchedPrf / totalPrfWeight;
                                     const itemCeiling = (knowledgeUpdateMode && item._hasStateTransition) ? 1.0 : 0.995;
                                     item._unclampedScore += 0.14 * prfOverlap;
-                                    item.rawScore = Math.min(itemCeiling, item.rawScore + 0.14 * prfOverlap);
-                                    item.score = item.rawScore;
+                                    item.score = Math.min(itemCeiling, item.score + 0.14 * prfOverlap);
                                 }
                             }
                         }
@@ -2824,6 +3374,7 @@ export async function unifiedRetrieve({
                 // Stage 2 (v2.0): Gated 2-Hop Multi-Session Bridge Expansion (FTS5 + Gram-Schmidt residual vector, 0 network RPCs)
                 let bridgeExpansion = null;
                 const newlyAddedBridgeIds = new Set();
+                const deferredBridgeRows = [];
                 if (isEpisodicStore && !isWildcard) {
                     bridgeExpansion = expandMultiHopBridges(db, {
                         rawQuery,
@@ -2838,7 +3389,6 @@ export async function unifiedRetrieve({
                         selectCols
                     });
                     if (bridgeExpansion.triggered && bridgeExpansion.rescuedRows.length > 0) {
-                        const newlyAddedRows = [];
                         for (const rescuedRow of bridgeExpansion.rescuedRows) {
                             const numId = Number(rescuedRow.id);
                             if (!checkCandidateRowApproval(rescuedRow)) {
@@ -2846,27 +3396,15 @@ export async function unifiedRetrieve({
                                 continue;
                             }
                             if (!candidateMap.has(numId)) {
-                                rowCache.set(numId, rescuedRow);
-                                candidateMap.set(numId, rescuedRow);
-                                populateRowFeatures(rescuedRow);
-                                allCandidateRows.push(rescuedRow);
-                                newlyAddedRows.push(rescuedRow);
+                                deferredBridgeRows.push(rescuedRow);
                                 newlyAddedBridgeIds.add(numId);
                             }
-                        }
-                        if (newlyAddedRows.length > 0) {
-                            allCandidateRows.sort((a, b) => Number(a.id) - Number(b.id));
-                            for (const addedRow of newlyAddedRows) {
-                                const scoredAdded = scoreCandidateRow(addedRow, allCandidateRows.indexOf(addedRow), allCandidateRows.length);
-                                if (scoredAdded) rawScoredMemoryItems.push(scoredAdded);
-                            }
-                            rawScoredMemoryItems.sort((a, b) => Number(a.id) - Number(b.id));
                         }
                     }
                 }
 
                 // In-session Episode Kernel Smoothing for multi-turn episodic stores with explicit session tags
-                // Runs strictly on Hop-1 rawScores BEFORE Hop-2 bridge boosts so Hop-2 candidates never inflate adjacent filler turns
+                // Runs strictly on Hop-1 rawScores BEFORE merging/boosting Hop-2 bridge candidates (S6B-08)
                 if (isEpisodicStore && rawScoredMemoryItems.length >= 20) {
                     const radius = isBroadQuery ? 8 : 2;
                     const CONTINUATION_CUE = /^(?:thanks|thank\s+you|sounds\s+good|got\s+it|yeah|yes|no,\s*i\s*think|sure|hmm|that\s+(?:plan|sounds|makes)|these\s+exercises|okay|ok\b|great|perfect|i\s+see|makes\s+sense|no\s+further)/i;
@@ -2909,6 +3447,23 @@ export async function unifiedRetrieve({
                     }
                 }
 
+                // Merge deferred Hop-2 rescued bridge rows AFTER Hop-1 smoothing completes
+                if (deferredBridgeRows.length > 0) {
+                    for (const rescuedRow of deferredBridgeRows) {
+                        const numId = Number(rescuedRow.id);
+                        rowCache.set(numId, rescuedRow);
+                        candidateMap.set(numId, rescuedRow);
+                        populateRowFeatures(rescuedRow);
+                        allCandidateRows.push(rescuedRow);
+                    }
+                    allCandidateRows.sort((a, b) => Number(a.id) - Number(b.id));
+                    for (const addedRow of deferredBridgeRows) {
+                        const scoredAdded = scoreCandidateRow(addedRow, allCandidateRows.indexOf(addedRow), allCandidateRows.length);
+                        if (scoredAdded) rawScoredMemoryItems.push(scoredAdded);
+                    }
+                    rawScoredMemoryItems.sort((a, b) => Number(a.id) - Number(b.id));
+                }
+
                 // Apply calibrated post-smoothing Hop-2 bridge scores with rank ceilings so Hop-1 R@10/R@20 stay intact
                 if (bridgeExpansion?.triggered && bridgeExpansion.bridgeBoostById.size > 0) {
                     const sortedPreBridgeScores = rawScoredMemoryItems
@@ -2948,7 +3503,6 @@ export async function unifiedRetrieve({
                             );
                             if (targetBridge > item.score) {
                                 item.score = targetBridge;
-                                item.rawScore = Math.max(item.rawScore, targetBridge);
                                 item._unclampedScore = Math.max(item._unclampedScore, targetBridge);
                             }
                         } else if (speculativeTagged < 3 && bInfo.bridgeScore >= 0.68) {
@@ -2962,7 +3516,6 @@ export async function unifiedRetrieve({
                             );
                             if (targetSpec > item.score) {
                                 item.score = targetSpec;
-                                item.rawScore = Math.max(item.rawScore, targetSpec);
                                 item._unclampedScore = Math.max(item._unclampedScore, targetSpec);
                             }
                         }
@@ -3023,6 +3576,10 @@ export async function unifiedRetrieve({
                         for (const item of rawScoredMemoryItems) {
                             const rInfo = relProbe.relationalBoostById.get(Number(item.id));
                             if (!rInfo) continue;
+                            if (String(item.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') continue;
+                            if (normCategory && item.category !== normCategory) continue;
+                            const coversUncoveredStem = Array.isArray(rInfo.matchedUncoveredStems) && rInfo.matchedUncoveredStems.length > 0;
+                            if (item._isEntityOnlyIsotropicNeighbor && !coversUncoveredStem) continue;
                             const itemCeiling = (knowledgeUpdateMode && item._hasStateTransition) ? 1.0 : 0.995;
                             item._isBridgeHop = true;
                             item._relationalEdges = rInfo.edgeTypes;
@@ -3034,7 +3591,6 @@ export async function unifiedRetrieve({
                             );
                             if (targetRel > item.score) {
                                 item.score = targetRel;
-                                item.rawScore = Math.max(item.rawScore, targetRel);
                                 item._unclampedScore = Math.max(item._unclampedScore, targetRel + 0.015);
                             }
                         }
@@ -3043,49 +3599,62 @@ export async function unifiedRetrieve({
 
                 for (const mItem of rawScoredMemoryItems) {
                     if (mItem.score > (mItem._hasDialogueTurn ? 0.25 : 0.4)) {
+                        if (skipStatePacked && statePackedIds.has(Number(mItem.id))) {
+                            if (mItem.score >= 0.50) {
+                                stateMatchedItems.push(mItem);
+                            }
+                            continue;
+                        }
                         items.push(mItem);
                     }
                 }
 
                 // Search steering nuggets (deduplicated by key) only when not restricted to episodic memory or a specific category
                 if (mode !== 'memory' && !normCategory && gov.allowNuggets) {
-                    const nugRows = db.prepare(`SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at ASC`).all();
+                    const nugLimit = isWildcard ? 250 : 2000;
+                    const nugRows = db.prepare(`SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at DESC LIMIT ?`).all(nugLimit);
                     const nugMap = new Map();
-                    for (const n of nugRows) nugMap.set(n.key, n);
+                    for (const n of nugRows) {
+                        if (!nugMap.has(n.key)) nugMap.set(n.key, n);
+                    }
+                    const allowExactNuggetSubstr = evalTerms.length >= 1 && lowerQuery.length >= 3;
                     for (const n of nugMap.values()) {
                         if (gov.hasSnapshotNuggets && !gov.snapshotNuggetSet.has(n.key)) {
                             continue;
                         }
                         evaluatedNuggets.push(n);
-                        if (include_state && statePackedNuggets.has(n.key)) {
-                            continue; // Avoid re-packing nuggets already rendered in compileProjectState
-                        }
                         let score = isWildcard ? 0.85 : 0;
                         if (!isWildcard) {
                             const nugHaystack = `${n.key} ${n.value}`.toLowerCase();
                             const nugStems = new Set(nugHaystack.split(/[^a-z0-9_]+/).filter(w => w.length >= 2).map(stemToken));
-                            const evalTerms = domainTerms.length > 0 ? domainTerms : queryTerms;
                             const nugMatches = evalTerms.filter(t => nugStems.has(stemToken(t)) || nugHaystack.includes(t)).length;
-                            if (nugHaystack.includes(lowerQuery)) {
+                            if (allowExactNuggetSubstr && nugHaystack.includes(lowerQuery)) {
                                 score = 0.88;
                             } else if (nugMatches > 0 && evalTerms.length > 0) {
                                 const overlap = nugMatches / evalTerms.length;
                                 if (evalTerms.length < 4 || nugMatches >= 2 || overlap >= 0.25) {
                                     score = 0.52 + overlap * 0.36;
+                                } else if (hasRealQueryEmbedding && n.kind === 'preference') {
+                                    score = 0.62;
                                 }
-                            } else if (hasRealQueryEmbedding && n.kind === 'preference') {
-                                score = 0.62;
                             }
                         }
                         if (score > 0.4) {
-                            items.push({
+                            const nugItem = {
                                 type: 'nugget',
                                 key: n.key,
                                 status: 'ACTIVE',
                                 title: `Nugget: ${n.key} (${n.kind})`,
                                 content: n.value,
                                 score
-                            });
+                            };
+                            if (include_state && Boolean(stateHeader) && !isPureDialogueTranscript && statePackedNuggets.has(String(n.key))) {
+                                if (score >= 0.50) {
+                                    stateMatchedItems.push(nugItem);
+                                }
+                                continue;
+                            }
+                            items.push(nugItem);
                         }
                     }
                 }
@@ -3102,28 +3671,104 @@ export async function unifiedRetrieve({
                 mode: 'thinking'
             });
             if (hydraResult && Array.isArray(hydraResult.chunks)) {
+                const closedCats = new Set(['decision', 'bug', 'invariant', 'lesson', 'blocker']);
+                const localKnownIds = new Set();
+                const localKnownSyncUuids = new Set();
+                if (activeDbRef) {
+                    try {
+                        for (const kr of activeDbRef.prepare(`SELECT id, sync_uuid FROM ide_agent_memory`).all()) {
+                            localKnownIds.add(Number(kr.id));
+                            if (kr.sync_uuid) localKnownSyncUuids.add(String(kr.sync_uuid));
+                        }
+                    } catch {
+                        try {
+                            for (const kr of activeDbRef.prepare(`SELECT id FROM ide_agent_memory`).all()) {
+                                localKnownIds.add(Number(kr.id));
+                            }
+                        } catch {}
+                    }
+                }
+                for (const it of items) {
+                    if (it && it.type === 'memory') {
+                        const nid = Number(it.id);
+                        if (Number.isFinite(nid)) localKnownIds.add(nid);
+                    }
+                }
+                for (const it of stateMatchedItems) {
+                    if (it && it.type === 'memory') {
+                        const nid = Number(it.id);
+                        if (Number.isFinite(nid)) localKnownIds.add(nid);
+                    }
+                }
                 const existingContents = new Set(
-                    items.map(it => String(it.content || '').trim().toLowerCase())
+                    [...items, ...stateMatchedItems].map(it => String(it.content || '').trim().toLowerCase())
                 );
+                const parseHydraLocalId = (val) => {
+                    if (val === undefined || val === null) return null;
+                    if (typeof val === 'number' && Number.isInteger(val) && val > 0) return val;
+                    if (typeof val === 'string') {
+                        const s = val.trim();
+                        if (/^\d+$/.test(s)) return Number(s);
+                        const m = s.match(/(?:^|[-_:])mem[-_:](\d+)$/i);
+                        if (m) return Number(m[1]);
+                    }
+                    return null;
+                };
                 for (let idx = 0; idx < hydraResult.chunks.length; idx++) {
                     const chunk = hydraResult.chunks[idx];
                     const chunkText = String(chunk?.text ?? chunk?.content ?? '').trim();
                     if (!chunkText) continue;
+
+                    const tenantMeta = (chunk?.tenant_metadata && typeof chunk.tenant_metadata === 'object')
+                        ? chunk.tenant_metadata
+                        : {};
+                    const legacyMeta = (chunk?.metadata && typeof chunk.metadata === 'object')
+                        ? chunk.metadata
+                        : {};
+                    const addlMeta = (chunk?.additional_metadata && typeof chunk.additional_metadata === 'object')
+                        ? chunk.additional_metadata
+                        : {};
+
+                    const rawStatus = tenantMeta.status ?? legacyMeta.status ?? chunk?.status ?? 'ACTIVE';
+                    if (String(rawStatus).toUpperCase() !== 'ACTIVE') continue;
+
+                    const rawCatCandidate = tenantMeta.category ?? legacyMeta.category ?? chunk?.category;
+                    const typeFallback = (typeof chunk?.type === 'string' && closedCats.has(chunk.type.toLowerCase()))
+                        ? chunk.type.toLowerCase()
+                        : 'decision';
+                    const resolvedCategory = (typeof rawCatCandidate === 'string' && rawCatCandidate.trim())
+                        ? normalizeCategory(rawCatCandidate)
+                        : typeFallback;
+                    if (normCategory && resolvedCategory !== normCategory) continue;
+
+                    const syncUuid = tenantMeta.sync_uuid ?? addlMeta.sync_uuid ?? legacyMeta.sync_uuid ?? null;
+                    if (syncUuid && localKnownSyncUuids.has(String(syncUuid))) continue;
+
+                    const localId = parseHydraLocalId(tenantMeta.local_id)
+                        ?? parseHydraLocalId(legacyMeta.local_id)
+                        ?? parseHydraLocalId(chunk?.source_id)
+                        ?? parseHydraLocalId(chunk?.id);
+                    if (localId !== null && localKnownIds.has(localId)) continue;
+
                     const normText = chunkText.toLowerCase();
                     if (existingContents.has(normText)) continue;
                     existingContents.add(normText);
 
-                    const rawHydraScore = typeof chunk?.score === 'number' && Number.isFinite(chunk.score)
-                        ? Math.min(0.95, Math.max(0.55, chunk.score))
-                        : 0.72;
+                    const hasValidRemoteScore = typeof chunk?.score === 'number' && Number.isFinite(chunk.score);
+                    const honestHydraScore = hasValidRemoteScore
+                        ? Math.max(0, Math.min(0.95, chunk.score))
+                        : 0;
+                    const rawHydraCosine = hasValidRemoteScore ? chunk.score : null;
                     items.push({
                         type: 'memory',
                         id: chunk.source_id || chunk.id || `hydra-${idx + 1}`,
-                        category: chunk.metadata?.category || 'decision',
+                        category: resolvedCategory,
                         status: 'ACTIVE',
                         title: `HydraDB Graph Memory (${chunk.title || chunk.source_id || `chunk-${idx + 1}`})`,
                         content: chunkText,
-                        score: rawHydraScore
+                        score: honestHydraScore,
+                        rawScore: honestHydraScore,
+                        rawSemanticScore: rawHydraCosine
                     });
                 }
             }
@@ -3131,12 +3776,10 @@ export async function unifiedRetrieve({
     }
 
     // 4. Pack token budget strictly within bounded limits using submodular query-facet coverage
-    const isPureDialogueTranscript = !isWildcard
-        && allCandidateRows.length >= 30
-        && allCandidateRows.every(r => r._hasDialogueTurn);
     if (isPureDialogueTranscript && stateHeader) {
         stateHeader = `# 🧠 Compiled Project State: ${targetProject} (Active Invariants & Preferences inline below)\n`;
     }
+    let stateHeaderActive = Boolean(stateHeader) && !isPureDialogueTranscript;
     const stateDeduction = estimateTokens(stateHeader);
     const remainingAfterState = Math.max(40, safeLimitTokens - stateDeduction);
     const hasActivePanorama = Boolean(
@@ -3178,51 +3821,116 @@ export async function unifiedRetrieve({
     const corpusUnattestedTerms = (!isWildcard && safeLimitTokens >= 1200)
         ? computeCorpusUnattestedTerms(distinctiveTerms, allCandidateRows, evaluatedNuggets)
         : [];
-    const headerQueryDisplay = rawQuery.length > 160 ? `${rawQuery.slice(0, 157)}...` : rawQuery;
+    const headerQueryDisplay = rawQuery.length > 160 ? `${sliceUtf16Safe(rawQuery, 157)}...` : rawQuery;
     const stateBadge = (mode === 'state' || include_state) ? ' (State Included)' : '';
+    let activeCitations = [];
 
     const recomputePackedDerivedState = () => {
         packed.packedCount = packed.packedEntries.length;
         packed.contextText = packed.packedEntries.join('');
         packed.totalTokens = estimateTokens(packed.contextText);
 
-        packedMemoryItems = packed.packedItems.filter(it => it.type === 'memory');
-        hasStrongNuggetSupport = packed.packedItems.some(it => it.type === 'nugget' && it.score >= 0.50);
+        const activeStateEvidence = stateHeaderActive
+            ? stateMatchedItems.filter(it => it && it.score >= 0.50)
+            : [];
+        const evidenceItems = [...packed.packedItems];
+        const packedMemIdKeys = new Set(
+            packed.packedItems.filter(it => it.type === 'memory').map(it => normalizeMemoryItemIdKey(it.id))
+        );
+        const packedNugKeys = new Set(
+            packed.packedItems.filter(it => it.type === 'nugget').map(it => String(it.key))
+        );
+        const mergedCitations = [...packed.citations];
+        const mergeStateIntoCitations = !isWildcard && packed.packedCount === 0;
+        for (const sIt of activeStateEvidence) {
+            if (sIt.type === 'memory') {
+                const mk = normalizeMemoryItemIdKey(sIt.id);
+                if (!packedMemIdKeys.has(mk)) {
+                    packedMemIdKeys.add(mk);
+                    evidenceItems.push(sIt);
+                    if (mergeStateIntoCitations) {
+                        mergedCitations.push({
+                            type: sIt.type,
+                            id: sIt.id ?? null,
+                            category: sIt.category || null,
+                            key: null,
+                            title: sIt.title,
+                            score: Number(sIt.score.toFixed(3)),
+                            status: sIt.status || 'ACTIVE',
+                            source: 'state'
+                        });
+                    }
+                }
+            } else if (sIt.type === 'nugget') {
+                const nk = String(sIt.key);
+                if (!packedNugKeys.has(nk)) {
+                    packedNugKeys.add(nk);
+                    evidenceItems.push(sIt);
+                    if (mergeStateIntoCitations) {
+                        mergedCitations.push({
+                            type: sIt.type,
+                            id: null,
+                            category: null,
+                            key: nk,
+                            title: sIt.title,
+                            score: Number(sIt.score.toFixed(3)),
+                            status: sIt.status || 'ACTIVE',
+                            source: 'state'
+                        });
+                    }
+                }
+            }
+        }
+        activeCitations = mergedCitations;
+
+        packedMemoryItems = evidenceItems.filter(it => it.type === 'memory');
+        hasStrongNuggetSupport = evidenceItems.some(it => it.type === 'nugget' && it.score >= 0.50);
         const packedIdSet = new Set(packedMemoryItems.map(it => normalizeMemoryItemIdKey(it.id)));
         conflicts = !isWildcard
             ? (packed.conflicts || []).filter(c => c.memory_ids.every(id => packedIdSet.has(normalizeMemoryItemIdKey(id))))
             : [];
-        const maxScore = packed.packedItems.length > 0
-            ? Math.max(...packed.packedItems.map(it => it.score))
+        const maxScore = evidenceItems.length > 0
+            ? Math.max(...evidenceItems.map(it => it.score))
             : 0;
         const finiteRawCosines = packedMemoryItems
             .map(it => it.rawSemanticScore)
             .filter(v => typeof v === 'number' && Number.isFinite(v));
         const maxRawCosine = finiteRawCosines.length > 0
             ? Math.max(...finiteRawCosines)
-            : (packedMemoryItems.length > 0 ? 1.0 : 0);
+            : 0;
 
-        attributeGrounding = (!isWildcard && hasRealQueryEmbedding && packedMemoryItems.length > 0)
-            ? evaluateAttributeGrounding(distinctiveTerms, packed.packedItems, allCandidateRows, {
-                maxRawCosine,
-                isGenerativeAdvisory: generativeAdvisoryMode
-            })
-            : {
+        if (isWildcard) {
+            attributeGrounding = {
                 status: 'GROUNDED',
                 attested_anchors: [],
                 unattested_user_terms: [],
                 unlinked_attribute_terms: [],
-                max_joint_user_coverage: 1,
-                max_raw_cosine: Number((hasRealQueryEmbedding && packedMemoryItems.length > 0 ? maxRawCosine : 1).toFixed(4))
+                max_joint_user_coverage: packedMemoryItems.length > 0 ? 1 : 0,
+                max_raw_cosine: 0
             };
+        } else if (packedMemoryItems.length === 0) {
+            attributeGrounding = {
+                status: 'UNSUPPORTED',
+                attested_anchors: [],
+                unattested_user_terms: [],
+                unlinked_attribute_terms: [],
+                max_joint_user_coverage: 0,
+                max_raw_cosine: 0
+            };
+        } else {
+            attributeGrounding = evaluateAttributeGrounding(distinctiveTerms, evidenceItems, allCandidateRows, {
+                maxRawCosine: (hasRealQueryEmbedding && finiteRawCosines.length > 0) ? maxRawCosine : 0,
+                isGenerativeAdvisory: generativeAdvisoryMode
+            });
+        }
 
         epistemicStatus = 'SUPPORTED';
-        if (storageError && packed.packedCount === 0) {
+        if (storageError && evidenceItems.length === 0) {
             epistemicStatus = 'STORAGE_ERROR';
         } else if (
             !isWildcard &&
             (
-                packed.packedCount === 0 ||
+                evidenceItems.length === 0 ||
                 maxScore < 0.50 ||
                 (
                     attributeGrounding.status === 'UNSUPPORTED' &&
@@ -3239,7 +3947,7 @@ export async function unifiedRetrieve({
         }
 
         unattestedQueryTerms = !isWildcard
-            ? computeUnattestedQueryTerms(distinctiveTerms, packed.packedItems, allCandidateRows)
+            ? computeUnattestedQueryTerms(distinctiveTerms, evidenceItems, allCandidateRows)
             : [];
         unattestedBadge = unattestedQueryTerms.length > 0
             ? ` | **Unattested Query Terms**: \`${unattestedQueryTerms.join(', ')}\``
@@ -3274,7 +3982,7 @@ export async function unifiedRetrieve({
         if (epistemicStatus === 'SUPPORTED' && !isWildcard && safeLimitTokens >= 800) {
             if (!sequenceOrderMode && safeLimitTokens >= 1200) {
                 temporalUpdates = detectTemporalUpdates(
-                    packed.packedItems,
+                    evidenceItems,
                     domainTerms.length > 0 ? domainTerms : queryTerms
                 );
                 if (temporalUpdates.length > 0) {
@@ -3302,10 +4010,27 @@ export async function unifiedRetrieve({
                         emittedAttrNote = true;
                     }
                 }
+            } else if (attributeGrounding.status === 'UNSUPPORTED') {
+                const missingAttrs = [...new Set([
+                    ...attributeGrounding.unattested_user_terms,
+                    ...attributeGrounding.unlinked_attribute_terms,
+                    ...unattestedQueryTerms
+                ])].slice(0, 6);
+                const detailSuffix = missingAttrs.length > 0
+                    ? ` (unattested term(s): \`${missingAttrs.join(', ')}\`)`
+                    : '';
+                const unsupBlock = `> ⚠️ **Attribute Grounding Note**: Retrieved memory lacks strong joint USER-statement grounding for this query${detailSuffix}. Verify explicit user attestation below before asserting specifics as recorded fact.\n\n`;
+                if (estimateTokens(unsupBlock) <= getRemainingAuxTokens()) {
+                    statusSection += unsupBlock;
+                    emittedAttrNote = true;
+                }
             }
 
             if (safeLimitTokens >= 1200 && !emittedAttrNote && corpusUnattestedTerms.length > 0) {
-                const groundingBlock = `> ℹ️ **Lexical Grounding Note**: Query term(s) \`${corpusUnattestedTerms.slice(0, 6).join(', ')}\` have zero exact or stemmed occurrences anywhere in this project's memory store. Verify whether the exact queried detail is explicitly attested in the turns below before asserting it as recorded fact.\n\n`;
+                const scopePhrase = scanWasCappedOrFiltered
+                    ? `in the searched/filtered scope of this project's memory store`
+                    : `anywhere in this project's memory store`;
+                const groundingBlock = `> ℹ️ **Lexical Grounding Note**: Query term(s) \`${corpusUnattestedTerms.slice(0, 6).join(', ')}\` have zero exact or stemmed occurrences ${scopePhrase}. Verify whether the exact queried detail is explicitly attested in the turns below before asserting it as recorded fact.\n\n`;
                 if (estimateTokens(groundingBlock) <= getRemainingAuxTokens()) {
                     statusSection += groundingBlock;
                 }
@@ -3335,7 +4060,8 @@ export async function unifiedRetrieve({
             normCategory,
             queryEmbedding: embeddingArray,
             hasRealQueryEmbedding,
-            rowApprovalFilter: gov.active ? checkCandidateRowApproval : null
+            rowApprovalFilter: gov.active ? checkCandidateRowApproval : null,
+            snapshotIds: gov.hasSnapshotIds ? gov.snapshotSet : null
         });
         if (clueRetrySummary.rescued_ids.length > 0) {
             remainingTimelineTokens = recomputePackedDerivedState();
@@ -3360,49 +4086,55 @@ export async function unifiedRetrieve({
                             content: step.content,
                             score: it.score || 0,
                             idfOverlap: it.idfOverlap || 0,
+                                semanticScore: it.semanticScore || 0,
+                                sessionId: (typeof it._sessionId === 'number' && Number.isInteger(it._sessionId) && it._sessionId >= 0) ? it._sessionId : null,
+                                sessionPos: it._sessionPos ?? 999,
+                                hasLineage: true
+                            });
+                        }
+                    }
+                } else if (it.type === 'memory') {
+                    const memKey = normalizeMemoryItemIdKey(it.id);
+                    if (!seenIds.has(memKey)) {
+                        seenIds.add(memKey);
+                        chronologicalEvents.push({
+                            id: memKey,
+                            status: it.status || 'ACTIVE',
+                            category: it.category,
+                            created_at: it.created_at || null,
+                            content: it.content,
+                            score: it.score || 0,
+                            idfOverlap: it.idfOverlap || 0,
                             semanticScore: it.semanticScore || 0,
-                            sessionId: it._sessionId || 1,
+                            sessionId: (typeof it._sessionId === 'number' && Number.isInteger(it._sessionId) && it._sessionId >= 0) ? it._sessionId : null,
                             sessionPos: it._sessionPos ?? 999,
-                            hasLineage: true
+                            hasLineage: false
                         });
                     }
                 }
-            } else if (it.type === 'memory') {
-                const memKey = normalizeMemoryItemIdKey(it.id);
-                if (!seenIds.has(memKey)) {
-                    seenIds.add(memKey);
-                    chronologicalEvents.push({
-                        id: memKey,
-                        status: it.status || 'ACTIVE',
-                        category: it.category,
-                        created_at: it.created_at || null,
-                        content: it.content,
-                        score: it.score || 0,
-                        idfOverlap: it.idfOverlap || 0,
-                        semanticScore: it.semanticScore || 0,
-                        sessionId: it._sessionId || 1,
-                        sessionPos: it._sessionPos ?? 999,
-                        hasLineage: false
-                    });
-                }
             }
+            chronologicalEvents.sort(compareChronologicalEvents);
         }
-        chronologicalEvents.sort((a, b) => compareMemoryItemIds(a.id, b.id));
-    }
 
     let timelineSection = '';
     if (temporalMode && chronologicalEvents.length > 1 && remainingTimelineTokens >= 45) {
         // Select top-scoring events per session in round-robin fashion so all sessions are represented equally
         const bySess = new Map();
         for (const ev of chronologicalEvents) {
-            const sKey = ev.sessionId || 1;
+            const sKey = (typeof ev.sessionId === 'number' && Number.isInteger(ev.sessionId) && ev.sessionId >= 0)
+                ? ev.sessionId
+                : -1;
             if (!bySess.has(sKey)) bySess.set(sKey, []);
             bySess.get(sKey).push(ev);
         }
         for (const list of bySess.values()) {
             list.sort((a, b) => (b.score || 0) - (a.score || 0));
         }
-        const sortedSessEntries = [...bySess.entries()].sort((a, b) => a[0] - b[0]);
+        const sortedSessEntries = [...bySess.entries()].sort((a, b) => {
+            if (a[0] === -1) return 1;
+            if (b[0] === -1) return -1;
+            return a[0] - b[0];
+        });
         const sessLists = sortedSessEntries.map(e => e[1]);
         const selectedTimeline = [];
         for (let r = 0; r < 8 && selectedTimeline.length < 24; r++) {
@@ -3412,7 +4144,7 @@ export async function unifiedRetrieve({
                 }
             }
         }
-        selectedTimeline.sort((a, b) => compareMemoryItemIds(a.id, b.id));
+        selectedTimeline.sort(compareChronologicalEvents);
 
         let macroSessionHeader = '';
         if (
@@ -3429,7 +4161,8 @@ export async function unifiedRetrieve({
                 const pool = openers.length > 0 ? openers : list;
                 const rep = [...pool].sort((a, b) => (b.score + (b.sessionPos === 0 ? 0.04 : 0)) - (a.score + (a.sessionPos === 0 ? 0.04 : 0)))[0];
                 const compactRep = formatCompactTimelineEntry(rep.content, 195);
-                return `- **Session ${sKey} Primary Focus (#${rep.id})**${compactRep.metaBadge}: ${compactRep.summary}`;
+                const sessLabel = sKey === -1 ? 'Untagged' : `Session ${sKey}`;
+                return `- **${sessLabel} Primary Focus (#${rep.id})**${compactRep.metaBadge}: ${compactRep.summary}`;
             }).join('\n');
             macroSessionHeader = `#### 🧭 Session-by-Session Macro Progression\n${sessionFocusLines}\n\n`;
         }
@@ -3552,8 +4285,15 @@ export async function unifiedRetrieve({
     if (assembled.tokens > safeLimitTokens && packed.packedEntries.length === 1) {
         const overTokens = assembled.tokens - safeLimitTokens;
         const targetEntryTokens = Math.max(0, estimateTokens(packed.packedEntries[0]) - overTokens - 3);
-        if (targetEntryTokens >= 10) {
-            packed.packedEntries[0] = `${clampTextToTokenBudget(packed.packedEntries[0], targetEntryTokens).trimEnd()}\n`;
+        const clampedEntry = targetEntryTokens >= 10
+            ? `${clampTextToTokenBudget(packed.packedEntries[0], targetEntryTokens).trimEnd()}\n`
+            : '';
+        const clampedLines = clampedEntry.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        const bodyLinesAfterHeading = clampedLines.length > 1
+            ? clampedLines.slice(1).filter(l => l !== '---')
+            : [];
+        if (targetEntryTokens >= 10 && bodyLinesAfterHeading.length > 0) {
+            packed.packedEntries[0] = clampedEntry;
             syncPoppedCollections({ itemsChanged: false });
         } else {
             packed.packedEntries.pop();
@@ -3582,9 +4322,13 @@ export async function unifiedRetrieve({
     if (assembled.tokens > safeLimitTokens && stateHeader) {
         const overTokens = assembled.tokens - safeLimitTokens;
         const targetStateTokens = Math.max(0, estimateTokens(stateHeader) - overTokens - 3);
-        stateHeader = targetStateTokens >= 12
-            ? `${clampTextToTokenBudget(stateHeader, targetStateTokens).trimEnd()}\n\n`
-            : '';
+        if (targetStateTokens >= 12) {
+            stateHeader = `${clampTextToTokenBudget(stateHeader, targetStateTokens).trimEnd()}\n\n`;
+        } else {
+            stateHeader = '';
+            stateHeaderActive = false;
+            syncPoppedCollections({ itemsChanged: true });
+        }
         assembled = renderAssembledPayload(activeBadge);
     }
 
@@ -3602,6 +4346,9 @@ export async function unifiedRetrieve({
                 exclude_drifted: gov.excludeDrifted,
                 require_anchored: gov.requireAnchored,
                 snapshot_ids: gov.hasSnapshotIds ? gov.snapshotSet : undefined,
+                snapshot_nugget_keys: gov.hasSnapshotNuggets ? gov.snapshotNuggetSet : undefined,
+                include_nuggets: gov.allowNuggets,
+                allow_remote_hydra: gov.allowRemoteHydra,
                 lock_corpus_index: gov.lockCorpusIndex,
                 verify_live_file_hashes: gov.verifyLiveFileHashes
             }).manifest_hash;
@@ -3649,7 +4396,7 @@ export async function unifiedRetrieve({
 
     return {
         content: [{ type: "text", text: fullPayload }],
-        citations: packed.citations,
+        citations: activeCitations,
         epistemic_status: epistemicStatus,
         conflicts,
         temporal_updates: temporalUpdates,

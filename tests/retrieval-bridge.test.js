@@ -12,6 +12,7 @@ import {
     withTransaction
 } from '../src/sqlite-engine.js';
 import { stemToken, extractQueryTokens } from '../src/retrieval-lexical.js';
+import { DatabaseSync } from 'node:sqlite';
 import {
     computeResidualBridgeVector,
     extractBridgeCandidates,
@@ -685,5 +686,122 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
         }
         assert.ok(blobOut.bridgeBoostById.has(99999), 'Uncovered stem row #99999 should still be grounded lexically');
         assert.ok(Number.isFinite(blobOut.bridgeBoostById.get(99999).bridgeScore), 'Corrupted NaN row vector must never poison bridgeScore with NaN');
+    });
+
+    await t.test('9. Wave 3A regressions: short-token word boundary (api vs capital), normCategory filter, NaN rawScore guard, tied session tie-break, closed DB ok:false & selectCols allowlist', async () => {
+        const db = await getProjectDb(disjointProj);
+        const rows = db.prepare(`
+            SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
+            FROM ide_agent_memory
+            ORDER BY id ASC
+        `).all();
+        const qVec = makeAxisVec([[0, 1.0]], { dense: true, seed: 81 });
+        const disjointVec = makeAxisVec([[4, 0.9], [0, 0.3]], { dense: true, seed: 82 });
+
+        // Inject synthetic rows testing: (a) 'capital' vs 'api', (b) wrong category 'bug' when normCategory='decision', (c) null session
+        const syntheticCapitalRow = {
+            id: 88001,
+            category: 'decision',
+            content: '[Session 9 | Date: Jun 1, 2026] USER: Tracked capital expenditure forecast quarterly. | ASSISTANT: Logged capital plan.',
+            tags: '["session-9"]',
+            status: 'ACTIVE',
+            embedding: null,
+            embedding_blob: encodeEmbeddingBlob(disjointVec)
+        };
+        const syntheticApiWordRow = {
+            id: 88002,
+            category: 'decision',
+            content: '[Session 9 | Date: Jun 1, 2026] USER: Exposed internal api endpoint over mTLS. | ASSISTANT: Configured api.',
+            tags: '["session-9"]',
+            status: 'ACTIVE',
+            embedding: null,
+            embedding_blob: encodeEmbeddingBlob(disjointVec)
+        };
+        const syntheticWrongCatRow = {
+            id: 88003,
+            category: 'bug',
+            content: '[Session 8 | Date: Jun 2, 2026] USER: Fixed api crash in worker. | ASSISTANT: Patched.',
+            tags: '["session-8"]',
+            status: 'ACTIVE',
+            embedding: null,
+            embedding_blob: encodeEmbeddingBlob(disjointVec)
+        };
+        const extRows = [...rows, syntheticCapitalRow, syntheticApiWordRow, syntheticWrongCatRow];
+        const candidateMap = new Map(extRows.map(r => [Number(r.id), r]));
+        const hop1Items = extRows.map(r => ({
+            id: r.id,
+            content: r.content,
+            tags: r.tags,
+            rawScore: Number(r.id) === 1 ? 0.85 : (Number(r.id) === 6 ? 0.82 : 0.22),
+            score: Number(r.id) === 1 ? 0.85 : (Number(r.id) === 6 ? 0.82 : 0.22),
+            _unclampedScore: Number(r.id) === 1 ? 0.86 : (Number(r.id) === 6 ? 0.83 : 0.22)
+        }));
+
+        const res = expandMultiHopBridges(db, {
+            rawQuery: 'Compare perimeter firewall routing and api across sessions',
+            queryEmbedding: qVec,
+            hasRealQueryEmbedding: true,
+            distinctiveTerms: ['perimeter', 'firewall', 'routing', 'api'],
+            distinctiveStems: ['perimeter', 'firewall', 'rout', 'api'],
+            hop1Items,
+            candidateMap,
+            allCandidateRows: extRows,
+            normCategory: 'decision'
+        });
+
+        assert.equal(res.ok, true);
+        assert.equal(res.triggered, true);
+        assert.equal(res.bridgeBoostById.has(88001), false, 'Short token "api" must NOT substring-match "capital"');
+        assert.equal(res.bridgeBoostById.has(88002), true, 'Exact token "api" in same category must match');
+        assert.equal(res.bridgeBoostById.has(88003), false, 'normCategory="decision" must filter out category="bug" rows in memory');
+
+        // NaN top Hop-1 rawScore must safely refuse to hop
+        const nanHop1 = extRows.map((r, idx) => ({
+            id: r.id,
+            content: r.content,
+            tags: r.tags,
+            rawScore: idx === 0 ? Number.NaN : 0.20,
+            score: 0.10
+        }));
+        const nanRes = expandMultiHopBridges(db, {
+            rawQuery: 'Compare api across sessions',
+            queryEmbedding: qVec,
+            hasRealQueryEmbedding: true,
+            distinctiveTerms: ['api'],
+            distinctiveStems: ['api'],
+            hop1Items: nanHop1,
+            candidateMap,
+            allCandidateRows: extRows
+        });
+        assert.equal(nanRes.triggered, false, 'NaN rawScore must not bypass Hop-2 Abstention gate');
+
+        // Invalid selectCols must throw against allowlist
+        assert.throws(() => expandMultiHopBridges(db, {
+            rawQuery: 'Compare api across sessions',
+            queryEmbedding: qVec,
+            hasRealQueryEmbedding: true,
+            distinctiveTerms: ['api'],
+            distinctiveStems: ['api'],
+            hop1Items,
+            candidateMap,
+            allCandidateRows: extRows,
+            selectCols: 'id, (SELECT 1) AS evil'
+        }), /Invalid selectCols/);
+
+        // Closed DB handle must return ok: false instead of swallowing errors into ok: true
+        const closedDb = new DatabaseSync(':memory:');
+        closedDb.exec(`CREATE TABLE ide_agent_memory (id INTEGER PRIMARY KEY, category TEXT, content TEXT, tags TEXT, status TEXT, supersedes_id INTEGER, superseded_by INTEGER, invalidated_reason TEXT, created_at TEXT, updated_at TEXT, embedding TEXT, embedding_blob BLOB);`);
+        closedDb.close();
+        const closedRes = expandMultiHopBridges(closedDb, {
+            rawQuery: 'Compare perimeter firewall routing and api across sessions',
+            queryEmbedding: qVec,
+            hasRealQueryEmbedding: true,
+            distinctiveTerms: ['perimeter', 'firewall', 'routing', 'api'],
+            distinctiveStems: ['perimeter', 'firewall', 'rout', 'api'],
+            hop1Items,
+            candidateMap,
+            allCandidateRows: extRows
+        });
+        assert.equal(closedRes.ok, false, 'Closed DB handle must report ok: false');
     });
 });
