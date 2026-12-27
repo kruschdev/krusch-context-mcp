@@ -985,4 +985,120 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
             fs.rmSync(sharedDir, { recursive: true, force: true });
         }
     });
+
+    await t.test('pushProjectMemory handles UUID PG id columns without coercing UUIDs to NaN or passing legacy int pg_id to UPDATE', async () => {
+        const db = new DatabaseSync(':memory:');
+        try {
+            ensureCanonicalSqliteSchema(db);
+            db.prepare(
+                `INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, pg_synced, sync_uuid)
+                 VALUES (1, 'proj_uuid', '1696', 'lesson', 'legacy int row', 'ACTIVE', 0, 'uuid-legacy-1')`
+            ).run();
+            db.prepare(
+                `INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, pg_synced, sync_uuid)
+                 VALUES (2, 'proj_uuid', '22bde18c-f43e-4c0d-9216-240a605df202', 'lesson', 'uuid row', 'ACTIVE', 0, 'uuid-valid-2')`
+            ).run();
+
+            const uuidSchemaRows = [
+                { column_name: 'id', data_type: 'uuid', schema_name: 'public' },
+                { column_name: 'category', data_type: 'text', schema_name: 'public' },
+                { column_name: 'content', data_type: 'text', schema_name: 'public' },
+                { column_name: 'created_at', data_type: 'timestamp with time zone', schema_name: 'public' },
+                { column_name: 'project', data_type: 'character varying', schema_name: 'public' },
+                { column_name: 'tags', data_type: 'text', schema_name: 'public' },
+                { column_name: 'embedding', data_type: 'USER-DEFINED', schema_name: 'public' }
+            ];
+            const inserted = [];
+            const updated = [];
+            const createdUuid = '99999999-1111-4222-8333-444444444444';
+            const uuidPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql, params) => {
+                        if (sql.includes('information_schema.columns')) return { rows: uuidSchemaRows };
+                        if (sql.includes('pg_indexes')) return { rows: [] };
+                        if (sql === 'BEGIN' || sql === 'COMMIT') return { rows: [] };
+                        if (sql.includes('INSERT INTO ide_agent_memory')) {
+                            inserted.push({ sql, params });
+                            return { rows: [{ id: createdUuid }], rowCount: 1 };
+                        }
+                        if (sql.includes('UPDATE ide_agent_memory')) {
+                            updated.push({ sql, params });
+                            return { rows: [], rowCount: 1 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    }
+                })
+            };
+
+            const res = await pushProjectMemory('proj_uuid', db, uuidPool);
+            assert.strictEqual(res.ok, true);
+            assert.strictEqual(res.pushedCount, 2);
+
+            assert.strictEqual(inserted.length, 1, 'Legacy integer pg_id row must be re-inserted on UUID PG schema');
+            assert.strictEqual(inserted[0].params[2], 'legacy int row');
+
+            assert.strictEqual(updated.length, 1, 'Valid UUID row must use UPDATE path');
+            assert.strictEqual(
+                updated[0].params[4],
+                '22bde18c-f43e-4c0d-9216-240a605df202',
+                'UPDATE WHERE id must pass the exact UUID string (never NaN or legacy int)'
+            );
+
+            const row1 = db.prepare(`SELECT pg_id, pg_synced FROM ide_agent_memory WHERE id = 1`).get();
+            const row2 = db.prepare(`SELECT pg_id, pg_synced FROM ide_agent_memory WHERE id = 2`).get();
+            assert.strictEqual(row1.pg_id, createdUuid);
+            assert.strictEqual(row1.pg_synced, 1);
+            assert.strictEqual(row2.pg_id, '22bde18c-f43e-4c0d-9216-240a605df202');
+            assert.strictEqual(row2.pg_synced, 1);
+
+            // pullProjectMemory must use nil UUID cursor initially and persist/resume UUID cursor (never 0)
+            const pullCursors = [];
+            let pullCall = 0;
+            const pulledUuid = '11111111-2222-4333-8444-555555555555';
+            const uuidPullPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql, params) => {
+                        if (sql.includes('information_schema.columns')) return { rows: uuidSchemaRows };
+                        if (sql.includes('pg_indexes')) return { rows: [] };
+                        if (sql.includes('FROM ide_agent_memory')) {
+                            pullCursors.push(params[1]);
+                            pullCall += 1;
+                            if (pullCall === 1) {
+                                return {
+                                    rows: [{
+                                        id: pulledUuid,
+                                        category: 'lesson',
+                                        content: 'pulled uuid row',
+                                        tags: null,
+                                        embedding: null,
+                                        created_at: '2026-12-27T00:00:00.000Z'
+                                    }]
+                                };
+                            }
+                            return { rows: [] };
+                        }
+                        if (sql.includes('FROM ide_agent_nuggets')) return { rows: [] };
+                        return { rows: [] };
+                    }
+                })
+            };
+
+            const pull1 = await pullProjectMemory('proj_uuid', db, uuidPullPool);
+            assert.strictEqual(pull1.ok, true);
+            assert.strictEqual(pull1.pulledCount, 1);
+            assert.strictEqual(pullCursors[0], '00000000-0000-0000-0000-000000000000', 'Initial UUID pull cursor must be nil UUID, not 0');
+
+            const syncState = db.prepare(`SELECT cursor_id FROM ide_agent_sync_state WHERE project = 'proj_uuid'`).get();
+            assert.strictEqual(syncState.cursor_id, pulledUuid);
+
+            const pull2 = await pullProjectMemory('proj_uuid', db, uuidPullPool);
+            assert.strictEqual(pull2.ok, true);
+            assert.strictEqual(pull2.pulledCount, 0);
+            assert.strictEqual(pullCursors[1], pulledUuid, 'Follow-up UUID pull must resume from persisted UUID cursor');
+        } finally {
+            db.close();
+        }
+    });
 });

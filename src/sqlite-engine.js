@@ -1446,6 +1446,7 @@ async function getPgSchemaInfo(client, poolRef = pool) {
         const detectedSchema = activeSchema || rows.find((r) => typeof r?.schema_name === 'string' && r.schema_name)?.schema_name || null;
         const info = {
             schemaName: detectedSchema,
+            idIsUuid: String(cols.get('id') || '').toLowerCase() === 'uuid',
             hasStatus: cols.has('status'),
             hasSupersedesId: cols.has('supersedes_id'),
             hasSupersededBy: cols.has('superseded_by'),
@@ -1513,6 +1514,20 @@ function _normalizePgCursorTs(raw, fallback = '1970-01-01T00:00:00.000Z') {
         }
     }
     return safeIsoTimestamp(raw, fallback);
+}
+
+const PG_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PG_NIL_UUID = '00000000-0000-0000-0000-000000000000';
+
+function normalizePgIdParam(rawPgId, idIsUuid) {
+    if (rawPgId === null || rawPgId === undefined) return null;
+    const str = String(rawPgId).trim();
+    if (!str) return null;
+    if (idIsUuid) {
+        return PG_UUID_RE.test(str) ? str.toLowerCase() : null;
+    }
+    const num = Number(str);
+    return Number.isInteger(num) && num > 0 ? num : null;
 }
 
 /**
@@ -1592,9 +1607,13 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
         let cursorUpdatedAt = options.since !== undefined && options.since !== null
             ? _normalizePgCursorTs(options.since, '1970-01-01T00:00:00.000Z')
             : _normalizePgCursorTs(savedCursor?.cursor_updated_at, '1970-01-01T00:00:00.000Z');
-        let cursorId = (options.since === undefined || options.since === null) && Number.isFinite(Number(savedCursor?.cursor_id))
-            ? Math.max(0, Math.floor(Number(savedCursor.cursor_id)))
-            : 0;
+        let cursorId = schema.idIsUuid
+            ? ((options.since === undefined || options.since === null)
+                ? (normalizePgIdParam(savedCursor?.cursor_id, true) || PG_NIL_UUID)
+                : PG_NIL_UUID)
+            : ((options.since === undefined || options.since === null) && Number.isFinite(Number(savedCursor?.cursor_id))
+                ? Math.max(0, Math.floor(Number(savedCursor.cursor_id)))
+                : 0);
 
         if (schema.hasUpdatedAt) {
             while (allMemRows.length < maxRows) {
@@ -1615,15 +1634,20 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                 }
                 allMemRows.push(...rows);
                 const last = rows[rows.length - 1];
-                const lastId = Number(last.id);
+                const lastId = normalizePgIdParam(last.id, schema.idIsUuid);
                 const rawNextTs = last.updated_at_cursor ?? last.updated_at;
                 const nextTs = rawNextTs ? _normalizePgCursorTs(rawNextTs, cursorUpdatedAt) : cursorUpdatedAt;
-                if (nextTs === cursorUpdatedAt && (!Number.isFinite(lastId) || lastId <= cursorId)) {
+                const idAdvanced = lastId !== null && (
+                    schema.idIsUuid
+                        ? lastId > String(cursorId).toLowerCase()
+                        : lastId > cursorId
+                );
+                if (nextTs === cursorUpdatedAt && !idAdvanced) {
                     hasMore = false;
                     break;
                 }
                 cursorUpdatedAt = nextTs;
-                if (Number.isFinite(lastId)) cursorId = lastId;
+                if (lastId !== null) cursorId = lastId;
                 if (rows.length < pageLimit) {
                     hasMore = false;
                     break;
@@ -1650,8 +1674,13 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                     break;
                 }
                 allMemRows.push(...rows);
-                const lastId = Number(rows[rows.length - 1].id);
-                if (!Number.isFinite(lastId) || lastId <= cursorId) {
+                const lastId = normalizePgIdParam(rows[rows.length - 1].id, schema.idIsUuid);
+                const idAdvanced = lastId !== null && (
+                    schema.idIsUuid
+                        ? lastId > String(cursorId).toLowerCase()
+                        : lastId > cursorId
+                );
+                if (!idAdvanced) {
                     hasMore = false;
                     break;
                 }
@@ -1742,16 +1771,15 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                 `SELECT id, pg_id FROM ide_agent_memory WHERE pg_id IS NOT NULL AND (project = ? OR project IS NULL)`
             ).all(projectName);
             for (const r of existingMapped) {
-                const numPg = Number(r.pg_id);
-                if (Number.isFinite(numPg) && numPg > 0) {
-                    pgToLocalId.set(numPg, Number(r.id));
+                const pgKey = normalizePgIdParam(r.pg_id, schema.idIsUuid);
+                if (pgKey !== null) {
+                    pgToLocalId.set(pgKey, Number(r.id));
                 }
             }
             const resolveLocalRef = (pgRef) => {
-                if (pgRef === null || pgRef === undefined || pgRef === '') return null;
-                const numRef = Number(pgRef);
-                if (!Number.isFinite(numRef) || numRef <= 0) return null;
-                return pgToLocalId.get(numRef) ?? null;
+                const pgKey = normalizePgIdParam(pgRef, schema.idIsUuid);
+                if (pgKey === null) return null;
+                return pgToLocalId.get(pgKey) ?? null;
             };
 
             const pendingActions = [];
@@ -1759,7 +1787,7 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
             for (const row of allMemRows) {
                 if (row.id === null || row.id === undefined) continue;
                 const pgIdStr = String(row.id);
-                const numPg = Number(row.id);
+                const pgKey = normalizePgIdParam(row.id, schema.idIsUuid);
                 const normCat = normalizeLegacyCat(row.category);
                 const normContent = String(row.content ?? '');
                 const normTags = normalizePgTagsToJson(row.tags);
@@ -1781,8 +1809,8 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                         if (uuidMatch.pg_id === null || uuidMatch.pg_id === undefined) {
                             reconcilePgId.run(pgIdStr, remoteSyncUuid, projectName, uuidMatch.id);
                             uuidMatch.pg_id = pgIdStr;
-                            if (Number.isFinite(numPg) && numPg > 0) {
-                                pgToLocalId.set(numPg, Number(uuidMatch.id));
+                            if (pgKey !== null) {
+                                pgToLocalId.set(pgKey, Number(uuidMatch.id));
                             }
                         }
                         existing = uuidMatch;
@@ -1816,8 +1844,8 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                 if (contentMatch) {
                     if (contentMatch.pg_id === null || contentMatch.pg_id === undefined) {
                         reconcilePgId.run(pgIdStr, remoteSyncUuid || crypto.randomUUID(), projectName, contentMatch.id);
-                        if (Number.isFinite(numPg) && numPg > 0) {
-                            pgToLocalId.set(numPg, Number(contentMatch.id));
+                        if (pgKey !== null) {
+                            pgToLocalId.set(pgKey, Number(contentMatch.id));
                         }
                     }
                     continue;
@@ -1845,8 +1873,8 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                 );
                 pulledCount += 1;
                 const localId = Number(info.lastInsertRowid);
-                if (Number.isFinite(numPg) && numPg > 0) {
-                    pgToLocalId.set(numPg, localId);
+                if (pgKey !== null) {
+                    pgToLocalId.set(pgKey, localId);
                 }
                 if (row.supersedes_id || row.superseded_by) {
                     pendingActions.push({
@@ -2071,9 +2099,9 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool) {
         ).all(projectName);
         const localToPgId = new Map();
         for (const r of mappedRows) {
-            const numPgId = Number(r.pg_id);
-            if (Number.isFinite(numPgId) && numPgId > 0) {
-                localToPgId.set(Number(r.id), numPgId);
+            const pgIdParam = normalizePgIdParam(r.pg_id, schema.idIsUuid);
+            if (pgIdParam !== null) {
+                localToPgId.set(Number(r.id), pgIdParam);
             }
         }
         const resolvePgRef = (localRefId) => {
@@ -2086,7 +2114,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool) {
         const dirtyUpdates = [];
         const nuggetUpdates = [];
 
-        // 1a. Push unsynced new episodic memories owned by projectName (ordered by id ASC)
+        // 1a. Push unsynced new episodic memories + any dirty rows whose legacy pg_id mismatches PG id type
         const unsyncedMems = db.prepare(`
             SELECT id, category, content, tags, embedding, status, supersedes_id, superseded_by,
                    invalidated_reason, provenance, valid_until, sync_uuid, sync_gen, created_at, updated_at
@@ -2095,7 +2123,29 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool) {
             ORDER BY id ASC
         `).all(projectName);
 
-        for (const mem of unsyncedMems) {
+        const dirtyMems = db.prepare(`
+            SELECT id, pg_id, category, content, tags, embedding, status, supersedes_id, superseded_by,
+                   invalidated_reason, provenance, valid_until, sync_uuid, sync_gen, created_at, updated_at
+            FROM ide_agent_memory
+            WHERE pg_id IS NOT NULL AND COALESCE(pg_synced, 0) = 0
+              AND (project = ? OR project IS NULL)
+            ORDER BY id ASC
+        `).all(projectName);
+
+        const validDirtyMems = [];
+        const mismatchedDirtyMems = [];
+        for (const mem of dirtyMems) {
+            const pgIdParam = normalizePgIdParam(mem.pg_id, schema.idIsUuid);
+            if (pgIdParam !== null) {
+                validDirtyMems.push({ ...mem, pgIdParam });
+            } else {
+                mismatchedDirtyMems.push(mem);
+            }
+        }
+
+        const rowsToInsert = [...unsyncedMems, ...mismatchedDirtyMems].sort((a, b) => Number(a.id) - Number(b.id));
+
+        for (const mem of rowsToInsert) {
             let embedStr = mem.embedding;
             if (embedStr && !embedStr.startsWith('[')) {
                 embedStr = `[${embedStr}]`;
@@ -2183,9 +2233,9 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool) {
             }
 
             const newPgId = String(res.rows[0].id);
-            const numNewPgId = Number(newPgId);
-            if (Number.isFinite(numNewPgId) && numNewPgId > 0) {
-                localToPgId.set(Number(mem.id), numNewPgId);
+            const newPgIdParam = normalizePgIdParam(newPgId, schema.idIsUuid);
+            if (newPgIdParam !== null) {
+                localToPgId.set(Number(mem.id), newPgIdParam);
             }
             const needsDeferredLineage = Boolean(
                 (schema.hasSupersedesId && mem.supersedes_id && !pgSupersedesId) ||
@@ -2223,7 +2273,9 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool) {
                 linVals.push(finalSupBy);
                 linSets.push(`superseded_by = $${linVals.length}`);
             }
-            linVals.push(Number(u.pgId));
+            const pgIdParam = normalizePgIdParam(u.pgId, schema.idIsUuid);
+            if (pgIdParam === null) continue;
+            linVals.push(pgIdParam);
             const idIdx = linVals.length;
             linVals.push(projectName);
             const projIdx = linVals.length;
@@ -2240,17 +2292,8 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool) {
             }
         }
 
-        // 1b. Sync modified existing memories owned by projectName
-        const dirtyMems = db.prepare(`
-            SELECT id, pg_id, category, content, tags, embedding, status, supersedes_id, superseded_by,
-                   invalidated_reason, provenance, valid_until, sync_gen
-            FROM ide_agent_memory
-            WHERE pg_id IS NOT NULL AND COALESCE(pg_synced, 0) = 0
-              AND (project = ? OR project IS NULL)
-            ORDER BY id ASC
-        `).all(projectName);
-
-        for (const mem of dirtyMems) {
+        // 1b. Sync modified existing memories owned by projectName with type-valid pg_id
+        for (const mem of validDirtyMems) {
             let embedStr = mem.embedding;
             if (embedStr && !embedStr.startsWith('[')) {
                 embedStr = `[${embedStr}]`;
@@ -2294,7 +2337,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool) {
                 sets.push('updated_at = CURRENT_TIMESTAMP');
             }
 
-            vals.push(Number(mem.pg_id));
+            vals.push(mem.pgIdParam);
             const idParam = vals.length;
             vals.push(projectName);
             const projParam = vals.length;
