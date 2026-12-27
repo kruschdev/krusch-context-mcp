@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import {
     getProjectDb,
     resolveProjectPath,
@@ -10,10 +12,22 @@ import {
 } from '../src/sqlite-engine.js';
 import {
     unifiedRetrieve,
+    packTokenBudget,
+    DEFAULT_RETRIEVAL_HARNESS_CONFIG,
+    normalizeRetrievalHarnessConfig,
+    diagnoseRetrievalFailureTrace,
+    summarizeMemRsiFailureCohort,
+    evaluateMemRsiKeepGate,
     stemToken,
+    estimateTokens,
+    executeBathysConditionalClueRetry,
+    inspectRowDriftReadOnly,
+    computeKnowledgeScopeManifest,
+    normalizeGovernanceContract,
     computeSpanProximityFeatures,
     extractRelationalGraphAnchors,
-    calibrateMultiArmFusion
+    calibrateMultiArmFusion,
+    calibrateInformationTheoreticRelevance
 } from '../src/unified-retrieval.js';
 import { pool } from '../db/pool.js';
 
@@ -283,5 +297,770 @@ test('Pillar 4 (INV-V2-09): Zero-LLM Calibrated Feature Fusion (FERN) & Relation
             probedTop5.includes(17),
             `Expected deep cited bug #17 rescued into Top 5 via EXPLICIT_ID_REF; got ${probedTop5.join(', ')}`
         );
+    });
+
+    await t.test('4. calibrateInformationTheoreticRelevance (Opt-In Memanto) promotes rare-entity density while preserving INV-V2-09A abstention safety', () => {
+        const filler = Array.from({ length: 85 }, (_, i) => `routine_ops_token_${i}`).join(' ');
+        const corpusRows = [
+            { id: 1, content: `deployment status update ${filler}` },
+            { id: 2, content: `deployment status checklist ${filler}` },
+            { id: 3, content: `deployment status log ${filler}` },
+            { id: 4, content: 'canary-ops deployment froze on shard-7b due to mutex timeout' }
+        ];
+
+        const candidates = [
+            {
+                id: 1,
+                category: 'lesson',
+                content: `deployment status update ${filler}`,
+                rawScore: 0.78,
+                score: 0.78,
+                _unclampedScore: 0.78,
+                rawSemanticScore: 0.56,
+                semanticScore: 0.74,
+                idfOverlap: 0.30,
+                userOverlap: 0.25,
+                _spanTightness: 0.20
+            },
+            {
+                id: 4,
+                category: 'bug',
+                content: 'canary-ops deployment froze on shard-7b due to mutex timeout',
+                rawScore: 0.74,
+                score: 0.74,
+                _unclampedScore: 0.74,
+                rawSemanticScore: 0.62,
+                semanticScore: 0.80,
+                idfOverlap: 0.88,
+                userOverlap: 0.85,
+                _spanTightness: 0.90
+            },
+            {
+                id: 99,
+                category: 'lesson',
+                content: 'unrelated CSS margin adjustment',
+                rawScore: 0.35,
+                score: 0.35,
+                _unclampedScore: 0.35,
+                rawSemanticScore: 0.15,
+                semanticScore: 0.30,
+                idfOverlap: 0,
+                userOverlap: 0,
+                _spanTightness: 0
+            },
+            {
+                id: 100,
+                category: 'lesson',
+                content: 'canary-ops isotropic neighbor',
+                rawScore: 0.60,
+                score: 0.60,
+                _unclampedScore: 0.60,
+                rawSemanticScore: 0.50,
+                semanticScore: 0.65,
+                idfOverlap: 0.4,
+                userOverlap: 0.4,
+                _isEntityOnlyIsotropicNeighbor: true
+            }
+        ];
+
+        const stats = calibrateInformationTheoreticRelevance(
+            'why did canary-ops deployment freeze on shard-7b',
+            candidates,
+            { corpusRows, hasRealQueryEmbedding: true, infoWeight: 0.40 }
+        );
+
+        assert.equal(stats.calibratedCount, 2, 'Only the 2 grounded non-isotropic candidates should be calibrated');
+        assert.ok(
+            candidates[1]._infoRelevanceScore > candidates[0]._infoRelevanceScore,
+            `Concise rare-entity match (${candidates[1]._infoRelevanceScore}) must beat verbose generic dump (${candidates[0]._infoRelevanceScore})`
+        );
+        assert.ok(
+            candidates[1].score > candidates[0].score,
+            `Calibrated score of #4 (${candidates[1].score}) should overtake verbose #1 (${candidates[0].score})`
+        );
+        assert.equal(candidates[2].score, 0.35, 'INV-V2-09A: candidate below 0.46 epistemic floor must never be lifted');
+        assert.equal(candidates[3].score, 0.60, 'INV-V2-09A: isotropic neighbor distractor must never be lifted');
+    });
+
+    await t.test('5. unifiedRetrieve opt-in enable_info_rerank / KRUSCH_ENABLE_INFO_RERANK preserves default behavior and promotes concise rare-entity hits when enabled', async () => {
+        const infoProj = `test_v209_info_rerank_${runId}`;
+        const prevEnv = process.env.KRUSCH_ENABLE_INFO_RERANK;
+        const db = await getProjectDb(infoProj);
+        const queryVec = makeDenseVec([[12, 1.0]], 701);
+        const verboseVec = makeDenseVec([[12, 0.85], [13, 0.52]], 702);
+        const denseMatchVec = makeDenseVec([[12, 0.82], [14, 0.57]], 703);
+        const filler = Array.from({ length: 70 }, (_, i) => `generic_status_note_${i}`).join(' ');
+
+        try {
+            withTransaction(db, () => {
+                const stmt = db.prepare(`
+                    INSERT INTO ide_agent_memory
+                        (category, content, tags, status, embedding, embedding_blob, project)
+                    VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?)
+                `);
+                for (let k = 0; k < 6; k++) {
+                    const bgVec = makeDenseVec([[40 + k, 1.0]], 710 + k);
+                    stmt.run(
+                        'lesson',
+                        `Weekly service status summary #${k} for deployment pipeline ${filler}`,
+                        '["weekly-status"]',
+                        JSON.stringify(bgVec),
+                        encodeEmbeddingBlob(bgVec),
+                        infoProj
+                    );
+                }
+                stmt.run(
+                    'lesson',
+                    `Deployment pipeline status note ${filler}`,
+                    '["pipeline"]',
+                    JSON.stringify(verboseVec),
+                    encodeEmbeddingBlob(verboseVec),
+                    infoProj
+                );
+                stmt.run(
+                    'bug',
+                    'Incident KRX-9402: canary-ops deployment pipeline halted on shard-7b deadlock',
+                    '["incident"]',
+                    JSON.stringify(denseMatchVec),
+                    encodeEmbeddingBlob(denseMatchVec),
+                    infoProj
+                );
+            });
+
+            delete process.env.KRUSCH_ENABLE_INFO_RERANK;
+            const defaultRes = await unifiedRetrieve({
+                query: 'What caused KRX-9402 canary-ops shard-7b deployment halt?',
+                project: infoProj,
+                limit_tokens: 1800,
+                _embedding: queryVec
+            });
+            assert.equal(defaultRes.epistemic_status, 'SUPPORTED');
+
+            const optInRes = await unifiedRetrieve({
+                query: 'What caused KRX-9402 canary-ops shard-7b deployment halt?',
+                project: infoProj,
+                limit_tokens: 1800,
+                enable_info_rerank: true,
+                _embedding: queryVec
+            });
+            assert.equal(optInRes.epistemic_status, 'SUPPORTED');
+            assert.equal(Number(optInRes.citations[0]?.id), 8, 'Concise rare-entity incident #8 must rank #1 with enable_info_rerank=true');
+
+            process.env.KRUSCH_ENABLE_INFO_RERANK = 'true';
+            const envRes = await unifiedRetrieve({
+                query: 'What caused KRX-9402 canary-ops shard-7b deployment halt?',
+                project: infoProj,
+                limit_tokens: 1800,
+                _embedding: queryVec
+            });
+            assert.equal(Number(envRes.citations[0]?.id), 8, 'KRUSCH_ENABLE_INFO_RERANK=true should activate info reranker');
+        } finally {
+            if (prevEnv === undefined) {
+                delete process.env.KRUSCH_ENABLE_INFO_RERANK;
+            } else {
+                process.env.KRUSCH_ENABLE_INFO_RERANK = prevEnv;
+            }
+            closeAllDatabases();
+            try {
+                fs.rmSync(resolveProjectPath(infoProj), { recursive: true, force: true });
+            } catch {}
+        }
+    });
+
+    await t.test('6. Bathys conditional clue retry (arXiv:2611.32660) rescues crowded-out indirect clue turns token-neutrally while locking Hit@1 and abstention', async () => {
+        assert.equal(typeof executeBathysConditionalClueRetry, 'function');
+
+        // Direct unit check on crowded-out distractor swap: [#7 (Helios-Vault + quota), #6 (Zephyr-9 distractor)] -> [#7, #1 (Zephyr-9 + Helios-Vault)]
+        const item7 = {
+            type: 'memory',
+            id: 7,
+            category: 'decision',
+            status: 'ACTIVE',
+            title: 'Memory #7 (decision)',
+            content: '[Session 4 | Date: 2026-10-18 | Turn #1] USER: Helios-Vault retention quota was locked at 3650 days.',
+            score: 0.91
+        };
+        const item6Distractor = {
+            type: 'memory',
+            id: 6,
+            category: 'lesson',
+            status: 'ACTIVE',
+            title: 'Memory #6 (lesson)',
+            content: '[Session 1 | Date: 2026-10-01 | Turn #6] USER: Routine check on Project Zephyr-9 scheduling.',
+            score: 0.72
+        };
+        const item1Bridge = {
+            type: 'memory',
+            id: 1,
+            category: 'decision',
+            status: 'ACTIVE',
+            title: 'Memory #1 (decision)',
+            content: '[Session 1 | Date: 2026-10-01 | Turn #1] USER: Project Zephyr-9 uses archival vault codename Helios-Vault.',
+            score: 0.70
+        };
+        const e7 = `### [MEMORY] ${item7.title} (Score: 91.0%)\n${item7.content}\n\n---\n`;
+        const e6 = `### [MEMORY] ${item6Distractor.title} (Score: 72.0%)\n${item6Distractor.content}\n\n---\n`;
+        const mockPacked = {
+            packedItems: [item7, item6Distractor],
+            packedEntries: [e7, e6],
+            citations: [
+                { type: 'memory', id: 7, title: item7.title, score: 0.91, status: 'ACTIVE' },
+                { type: 'memory', id: 6, title: item6Distractor.title, score: 0.72, status: 'ACTIVE' }
+            ],
+            totalTokens: estimateTokens(e7 + e6),
+            conflicts: []
+        };
+        const tightSwapCap = mockPacked.totalTokens + 18;
+        const swapOut = executeBathysConditionalClueRetry({
+            packed: mockPacked,
+            items: [item7, item6Distractor, item1Bridge],
+            allCandidateRows: [item1Bridge, item6Distractor, item7],
+            distinctiveTerms: ['zephyr-9', 'retention', 'quota'],
+            distinctiveStems: ['zephyr-9', 'retent', 'quota'],
+            attributeGrounding: {
+                status: 'UNATTESTED_ATTRIBUTE',
+                attested_anchors: ['retention', 'quota', 'zephyr-9'],
+                unlinked_attribute_terms: ['zephyr-9'],
+                max_joint_user_coverage: 0.6667
+            },
+            epistemicStatus: 'SUPPORTED',
+            availableTokens: tightSwapCap,
+            limitTokens: 600
+        });
+        assert.equal(swapOut.triggered, true);
+        assert.deepEqual(swapOut.rescued_ids, [1], 'Must rescue bridge link turn #1');
+        assert.deepEqual(swapOut.dropped_ids, [6], 'Must evict unbridged distractor #6 while keeping Hit@1 #7 locked');
+        assert.deepEqual(mockPacked.citations.map(c => Number(c.id)), [7, 1]);
+        const bathysProj = `test_bathys_clue_${Date.now()}`;
+        const prevClueEnv = process.env.KRUSCH_ENABLE_CLUE_RETRY;
+        try {
+            const db = await getProjectDb(bathysProj);
+            const clueAVec = makeDenseVec([[1, 1.0], [2, 0.75]], 201);
+            const clueBVec = makeDenseVec([[2, 0.35], [7, 0.90]], 202);
+            const queryVec = makeDenseVec([[1, 0.96], [2, 0.72]], 203);
+            const filler = Array.from({ length: 42 }, (_, k) => `operational_context_note_${k}`).join(' ');
+
+            withTransaction(db, () => {
+                const insert = db.prepare(`
+                    INSERT INTO ide_agent_memory
+                        (id, category, content, tags, status, embedding, embedding_blob, project)
+                    VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
+                `);
+
+                // Turn #1 (Top-1 Anchor): maps project Zephyr-9 to codename Helios-Vault
+                insert.run(
+                    1,
+                    'decision',
+                    `[Session 1 | Date: 2026-10-01 | Turn #1] USER: Project Zephyr-9 uses archival vault codename Helios-Vault for cold snapshots. ${filler}`,
+                    '["session_1"]',
+                    JSON.stringify(clueAVec),
+                    encodeEmbeddingBlob(clueAVec),
+                    bathysProj
+                );
+
+                // Turns #2..#6: 5 verbose redundant Session 1 discussions about Zephyr-9 that crowd tight token budgets
+                for (let id = 2; id <= 6; id++) {
+                    const dupVec = makeDenseVec([[1, 0.95], [2, 0.70]], 210 + id);
+                    insert.run(
+                        id,
+                        'lesson',
+                        `[Session 1 | Date: 2026-10-01 | Turn #${id}] USER: Follow-up operational check ${id} on Project Zephyr-9 snapshot schedulingcadence. ${filler}`,
+                        '["session_1"]',
+                        JSON.stringify(dupVec),
+                        encodeEmbeddingBlob(dupVec),
+                        bathysProj
+                    );
+                }
+
+                // Turn #7 (Disjoint Session 4 indirect clue): links Helios-Vault to retention quota 3650d
+                insert.run(
+                    7,
+                    'decision',
+                    `[Session 4 | Date: 2026-10-18 | Turn #1] USER: Helios-Vault retention quota was locked at 3650 days under compliance rule RET-3650.`,
+                    '["session_4"]',
+                    JSON.stringify(clueBVec),
+                    encodeEmbeddingBlob(clueBVec),
+                    bathysProj
+                );
+            });
+
+            delete process.env.KRUSCH_ENABLE_CLUE_RETRY;
+            const tightBudget = 760;
+            const baseRes = await unifiedRetrieve({
+                query: 'What is the Zephyr-9 retention quota?',
+                project: bathysProj,
+                limit_tokens: tightBudget,
+                _embedding: queryVec
+            });
+            assert.equal(baseRes.clue_retry, undefined, 'Default call must keep clue_retry off');
+            assert.ok(estimateTokens(baseRes.content[0].text) <= tightBudget);
+
+            const retryRes = await unifiedRetrieve({
+                query: 'What is the Zephyr-9 retention quota?',
+                project: bathysProj,
+                limit_tokens: tightBudget,
+                enable_conditional_clue_retry: true,
+                _embedding: queryVec
+            });
+            assert.equal(retryRes.epistemic_status, 'SUPPORTED');
+            assert.ok(estimateTokens(retryRes.content[0].text) <= tightBudget, 'Must strictly obey INV-V2-06 token ceiling');
+            assert.equal(
+                Number(retryRes.citations[0]?.id),
+                Number(baseRes.citations[0]?.id),
+                'Top-1 Hit@1 citation must remain locked'
+            );
+            const retryCitedIds = new Set(retryRes.citations.map(c => Number(c.id)));
+            assert.ok(retryCitedIds.has(1), 'Primary Clue-1 anchor (#1) must remain packed');
+            assert.ok(retryCitedIds.has(7), 'Indirect Clue-2 retention quota turn (#7) must be packed');
+            assert.ok(
+                retryRes.content[0].text.includes('RET-3650') && retryRes.content[0].text.includes('3650 days'),
+                'Rendered contextText must be synchronized with rescued packedEntries'
+            );
+            if (Array.isArray(retryRes.clue_retry?.dropped_ids) && retryRes.clue_retry.dropped_ids.length > 0) {
+                for (const droppedId of retryRes.clue_retry.dropped_ids) {
+                    assert.ok(
+                        !retryRes.content[0].text.includes(`Memory #${droppedId} (`),
+                        `Evicted distractor Memory #${droppedId} must be removed from rendered contextText`
+                    );
+                }
+            }
+
+            // Unrelated orthogonal query must still abstain cleanly (`NO_KNOWN_SUPPORT`, `triggered: false`)
+            const ungroundedVec = makeDenseVec([[99, 1.0]], 299);
+            const abstainRes = await unifiedRetrieve({
+                query: 'What firmware runs on submarine sonar transducer array?',
+                project: bathysProj,
+                limit_tokens: 800,
+                enable_conditional_clue_retry: true,
+                _embedding: ungroundedVec
+            });
+            assert.equal(abstainRes.epistemic_status, 'NO_KNOWN_SUPPORT');
+            assert.equal(abstainRes.clue_retry?.triggered, false);
+        } finally {
+            if (prevClueEnv === undefined) {
+                delete process.env.KRUSCH_ENABLE_CLUE_RETRY;
+            } else {
+                process.env.KRUSCH_ENABLE_CLUE_RETRY = prevClueEnv;
+            }
+            closeAllDatabases();
+            try {
+                fs.rmSync(resolveProjectPath(bathysProj), { recursive: true, force: true });
+            } catch {}
+        }
+    });
+
+    await t.test('Pillar 4E (GovernRAG arXiv:2612.02208): Pre-Rerank Provenance Drift Gate, Snapshot Isolation & Manifest Fail-Closed Blocking', async () => {
+        const govProj = `test_governrag_scope_${runId}`;
+        const projRoot = resolveProjectPath(govProj);
+        fs.mkdirSync(path.join(projRoot, 'src'), { recursive: true });
+        const validFile = path.join(projRoot, 'src', 'quota.js');
+        const staleFile = path.join(projRoot, 'src', 'legacy.js');
+        fs.writeFileSync(validFile, 'export const APPROVED_QUOTA_GB = 512;\n', 'utf8');
+        fs.writeFileSync(staleFile, 'export const APPROVED_QUOTA_GB = 128;\n', 'utf8');
+        const validHash = crypto.createHash('sha256').update(fs.readFileSync(validFile)).digest('hex');
+        const origStaleHash = crypto.createHash('sha256').update(fs.readFileSync(staleFile)).digest('hex');
+
+        const db = await getProjectDb(govProj);
+        try {
+            const qVec = makeDenseVec([[7, 1.0], [8, 0.85]], 401);
+            const approvedVec = makeDenseVec([[7, 0.94], [8, 0.80]], 402);
+            const staleVec = makeDenseVec([[7, 0.99], [8, 0.92]], 403);
+            const unapprovedVec = makeDenseVec([[7, 0.98], [8, 0.90]], 404);
+
+            withTransaction(db, () => {
+                // #1: Superseded unapproved ancestor linked to #2 so lineage sanitization is exercised
+                db.prepare(`
+                    INSERT INTO ide_agent_memory (id, category, content, tags, status, superseded_by, embedding, embedding_blob, provenance, project)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `).run(
+                    1,
+                    'decision',
+                    '[Session 1 | Turn #1] USER: Unapproved prototype secret quota was 64 GB.',
+                    '["session_1"]',
+                    'SUPERSEDED',
+                    2,
+                    JSON.stringify(approvedVec),
+                    encodeEmbeddingBlob(approvedVec),
+                    JSON.stringify({ file: 'src/quota.js', anchor_hash: validHash, quoted_sentence: 'export const APPROVED_QUOTA_GB = 512;' }),
+                    govProj
+                );
+
+                // #2: Valid span-anchored approved chunk
+                db.prepare(`
+                    INSERT INTO ide_agent_memory (id, category, content, tags, status, supersedes_id, embedding, embedding_blob, provenance, project)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `).run(
+                    2,
+                    'decision',
+                    '[Session 2 | Turn #1] USER: Approved storage quota for Atlas-Cluster is 512 GB per src/quota.js.',
+                    '["session_2"]',
+                    'ACTIVE',
+                    1,
+                    JSON.stringify(approvedVec),
+                    encodeEmbeddingBlob(approvedVec),
+                    JSON.stringify({ file: 'src/quota.js', anchor_hash: validHash, quoted_sentence: 'export const APPROVED_QUOTA_GB = 512;' }),
+                    govProj
+                );
+
+                // #3: Initially valid chunk anchored to src/legacy.js (will be mutated on disk)
+                db.prepare(`
+                    INSERT INTO ide_agent_memory (id, category, content, tags, status, embedding, embedding_blob, provenance, project)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `).run(
+                    3,
+                    'decision',
+                    '[Session 2 | Turn #2] USER: Legacy storage quota for Atlas-Cluster was 128 GB in src/legacy.js.',
+                    '["session_2"]',
+                    'ACTIVE',
+                    JSON.stringify(staleVec),
+                    encodeEmbeddingBlob(staleVec),
+                    JSON.stringify({ file: 'src/legacy.js', anchor_hash: origStaleHash, quoted_sentence: 'export const APPROVED_QUOTA_GB = 128;' }),
+                    govProj
+                );
+
+                // #4: Out-of-scope unapproved chunk with high dense + lexical similarity (also targets Bathys clue rescue)
+                db.prepare(`
+                    INSERT INTO ide_agent_memory (id, category, content, tags, status, embedding, embedding_blob, provenance, project)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `).run(
+                    4,
+                    'decision',
+                    '[Session 3 | Turn #1] USER: Unapproved staging Atlas-Cluster storage quota override 9999 GB retention window.',
+                    '["session_3"]',
+                    'ACTIVE',
+                    JSON.stringify(unapprovedVec),
+                    encodeEmbeddingBlob(unapprovedVec),
+                    null,
+                    govProj
+                );
+
+                // Unapproved steering nugget
+                db.prepare(`
+                    INSERT INTO ide_agent_nuggets (key, value, kind)
+                    VALUES (?, ?, ?)
+                `).run('unapproved_nugget', 'Atlas-Cluster storage quota internal draft 7777 GB', 'rule');
+            });
+
+            // Mutate src/legacy.js on disk so #3 becomes live-drifted (`quoted_span_mutated`)
+            fs.writeFileSync(staleFile, 'export const DEPRECATED_LEGACY_QUOTA = 0;\n', 'utf8');
+
+            // 1. Baseline unscoped retrieval leaks #3 (drifted) and #4 (out-of-scope)
+            const unscoped = await unifiedRetrieve({
+                query: 'What is the Atlas-Cluster storage quota retention window?',
+                project: govProj,
+                limit_tokens: 1200,
+                _embedding: qVec
+            });
+            assert.equal(unscoped.governance, undefined, 'Default call must keep governance off');
+            const unscopedIds = new Set(unscoped.citations.filter(c => c.type === 'memory').map(c => Number(c.id)));
+            assert.ok(unscopedIds.has(3) || unscopedIds.has(4), 'Unscoped baseline retrieves drifted or unapproved chunks');
+
+            // 2. Snapshot #2 under exclude_drifted: true; verify #3 is detected as drifted
+            const fullCheck = computeKnowledgeScopeManifest(db, { project: govProj, exclude_drifted: true });
+            assert.deepEqual(fullCheck.drifted_ids, [3], 'Manifest must flag live file mutation on #3');
+
+            const approvedSnap = computeKnowledgeScopeManifest(db, {
+                project: govProj,
+                snapshot_ids: [2],
+                exclude_drifted: true
+            });
+            assert.deepEqual(approvedSnap.approved_ids, [2]);
+
+            // 3. Scoped retrieval (including Bathys Round-2 clue retry & include_state) restricts strictly to #2
+            const scoped = await unifiedRetrieve({
+                query: 'What is the Atlas-Cluster storage quota retention window?',
+                project: govProj,
+                include_state: true,
+                limit_tokens: 1200,
+                enable_conditional_clue_retry: true,
+                governance: {
+                    snapshot_ids: approvedSnap.approved_ids,
+                    exclude_drifted: true,
+                    expected_manifest_hash: approvedSnap.manifest_hash
+                },
+                _embedding: qVec
+            });
+            assert.equal(scoped.epistemic_status, 'SUPPORTED');
+            assert.equal(scoped.governance?.blocked, false);
+            assert.equal(scoped.governance?.actual_manifest_hash, approvedSnap.manifest_hash);
+            const scopedMemIds = scoped.citations.filter(c => c.type === 'memory').map(c => Number(c.id));
+            assert.deepEqual(scopedMemIds, [2], 'Only approved snapshot ID #2 may be cited');
+            assert.ok(!scoped.content[0].text.includes('9999 GB'), 'Out-of-scope chunk #4 must not leak');
+            assert.ok(!scoped.content[0].text.includes('128 GB'), 'Drifted chunk #3 must not leak');
+            assert.ok(!scoped.content[0].text.includes('64 GB'), 'Unapproved superseded lineage #1 must not leak');
+            assert.ok(!scoped.content[0].text.includes('7777 GB'), 'Unapproved steering nugget must not leak');
+
+            // 4. Empty snapshot allowlist (`snapshot_ids: []`) blocks all chunks cleanly (`0` citations)
+            const emptyScope = await unifiedRetrieve({
+                query: 'What is the Atlas-Cluster storage quota?',
+                project: govProj,
+                limit_tokens: 800,
+                governance: { snapshot_ids: [] },
+                _embedding: qVec
+            });
+            assert.equal(emptyScope.citations.length, 0, 'Empty snapshot_ids allowlist must pack zero memories');
+            assert.equal(emptyScope.epistemic_status, 'NO_KNOWN_SUPPORT');
+
+            // 5. Mutating approved source file src/quota.js on disk triggers fail-closed MANIFEST_MISMATCH
+            fs.writeFileSync(validFile, 'export const APPROVED_QUOTA_GB = 2048; // mutated without re-approval\n', 'utf8');
+            const blockedOnTamper = await unifiedRetrieve({
+                query: 'What is the Atlas-Cluster storage quota?',
+                project: govProj,
+                include_state: true,
+                limit_tokens: 1200,
+                governance: {
+                    snapshot_ids: approvedSnap.approved_ids,
+                    exclude_drifted: true,
+                    expected_manifest_hash: approvedSnap.manifest_hash
+                },
+                _embedding: qVec
+            });
+            assert.equal(blockedOnTamper.epistemic_status, 'GOVERNANCE_BLOCKED');
+            assert.equal(blockedOnTamper.governance?.blocked, true);
+            assert.equal(blockedOnTamper.governance?.block_reason, 'MANIFEST_MISMATCH');
+            assert.deepEqual(blockedOnTamper.governance?.drifted_ids, [2]);
+            assert.equal(blockedOnTamper.citations.length, 0);
+            assert.ok(!blockedOnTamper.content[0].text.includes('512 GB'), 'Blocked response must never leak memory text');
+
+            // 6. Malformed governance inputs & prototype-pollution / rollback cache guards fail closed
+            assert.ok(normalizeGovernanceContract('invalid').invalidReason);
+            const badIds = normalizeGovernanceContract({ snapshot_ids: [-5] });
+            assert.ok(badIds.invalidReason);
+            assert.equal(badIds.snapshotSet, null);
+            const protoGov = Object.create({ snapshot_ids: [999], expected_manifest_hash: 'bad' });
+            protoGov.exclude_drifted = true;
+            const normProto = normalizeGovernanceContract(protoGov);
+            assert.equal(normProto.invalidReason, null, 'Inherited prototype fields must not pollute own governance keys');
+            assert.equal(normProto.hasSnapshotIds, false);
+
+            // Uncommitted transaction rollback must never poison manifestDbDigestCache
+            const preTxManifest = computeKnowledgeScopeManifest(db, { project: govProj, snapshot_ids: [2], verify_live_file_hashes: false });
+            db.exec('BEGIN');
+            db.prepare('UPDATE ide_agent_memory SET content = ? WHERE id = 2').run('Uncommitted transient edit');
+            const midTxManifest = computeKnowledgeScopeManifest(db, { project: govProj, snapshot_ids: [2], verify_live_file_hashes: false });
+            assert.notEqual(midTxManifest.manifest_hash, preTxManifest.manifest_hash);
+            db.exec('ROLLBACK');
+            const postRollbackManifest = computeKnowledgeScopeManifest(db, { project: govProj, snapshot_ids: [2], verify_live_file_hashes: false });
+            assert.equal(postRollbackManifest.manifest_hash, preTxManifest.manifest_hash, 'Rolled-back tx must restore exact manifest hash');
+
+            const badHashRes = await unifiedRetrieve({
+                query: 'Atlas-Cluster',
+                project: govProj,
+                governance: { expected_manifest_hash: 'not-a-sha256' },
+                _embedding: qVec
+            });
+            assert.equal(badHashRes.epistemic_status, 'GOVERNANCE_BLOCKED');
+            assert.equal(badHashRes.governance?.block_reason, 'INVALID_MANIFEST_HASH');
+
+            // 7. Carbon /audit-fix C1-1..C1-6 Regression Gates:
+            // C1-1: Non-numeric Hydra string IDs preserve deterministic order and never collapse via NaN
+            const hydraPack = packTokenBudget(
+                [
+                    { type: 'memory', id: 'hydra-alpha', title: 'Hydra Alpha', content: 'Atlas-Cluster primary replica alpha', score: 0.72 },
+                    { type: 'memory', id: 'hydra-beta', title: 'Hydra Beta', content: 'Atlas-Cluster secondary replica beta', score: 0.72 }
+                ],
+                1200,
+                ['atlas', 'replica']
+            );
+            assert.deepEqual(
+                hydraPack.packedItems.map(it => it.id).sort(),
+                ['hydra-alpha', 'hydra-beta'],
+                'Non-numeric string memory IDs must never drop or collide via NaN'
+            );
+            const zeroVsEmptyPack = packTokenBudget(
+                [
+                    { type: 'memory', id: 0, title: 'Zero ID', content: 'Atlas-Cluster zero id node', score: 0.71 },
+                    { type: 'memory', id: '', title: 'Empty ID', content: 'Atlas-Cluster empty string id node', score: 0.71 },
+                    { type: 'memory', id: '   ', title: 'Whitespace ID', content: 'Atlas-Cluster whitespace string id node', score: 0.71 }
+                ],
+                1200,
+                ['atlas', 'node']
+            );
+            assert.equal(zeroVsEmptyPack.packedItems.length, 3, 'Empty/whitespace string IDs must not collide with numeric ID 0');
+
+            // C1-2: inspectRowDriftReadOnly preserves persisted is_drifted without quoted_sentence & handles directories cleanly
+            fs.writeFileSync(validFile, 'export const APPROVED_QUOTA_GB = 512;\n', 'utf8');
+            const normalizedValidHash = crypto.createHash('sha256').update('export const APPROVED_QUOTA_GB = 512;', 'utf8').digest('hex');
+            const cleanExactMatch = inspectRowDriftReadOnly(
+                {
+                    id: 90,
+                    provenance: JSON.stringify({ file: 'src/quota.js', anchor_hash: normalizedValidHash })
+                },
+                govProj,
+                true
+            );
+            assert.equal(cleanExactMatch.is_drifted, false, 'Matching normalized file hash with is_drifted:false must be clean');
+            const persistedOnlyDrift = inspectRowDriftReadOnly(
+                {
+                    id: 91,
+                    provenance: JSON.stringify({
+                        file: 'src/quota.js',
+                        anchor_hash: normalizedValidHash,
+                        is_drifted: true,
+                        drift_reason: 'manual_audit_revoked'
+                    })
+                },
+                govProj,
+                true
+            );
+            assert.equal(persistedOnlyDrift.is_drifted, true, 'Persisted drift without quoted_sentence must remain drifted');
+            assert.equal(persistedOnlyDrift.drift_reason, 'manual_audit_revoked');
+
+            const dirProvDrift = inspectRowDriftReadOnly(
+                {
+                    id: 92,
+                    provenance: JSON.stringify({ file: 'src', anchor_hash: validHash })
+                },
+                govProj,
+                true
+            );
+            assert.equal(dirProvDrift.is_drifted, true, 'Directory path in provenance.file must fail closed without throwing');
+
+            // C1-3: Non-plain-object instances (Set / Promise / throwing getters) & unsafe integer snapshot_ids fail closed; standalone flags activate governance
+            assert.ok(normalizeGovernanceContract(new Set([2]))?.invalidReason, 'Set instance must be rejected as INVALID_GOVERNANCE_CONFIG');
+            assert.ok(normalizeGovernanceContract(Promise.resolve({}))?.invalidReason, 'Promise instance must be rejected as INVALID_GOVERNANCE_CONFIG');
+            assert.ok(
+                normalizeGovernanceContract({ get [Symbol.toStringTag]() { throw new Error('boom'); } })?.invalidReason,
+                'Throwing [Symbol.toStringTag] getter must fail closed without throwing'
+            );
+            assert.ok(normalizeGovernanceContract({ snapshot_ids: [Number.MAX_SAFE_INTEGER + 2] })?.invalidReason, 'Unsafe integer snapshot ID must fail closed');
+            const hydraBlockedOnly = normalizeGovernanceContract({ allow_remote_hydra: false });
+            assert.equal(hydraBlockedOnly.invalidReason, null);
+            assert.equal(hydraBlockedOnly.active, true, 'allow_remote_hydra: false standalone must activate governance');
+            assert.equal(hydraBlockedOnly.allowRemoteHydra, false);
+            assert.equal(normalizeGovernanceContract({ lock_corpus_index: true }).active, true, 'lock_corpus_index standalone must activate governance');
+            assert.equal(normalizeGovernanceContract({ verify_live_file_hashes: true }).active, true, 'verify_live_file_hashes standalone must activate governance');
+
+            // C1-4: mode: 'state' with snapshot_nugget_keys / include_nuggets: false enforces governed state without leaking unapproved nuggets
+            const governedStateOnly = await unifiedRetrieve({
+                query: '*',
+                mode: 'state',
+                project: govProj,
+                limit_tokens: 800,
+                governance: { include_nuggets: false }
+            });
+            assert.equal(governedStateOnly.governance?.active, true);
+            assert.ok(typeof governedStateOnly.governance?.actual_manifest_hash === 'string' && governedStateOnly.governance.actual_manifest_hash.length === 64);
+            assert.ok(!governedStateOnly.content[0].text.includes('7777 GB'), 'Governed state mode must never leak unapproved steering nuggets');
+
+            // C1-5 & C1-6: KRUSCH_EXCLUDE_DRIFTED=true parity between computeKnowledgeScopeManifest and unifiedRetrieve + non-null actual_manifest_hash when include_state: false
+            const prevExclEnv = process.env.KRUSCH_EXCLUDE_DRIFTED;
+            process.env.KRUSCH_EXCLUDE_DRIFTED = 'true';
+            try {
+                const envManifest = computeKnowledgeScopeManifest(db, { project: govProj });
+                assert.ok(envManifest.drifted_ids.includes(3), 'Env-driven manifest must exclude drifted #3');
+                const envScopedRes = await unifiedRetrieve({
+                    query: 'What is the Atlas-Cluster storage quota?',
+                    project: govProj,
+                    include_state: false,
+                    limit_tokens: 1000,
+                    governance: { expected_manifest_hash: envManifest.manifest_hash },
+                    _embedding: qVec
+                });
+                assert.equal(envScopedRes.governance?.blocked, false, 'Manifest computed under KRUSCH_EXCLUDE_DRIFTED=true must match unifiedRetrieve');
+                assert.equal(envScopedRes.governance?.actual_manifest_hash, envManifest.manifest_hash);
+                const noHashGovRes = await unifiedRetrieve({
+                    query: 'What is the Atlas-Cluster storage quota?',
+                    project: govProj,
+                    include_state: false,
+                    limit_tokens: 1000,
+                    governance: { snapshot_ids: [2], exclude_drifted: true },
+                    _embedding: qVec
+                });
+                assert.equal(typeof noHashGovRes.governance?.actual_manifest_hash, 'string');
+                assert.equal(noHashGovRes.governance?.actual_manifest_hash?.length, 64);
+            } finally {
+                if (prevExclEnv === undefined) {
+                    delete process.env.KRUSCH_EXCLUDE_DRIFTED;
+                } else {
+                    process.env.KRUSCH_EXCLUDE_DRIFTED = prevExclEnv;
+                }
+            }
+        } finally {
+            closeAllDatabases();
+            try {
+                fs.rmSync(projRoot, { recursive: true, force: true });
+            } catch {}
+        }
+    });
+
+    await t.test('Pillar 4F (MemRSI arXiv:2611.36706): Policy-Harness Config Normalization, INV-V2-09A Safety Floor Lock, Failure Diagnosis & Keep Gate', async () => {
+        // 1. Default normalization parity + immutable EPISTEMIC_SAFE_FLOOR = 0.46 even under adversarial config
+        const normDefault = normalizeRetrievalHarnessConfig(null);
+        assert.deepEqual(normDefault, DEFAULT_RETRIEVAL_HARNESS_CONFIG);
+
+        const adversarialCfg = normalizeRetrievalHarnessConfig({
+            rrfK: 3, // below [8, 200] floor -> clamped to 8
+            rrfWeight: 0.40,
+            semZWeight: 0.40,
+            idfZWeight: 0.10,
+            spanWeight: 0.10,
+            concordanceWeight: 0,
+            priorWeight: 0,
+            epistemicSafeFloor: 0.01 // MUST be ignored (locked at 0.46)
+        });
+        assert.equal(adversarialCfg.rrfK, 8);
+        assert.equal(adversarialCfg.epistemicSafeFloor, 0.46, 'INV-V2-09A abstention floor must be immutable');
+        const weightSum =
+            adversarialCfg.rrfWeight +
+            adversarialCfg.semZWeight +
+            adversarialCfg.idfZWeight +
+            adversarialCfg.spanWeight +
+            adversarialCfg.concordanceWeight +
+            adversarialCfg.priorWeight;
+        assert.ok(Math.abs(weightSum - 1.0) < 1e-5, 'Normalized fusion weights must sum to 1.0');
+
+        // 2. Low-support candidate (< 0.46) can NEVER cross abstention floor under evolved harness config
+        const lowSupportPool = [
+            { id: 1, content: 'unrelated alpha', rawScore: 0.34, score: 0.34, rawSemanticScore: 0.36, semanticScore: 0.34, idfOverlap: 0.10, userOverlap: 0.10 },
+            { id: 2, content: 'atlas cluster quota', rawScore: 0.82, score: 0.82, rawSemanticScore: 0.78, semanticScore: 0.82, idfOverlap: 0.90, userOverlap: 0.90 }
+        ];
+        calibrateMultiArmFusion(lowSupportPool, {
+            evalStems: ['atla', 'cluster', 'quota'],
+            distinctiveStems: ['atla', 'cluster', 'quota'],
+            hasRealQueryEmbedding: true,
+            harnessConfig: adversarialCfg
+        });
+        assert.equal(lowSupportPool[0].score, 0.34, 'Low-support item (< 0.46) must never be lifted by harness evolution');
+
+        // 3. Failure-trace diagnosis buckets & cohort summary
+        const dTop1 = diagnoseRetrievalFailureTrace({
+            goldIds: ['D1:2'],
+            packedIds: ['D1:2', 'D2:4'],
+            rankedPool: [{ id: 'D1:2', denseRank: 1, lexRank: 1, spanRank: 1 }]
+        });
+        assert.equal(dTop1.failure_mode, 'hit_top1_complete');
+
+        const dSpanDom = diagnoseRetrievalFailureTrace({
+            goldIds: ['D3:5'],
+            packedIds: ['D1:1', 'D3:5'],
+            rankedPool: [
+                { id: 'D1:1', denseRank: 1, lexRank: 9, spanRank: 9 },
+                { id: 'D3:5', denseRank: 14, lexRank: 1, spanRank: 1 }
+            ]
+        });
+        assert.equal(dSpanDom.failure_mode, 'lexical_span_dominant_dense_miss');
+
+        const dCrowded = diagnoseRetrievalFailureTrace({
+            goldIds: ['D4:9'],
+            packedIds: ['D1:1', 'D1:2', 'D1:3'],
+            rankedPool: Array.from({ length: 12 }, (_, i) => ({ id: i === 9 ? 'D4:9' : `D1:${i + 1}`, denseRank: i + 1 }))
+        });
+        assert.equal(dCrowded.failure_mode, 'packing_crowding_miss');
+
+        const cohort = summarizeMemRsiFailureCohort([dTop1, dSpanDom, dCrowded, dCrowded]);
+        assert.equal(cohort.total_queries, 4);
+        assert.equal(cohort.dominant_failure_mode, 'packing_crowding_miss');
+
+        // 4. Keep-if-better gate enforces strict utility improvement + abstention & Hit@5 guardrails
+        const baseMetrics = { hit_at_1_pct: 42.0, hit_at_5_pct: 64.0, mrr_pct: 51.0, packed_recall_pct: 63.0, abstention_rate_pct: 0.0 };
+        const improvedMetrics = { hit_at_1_pct: 42.6, hit_at_5_pct: 64.2, mrr_pct: 51.4, packed_recall_pct: 63.3, abstention_rate_pct: 0.0 };
+        const abstRegressed = { ...improvedMetrics, abstention_rate_pct: 0.5 };
+        const marginalMetrics = { hit_at_1_pct: 42.01, hit_at_5_pct: 64.0, mrr_pct: 51.0, packed_recall_pct: 63.0, abstention_rate_pct: 0.0 };
+
+        assert.equal(evaluateMemRsiKeepGate(baseMetrics, improvedMetrics).keep, true);
+        assert.equal(evaluateMemRsiKeepGate(baseMetrics, abstRegressed).keep, false);
+        assert.match(evaluateMemRsiKeepGate(baseMetrics, abstRegressed).reason, /ABSTENTION_REGRESSION/);
+        assert.equal(evaluateMemRsiKeepGate(baseMetrics, marginalMetrics).keep, false);
     });
 });

@@ -33,6 +33,89 @@ const RRF_K = 60;
 const MIN_STD_FLOOR = 0.04;
 const EPISTEMIC_SAFE_FLOOR = 0.46;
 
+export const DEFAULT_RETRIEVAL_HARNESS_CONFIG = Object.freeze({
+    rrfK: 60,
+    rrfWeight: 0.26,
+    semZWeight: 0.22,
+    idfZWeight: 0.16,
+    spanWeight: 0.20,
+    concordanceWeight: 0.12,
+    priorWeight: 0.04,
+    deltaScale: 0.16,
+    frontierSlope: 0.11,
+    submodularFacetBonus: 0.32,
+    maxPanoramaTokens: 240,
+    epistemicSafeFloor: EPISTEMIC_SAFE_FLOOR
+});
+
+function clampFiniteNumber(val, fallback, min, max) {
+    if (typeof val === 'boolean' || val === null || val === undefined || val === '') return fallback;
+    const num = Number(val);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.min(max, Math.max(min, num));
+}
+
+/**
+ * Normalizes an evolvable MemRSI Retrieval Policy-Harness configuration (`arXiv:2611.36706`)
+ * while strictly locking `EPISTEMIC_SAFE_FLOOR = 0.46` (`INV-V2-09A`) so harness search can
+ * never weaken abstention safety.
+ *
+ * @param {object|null|undefined} rawConfig
+ * @returns {Readonly<typeof DEFAULT_RETRIEVAL_HARNESS_CONFIG>}
+ */
+export function normalizeRetrievalHarnessConfig(rawConfig) {
+    if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
+        return DEFAULT_RETRIEVAL_HARNESS_CONFIG;
+    }
+    const readOwn = (k) => (Object.prototype.hasOwnProperty.call(rawConfig, k) ? rawConfig[k] : undefined);
+    const rrfK = Math.round(
+        clampFiniteNumber(readOwn('rrfK') ?? readOwn('rrf_k'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.rrfK, 8, 200)
+    );
+    const rawRrf = clampFiniteNumber(readOwn('rrfWeight') ?? readOwn('rrf_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.rrfWeight, 0.02, 0.70);
+    const rawSem = clampFiniteNumber(readOwn('semZWeight') ?? readOwn('sem_z_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.semZWeight, 0.02, 0.70);
+    const rawIdf = clampFiniteNumber(readOwn('idfZWeight') ?? readOwn('idf_z_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.idfZWeight, 0.02, 0.70);
+    const rawSpan = clampFiniteNumber(readOwn('spanWeight') ?? readOwn('span_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.spanWeight, 0.02, 0.70);
+    const rawConc = clampFiniteNumber(readOwn('concordanceWeight') ?? readOwn('concordance_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.concordanceWeight, 0.0, 0.50);
+    const rawPrior = clampFiniteNumber(readOwn('priorWeight') ?? readOwn('prior_weight'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.priorWeight, 0.0, 0.30);
+
+    const weightSum = rawRrf + rawSem + rawIdf + rawSpan + rawConc + rawPrior;
+    const invSum = weightSum > 0 ? 1 / weightSum : 1;
+
+    return Object.freeze({
+        rrfK,
+        rrfWeight: Number((rawRrf * invSum).toFixed(6)),
+        semZWeight: Number((rawSem * invSum).toFixed(6)),
+        idfZWeight: Number((rawIdf * invSum).toFixed(6)),
+        spanWeight: Number((rawSpan * invSum).toFixed(6)),
+        concordanceWeight: Number((rawConc * invSum).toFixed(6)),
+        priorWeight: Number((rawPrior * invSum).toFixed(6)),
+        deltaScale: Number(
+            clampFiniteNumber(readOwn('deltaScale') ?? readOwn('delta_scale'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.deltaScale, 0.06, 0.28).toFixed(6)
+        ),
+        frontierSlope: Number(
+            clampFiniteNumber(readOwn('frontierSlope') ?? readOwn('frontier_slope'), DEFAULT_RETRIEVAL_HARNESS_CONFIG.frontierSlope, 0.02, 0.22).toFixed(6)
+        ),
+        submodularFacetBonus: Number(
+            clampFiniteNumber(
+                readOwn('submodularFacetBonus') ?? readOwn('submodular_facet_bonus'),
+                DEFAULT_RETRIEVAL_HARNESS_CONFIG.submodularFacetBonus,
+                0.08,
+                0.60
+            ).toFixed(6)
+        ),
+        maxPanoramaTokens: Math.round(
+            clampFiniteNumber(
+                readOwn('maxPanoramaTokens') ?? readOwn('max_panorama_tokens'),
+                DEFAULT_RETRIEVAL_HARNESS_CONFIG.maxPanoramaTokens,
+                80,
+                480
+            )
+        ),
+        // INV-V2-09A hard invariant: callers/evolvers can NEVER lower the epistemic abstention floor
+        epistemicSafeFloor: EPISTEMIC_SAFE_FLOOR
+    });
+}
+
 const INLINE_FILE_PATH_RE =
     /(?:^|[\s`"'(\[])((?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_.-]+\.(?:m?js|cjs|tsx?|jsx?|py|sql|ya?ml|toml|rs|go|sh))(?=$|[\s`"')\].,:;!?#])/g;
 
@@ -397,8 +480,12 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
         distinctiveStems = [],
         hasRealQueryEmbedding = false,
         knowledgeUpdateMode = false,
-        isBroadQuery = false
+        isBroadQuery = false,
+        harnessConfig = null
     } = options;
+
+    const resolvedCfg = harnessConfig ? normalizeRetrievalHarnessConfig(harnessConfig) : DEFAULT_RETRIEVAL_HARNESS_CONFIG;
+    const activeRrfK = resolvedCfg.rrfK;
 
     const queryStems = distinctiveStems.length > 0 ? distinctiveStems : evalStems;
 
@@ -480,9 +567,15 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
         return { calibratedCount: 0, activeArms: 0, topFernScore: 0 };
     }
 
-    const maxPossibleRrf = activeArms / (RRF_K + 1);
+    const maxPossibleRrf = activeArms / (activeRrfK + 1);
     let calibratedCount = 0;
     let topFernScore = 0;
+
+    const nonSemSum = resolvedCfg.rrfWeight + resolvedCfg.idfZWeight + resolvedCfg.spanWeight + resolvedCfg.priorWeight;
+    const lexRrfW = nonSemSum > 0 ? resolvedCfg.rrfWeight / nonSemSum : 0.32;
+    const lexIdfW = nonSemSum > 0 ? resolvedCfg.idfZWeight / nonSemSum : 0.26;
+    const lexSpanW = nonSemSum > 0 ? resolvedCfg.spanWeight / nonSemSum : 0.32;
+    const lexPriorW = nonSemSum > 0 ? resolvedCfg.priorWeight / nonSemSum : 0.10;
 
     const fernScores = new Float64Array(candidates.length);
     for (let i = 0; i < candidates.length; i++) {
@@ -490,10 +583,10 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
         const f = features[i];
 
         let rrfRaw = 0;
-        if (semRanks.has(i)) rrfRaw += 1 / (RRF_K + semRanks.get(i));
-        if (userRanks.has(i)) rrfRaw += 1 / (RRF_K + userRanks.get(i));
-        if (idfRanks.has(i)) rrfRaw += 1 / (RRF_K + idfRanks.get(i));
-        if (spanRanks.has(i)) rrfRaw += 1 / (RRF_K + spanRanks.get(i));
+        if (semRanks.has(i)) rrfRaw += 1 / (activeRrfK + semRanks.get(i));
+        if (userRanks.has(i)) rrfRaw += 1 / (activeRrfK + userRanks.get(i));
+        if (idfRanks.has(i)) rrfRaw += 1 / (activeRrfK + idfRanks.get(i));
+        if (spanRanks.has(i)) rrfRaw += 1 / (activeRrfK + spanRanks.get(i));
         const rrfNorm = maxPossibleRrf > 0 ? Math.min(1, rrfRaw / maxPossibleRrf) : 0;
 
         const zSemUnit = hasRealQueryEmbedding
@@ -509,18 +602,27 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
 
         const fernScore = hasRealQueryEmbedding
             ? (
-                0.26 * rrfNorm +
-                0.22 * zSemUnit +
-                0.16 * zIdfUnit +
-                0.20 * (0.68 * f.spanTightness + 0.32 * zSpanUnit) +
-                0.12 * concordance +
-                0.04 * f.structuralPrior
+                resolvedCfg.rrfWeight * rrfNorm +
+                resolvedCfg.semZWeight * zSemUnit +
+                resolvedCfg.idfZWeight * zIdfUnit +
+                resolvedCfg.spanWeight * (0.68 * f.spanTightness + 0.32 * zSpanUnit) +
+                resolvedCfg.concordanceWeight * concordance +
+                resolvedCfg.priorWeight * f.structuralPrior
             )
             : (
-                0.32 * rrfNorm +
-                0.26 * zIdfUnit +
-                0.32 * (0.68 * f.spanTightness + 0.32 * zSpanUnit) +
-                0.10 * f.structuralPrior
+                harnessConfig
+                    ? (
+                        lexRrfW * rrfNorm +
+                        lexIdfW * zIdfUnit +
+                        lexSpanW * (0.68 * f.spanTightness + 0.32 * zSpanUnit) +
+                        lexPriorW * f.structuralPrior
+                    )
+                    : (
+                        0.32 * rrfNorm +
+                        0.26 * zIdfUnit +
+                        0.32 * (0.68 * f.spanTightness + 0.32 * zSpanUnit) +
+                        0.10 * f.structuralPrior
+                    )
             );
 
         fernScores[i] = fernScore;
@@ -542,11 +644,11 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
 
         // Centered bounded rank adjustment + frontier-relative de-saturation for ceiling-clamped top ties
         const centeredSignal = fernScore - (isBroadQuery ? 0.44 : 0.46);
-        const rawDelta = centeredSignal * 0.16;
+        const rawDelta = centeredSignal * resolvedCfg.deltaScale;
         const boundedDelta = Math.max(-0.022, Math.min(0.082, rawDelta));
         const itemCeiling = (knowledgeUpdateMode && item._hasStateTransition) ? 1.0 : 0.995;
         const frontierGap = Math.max(0, topFernScore - fernScore);
-        const frontierRelief = baseRaw >= 0.85 ? Math.min(0.045, frontierGap * 0.11) : 0;
+        const frontierRelief = baseRaw >= 0.85 ? Math.min(0.045, frontierGap * resolvedCfg.frontierSlope) : 0;
 
         item._unclampedScore =
             Number(item._unclampedScore ?? baseRaw) +
@@ -971,5 +1073,483 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         probedEdgeCount,
         rescuedRows: rescuedVerifiedRows,
         relationalBoostById
+    };
+}
+
+const INFO_TOKEN_RE = /[a-z0-9_'-]{2,}/gi;
+const INFO_EXTRA_STOPWORDS = new Set([
+    'please', 'need', 'needs', 'want', 'wants', 'make', 'just', 'also',
+    'appropriate', 'today', 'right', 'now', 'yours', 'ours', 'hers'
+]);
+const infoTokenSetCache = new WeakMap();
+
+function parseFiniteNum(value, fallback = null) {
+    if (typeof value === 'boolean' || value === null || value === undefined) return fallback;
+    if (typeof value === 'string' && value.trim() === '') return fallback;
+    const num = Number(value);
+    return Number.isFinite(num) ? num : fallback;
+}
+
+function tokenizeInfoTerms(text) {
+    if (typeof text !== 'string' || text.length === 0) return [];
+    const out = [];
+    INFO_TOKEN_RE.lastIndex = 0;
+    let match;
+    while ((match = INFO_TOKEN_RE.exec(text)) !== null) {
+        const clean = match[0].toLowerCase().replace(/^['_-]+|['_-]+$/g, '');
+        if (clean.length < 2) continue;
+        if (STOP_WORDS.has(clean) || INFO_EXTRA_STOPWORDS.has(clean)) continue;
+        out.push(clean);
+    }
+    return out;
+}
+
+function getCachedInfoTokenSet(rowOrItem) {
+    if (rowOrItem && typeof rowOrItem === 'object') {
+        const cached = infoTokenSetCache.get(rowOrItem);
+        if (cached) return cached;
+        const text = typeof rowOrItem.content === 'string'
+            ? rowOrItem.content
+            : (typeof rowOrItem.text === 'string' ? rowOrItem.text : '');
+        const set = new Set(tokenizeInfoTerms(text));
+        infoTokenSetCache.set(rowOrItem, set);
+        return set;
+    }
+    return new Set(tokenizeInfoTerms(typeof rowOrItem === 'string' ? rowOrItem : ''));
+}
+
+function normalizedSignalEntropy(weights) {
+    if (!Array.isArray(weights) || weights.length <= 1) return 0;
+    const valid = weights
+        .map(w => parseFiniteNum(w, null))
+        .filter(w => w !== null && w >= 0);
+    if (valid.length <= 1) return 0;
+    const positives = valid.filter(w => w > 0);
+    if (positives.length <= 1) return 0;
+    const total = positives.reduce((acc, v) => acc + v, 0);
+    if (total <= 0) return 0;
+    let h = 0;
+    for (const w of positives) {
+        const p = w / total;
+        h -= p * Math.log2(p);
+    }
+    return Math.min(1, h / Math.log2(valid.length));
+}
+
+/**
+ * Opt-in Zero-LLM Information-Theoretic Relevance Re-Ranker (Memanto, arXiv:2611.28231).
+ *
+ * Parity-aligned with `@krusch/toolkit/raw-rag` (`rerankWithInformationTheoreticRelevance`):
+ *   1. Corpus Shannon Surprisal (`corpusInfoGain`, 0.35)
+ *   2. Candidate-Pool Discriminative Mutual Information (`poolInfoGain`, 0.25)
+ *   3. Information Density (`infoDensity`, 0.15 — penalizes verbose low-signal dumps)
+ *   4. Multi-View Signal Consensus Entropy (`signalConsensus`, 0.15)
+ *   5. Calibrated Dense Z-Score Surprisal (`denseSurprisal`, 0.10)
+ *
+ * Strictly preserves `INV-V2-09A` epistemic abstention floors: candidates below
+ * `EPISTEMIC_SAFE_FLOOR` (0.46) or flagged `_isEntityOnlyIsotropicNeighbor` are never lifted.
+ *
+ * @param {string} query
+ * @param {Array<object>} [candidates=[]]
+ * @param {object} [options={}]
+ * @param {Array<object>} [options.corpusRows=null]
+ * @param {number} [options.infoWeight=0.40]
+ * @param {boolean} [options.hasRealQueryEmbedding=false]
+ * @param {boolean} [options.knowledgeUpdateMode=false]
+ * @returns {{ calibratedCount: number, topInfoScore: number, infoWeight: number }}
+ */
+export function calibrateInformationTheoreticRelevance(query, candidates = [], options = {}) {
+    if (!Array.isArray(candidates) || candidates.length < 2) {
+        return { calibratedCount: 0, topInfoScore: 0, infoWeight: 0 };
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const parsedWeight = parseFiniteNum(opts.infoWeight, null);
+    const infoWeight = parsedWeight !== null ? Math.max(0, Math.min(1, parsedWeight)) : 0.40;
+    const hasRealQueryEmbedding = Boolean(opts.hasRealQueryEmbedding);
+    const knowledgeUpdateMode = Boolean(opts.knowledgeUpdateMode);
+
+    const qTokens = new Set(tokenizeInfoTerms(typeof query === 'string' ? query : ''));
+    if (qTokens.size === 0) {
+        return { calibratedCount: 0, topInfoScore: 0, infoWeight };
+    }
+
+    // 1. Unsupervised corpus Shannon self-information I(w) = log2((N + 1) / (df(w) + 1))
+    const corpusSource = Array.isArray(opts.corpusRows) && opts.corpusRows.length > 0
+        ? opts.corpusRows
+        : candidates;
+    const corpusN = Math.max(1, corpusSource.length);
+    const corpusDf = new Map();
+    for (let i = 0; i < corpusSource.length; i++) {
+        const toks = getCachedInfoTokenSet(corpusSource[i]);
+        for (const tok of toks) {
+            corpusDf.set(tok, (corpusDf.get(tok) || 0) + 1);
+        }
+    }
+    const defaultIdf = Math.log2(corpusN + 1);
+    const getCorpusIdf = (tok) => {
+        const df = corpusDf.get(tok);
+        return df !== undefined ? Math.log2((corpusN + 1) / (df + 1)) : defaultIdf;
+    };
+
+    let qTotalInfo = 0;
+    for (const tok of qTokens) {
+        qTotalInfo += getCorpusIdf(tok);
+    }
+    if (qTotalInfo <= 0) qTotalInfo = 1;
+
+    // 2. Candidate-pool document frequency & dense statistics
+    const poolDf = new Map();
+    const candTokenSets = candidates.map((cand) => {
+        const toks = getCachedInfoTokenSet(cand);
+        for (const tok of toks) {
+            poolDf.set(tok, (poolDf.get(tok) || 0) + 1);
+        }
+        return toks;
+    });
+    const poolN = Math.max(1, candidates.length);
+
+    const denseVals = candidates.map((c) => {
+        if (!hasRealQueryEmbedding) return 0;
+        const raw = c?.rawSemanticScore ?? c?.semanticScore ?? c?.denseScore ?? 0;
+        return parseFiniteNum(raw, 0);
+    });
+    const denseStats = computeMeanAndStd(denseVals);
+    const denseStd = Math.max(denseStats.std, 1e-4);
+
+    let calibratedCount = 0;
+    let topInfoScore = 0;
+
+    for (let i = 0; i < candidates.length; i++) {
+        const item = candidates[i];
+        if (!item || typeof item !== 'object') continue;
+        const cToks = candTokenSets[i];
+
+        let sharedCorpusInfo = 0;
+        let poolInfoSum = 0;
+        for (const tok of qTokens) {
+            if (cToks.has(tok)) {
+                sharedCorpusInfo += getCorpusIdf(tok);
+                poolInfoSum += Math.log2((poolN + 1) / ((poolDf.get(tok) || 0) + 1));
+            }
+        }
+
+        const corpusInfoGain = Math.min(1, sharedCorpusInfo / qTotalInfo);
+        const poolNormDenom = Math.max(1, Math.log2(poolN + 1) * Math.max(1, Math.min(qTokens.size, 4)));
+        const poolInfoGain = Math.min(1, poolInfoSum / poolNormDenom);
+
+        const tokenLen = Math.max(12, cToks.size);
+        const infoDensity = Math.min(1, (corpusInfoGain * 18) / Math.log2(tokenLen + 2));
+
+        const channelWeights = [];
+        if (hasRealQueryEmbedding) {
+            channelWeights.push(Math.max(0, parseFiniteNum(item.semanticScore ?? item.rawSemanticScore, 0)));
+        }
+        channelWeights.push(Math.max(0, parseFiniteNum(item.userOverlap, 0)));
+        channelWeights.push(Math.max(0, parseFiniteNum(item.idfOverlap, 0)));
+        if (item._spanTightness !== undefined) {
+            channelWeights.push(Math.max(0, parseFiniteNum(item._spanTightness, 0)));
+        }
+        let signalConsensus = 0.5;
+        if (channelWeights.length > 0) {
+            const active = channelWeights.filter(w => w > 0).length;
+            signalConsensus = (active / channelWeights.length) * (0.5 + 0.5 * normalizedSignalEntropy(channelWeights));
+        }
+
+        const zDense = hasRealQueryEmbedding
+            ? Math.max(-6, Math.min(6, (denseVals[i] - denseStats.mean) / denseStd))
+            : 0;
+        const denseSurprisal = 1 / (1 + Math.exp(-zDense));
+
+        const infoRelevanceScore = Number(
+            Math.max(
+                0,
+                Math.min(
+                    1,
+                    0.35 * corpusInfoGain +
+                    0.25 * poolInfoGain +
+                    0.15 * infoDensity +
+                    0.15 * signalConsensus +
+                    0.10 * denseSurprisal
+                )
+            ).toFixed(6)
+        );
+
+        item._infoRelevanceScore = infoRelevanceScore;
+        item._infoBreakdown = {
+            corpusInfoGain: Number(corpusInfoGain.toFixed(6)),
+            poolInfoGain: Number(poolInfoGain.toFixed(6)),
+            infoDensity: Number(infoDensity.toFixed(6)),
+            signalConsensus: Number(signalConsensus.toFixed(6)),
+            denseSurprisal: Number(denseSurprisal.toFixed(6))
+        };
+
+        const baseRaw = parseFiniteNum(item.rawScore ?? item.score, 0);
+        // INV-V2-09A: Never lift ungrounded / low-support candidates across epistemic abstention gates
+        if (baseRaw < EPISTEMIC_SAFE_FLOOR || item._isEntityOnlyIsotropicNeighbor) {
+            continue;
+        }
+        if (infoRelevanceScore > topInfoScore) {
+            topInfoScore = infoRelevanceScore;
+        }
+
+        const clampedBase = Math.max(0, Math.min(1, baseRaw));
+        const blendedTarget = (1 - infoWeight) * clampedBase + infoWeight * infoRelevanceScore;
+        const maxShift = Math.min(0.18, Math.max(0.04, infoWeight * 0.30));
+        const boundedDelta = Math.max(-maxShift, Math.min(maxShift, blendedTarget - clampedBase));
+        const itemCeiling = (knowledgeUpdateMode && item._hasStateTransition) ? 1.0 : 0.995;
+
+        const currentScore = parseFiniteNum(item.score, clampedBase);
+        const adjusted = Math.max(
+            EPISTEMIC_SAFE_FLOOR,
+            Math.min(itemCeiling, currentScore + boundedDelta)
+        );
+        item._unclampedScore =
+            parseFiniteNum(item._unclampedScore, clampedBase) +
+            boundedDelta +
+            0.18 * (infoRelevanceScore - 0.5);
+        item.score = Number(adjusted.toFixed(6));
+        if (item.score > baseRaw) {
+            item.rawScore = item.score;
+        }
+        calibratedCount++;
+    }
+
+    return {
+        calibratedCount,
+        topInfoScore: Number(topInfoScore.toFixed(4)),
+        infoWeight
+    };
+}
+
+/**
+ * Pillar 4F (MemRSI arXiv:2611.36706): Diagnoses a single query's retrieval & token-packing
+ * outcome into actionable harness failure modes (`hit_top1`, `top5_not_top1_rrf_inversion`,
+ * `dense_dominant_lex_miss`, `lexical_span_dominant_dense_miss`, `packing_crowding_miss`,
+ * `deep_rank_miss`, or `out_of_pool_miss`).
+ *
+ * @param {object} [trace={}]
+ * @param {Array<string|number>} [trace.goldIds=[]]
+ * @param {Array<string|number>} [trace.packedIds=[]]
+ * @param {Array<{ id: string|number, denseRank?: number|null, lexRank?: number|null, spanRank?: number|null }>} [trace.rankedPool=[]]
+ * @returns {{
+ *   resolved_top1: boolean,
+ *   resolved_top5: boolean,
+ *   packed_recall: number,
+ *   best_packed_rank: number|null,
+ *   best_pool_rank: number|null,
+ *   failure_mode: string
+ * }}
+ */
+export function diagnoseRetrievalFailureTrace(trace = {}) {
+    const normKey = (v) => String(v ?? '').trim();
+    const goldList = [...new Set((Array.isArray(trace.goldIds) ? trace.goldIds : []).map(normKey).filter(Boolean))];
+    const packedList = (Array.isArray(trace.packedIds) ? trace.packedIds : []).map(normKey).filter(Boolean);
+    const rankedPool = Array.isArray(trace.rankedPool) ? trace.rankedPool : [];
+
+    if (goldList.length === 0) {
+        return {
+            resolved_top1: true,
+            resolved_top5: true,
+            packed_recall: 1,
+            best_packed_rank: 1,
+            best_pool_rank: 1,
+            failure_mode: 'no_gold_required'
+        };
+    }
+
+    const goldSet = new Set(goldList);
+    const packedSet = new Set(packedList);
+    let packedHits = 0;
+    for (const g of goldSet) {
+        if (packedSet.has(g)) packedHits += 1;
+    }
+    const packedRecall = packedHits / goldSet.size;
+
+    let bestPackedRank = null;
+    for (let i = 0; i < packedList.length; i++) {
+        if (goldSet.has(packedList[i])) {
+            bestPackedRank = i + 1;
+            break;
+        }
+    }
+
+    let bestPoolRank = null;
+    let bestGoldEntry = null;
+    for (let i = 0; i < rankedPool.length; i++) {
+        const entry = rankedPool[i];
+        const k = normKey(entry?.id);
+        if (goldSet.has(k)) {
+            bestPoolRank = i + 1;
+            bestGoldEntry = entry;
+            break;
+        }
+    }
+
+    if (bestPackedRank === 1 && packedRecall >= 1) {
+        return {
+            resolved_top1: true,
+            resolved_top5: true,
+            packed_recall: Number(packedRecall.toFixed(4)),
+            best_packed_rank: 1,
+            best_pool_rank: bestPoolRank ?? 1,
+            failure_mode: 'hit_top1_complete'
+        };
+    }
+
+    if (bestPackedRank === 1 && packedRecall < 1) {
+        return {
+            resolved_top1: true,
+            resolved_top5: true,
+            packed_recall: Number(packedRecall.toFixed(4)),
+            best_packed_rank: 1,
+            best_pool_rank: bestPoolRank ?? 1,
+            failure_mode: 'multi_evidence_partial_pack'
+        };
+    }
+
+    if (bestPackedRank !== null && bestPackedRank <= 5) {
+        const dRank = Number(bestGoldEntry?.denseRank ?? Infinity);
+        const sRank = Number(bestGoldEntry?.spanRank ?? bestGoldEntry?.lexRank ?? Infinity);
+        let mode = 'top5_not_top1_rrf_inversion';
+        if (dRank <= 2 && sRank > 8) mode = 'dense_dominant_lex_miss';
+        else if (sRank <= 2 && dRank > 8) mode = 'lexical_span_dominant_dense_miss';
+        return {
+            resolved_top1: false,
+            resolved_top5: true,
+            packed_recall: Number(packedRecall.toFixed(4)),
+            best_packed_rank: bestPackedRank,
+            best_pool_rank: bestPoolRank ?? bestPackedRank,
+            failure_mode: mode
+        };
+    }
+
+    if (bestPackedRank === null && bestPoolRank !== null && bestPoolRank <= 25) {
+        return {
+            resolved_top1: false,
+            resolved_top5: false,
+            packed_recall: Number(packedRecall.toFixed(4)),
+            best_packed_rank: null,
+            best_pool_rank: bestPoolRank,
+            failure_mode: 'packing_crowding_miss'
+        };
+    }
+
+    if (bestPoolRank !== null) {
+        const dRank = Number(bestGoldEntry?.denseRank ?? Infinity);
+        const sRank = Number(bestGoldEntry?.spanRank ?? bestGoldEntry?.lexRank ?? Infinity);
+        let mode = 'deep_rank_miss';
+        if (dRank <= 5 && sRank > 15) mode = 'dense_dominant_lex_miss';
+        else if (sRank <= 5 && dRank > 15) mode = 'lexical_span_dominant_dense_miss';
+        return {
+            resolved_top1: false,
+            resolved_top5: false,
+            packed_recall: Number(packedRecall.toFixed(4)),
+            best_packed_rank: bestPackedRank,
+            best_pool_rank: bestPoolRank,
+            failure_mode: mode
+        };
+    }
+
+    return {
+        resolved_top1: false,
+        resolved_top5: false,
+        packed_recall: Number(packedRecall.toFixed(4)),
+        best_packed_rank: null,
+        best_pool_rank: null,
+        failure_mode: 'out_of_pool_miss'
+    };
+}
+
+/**
+ * Aggregates per-query MemRSI diagnostic traces into failure-mode counts and shares.
+ *
+ * @param {Array<ReturnType<typeof diagnoseRetrievalFailureTrace>>} [diagnostics=[]]
+ * @returns {{ total_queries: number, failure_counts: Record<string, number>, dominant_failure_mode: string|null }}
+ */
+export function summarizeMemRsiFailureCohort(diagnostics = []) {
+    const counts = Object.create(null);
+    let total = 0;
+    for (const d of Array.isArray(diagnostics) ? diagnostics : []) {
+        if (!d || typeof d.failure_mode !== 'string') continue;
+        total += 1;
+        counts[d.failure_mode] = (counts[d.failure_mode] || 0) + 1;
+    }
+    let dominant = null;
+    let dominantCount = 0;
+    for (const [mode, cnt] of Object.entries(counts)) {
+        if (mode === 'hit_top1_complete' || mode === 'no_gold_required') continue;
+        if (cnt > dominantCount) {
+            dominantCount = cnt;
+            dominant = mode;
+        }
+    }
+    return {
+        total_queries: total,
+        failure_counts: counts,
+        dominant_failure_mode: dominant
+    };
+}
+
+/**
+ * Evaluates MemRSI's keep-if-better gate (`arXiv:2611.36706`): accepts a candidate harness
+ * revision ONLY when composite retrieval utility (`0.40 * hit_at_1_pct + 0.35 * mrr_pct + 0.25 * packed_recall_pct`)
+ * strictly improves by at least `minUtilityGainPct` without increasing false abstentions or degrading `hit_at_5_pct`
+ * beyond `maxHit5DropPct`.
+ *
+ * @param {{ hit_at_1_pct: number, hit_at_5_pct: number, mrr_pct: number, packed_recall_pct: number, abstention_rate_pct?: number }} baseline
+ * @param {{ hit_at_1_pct: number, hit_at_5_pct: number, mrr_pct: number, packed_recall_pct: number, abstention_rate_pct?: number }} candidate
+ * @param {{ minUtilityGainPct?: number, maxHit5DropPct?: number }} [options={}]
+ * @returns {{ keep: boolean, utility_baseline: number, utility_candidate: number, utility_delta: number, reason: string }}
+ */
+export function evaluateMemRsiKeepGate(baseline, candidate, options = {}) {
+    const minGain = clampFiniteNumber(options?.minUtilityGainPct, 0.05, 0.0, 5.0);
+    const maxHit5Drop = clampFiniteNumber(options?.maxHit5DropPct, 0.15, 0.0, 2.0);
+    const scoreUtility = (m) => (
+        0.40 * parseFiniteNum(m?.hit_at_1_pct, 0) +
+        0.35 * parseFiniteNum(m?.mrr_pct, 0) +
+        0.25 * parseFiniteNum(m?.packed_recall_pct, 0)
+    );
+
+    const uBase = scoreUtility(baseline);
+    const uCand = scoreUtility(candidate);
+    const uDelta = uCand - uBase;
+    const baseAbst = parseFiniteNum(baseline?.abstention_rate_pct, 0);
+    const candAbst = parseFiniteNum(candidate?.abstention_rate_pct, 0);
+    const hit5Delta = parseFiniteNum(candidate?.hit_at_5_pct, 0) - parseFiniteNum(baseline?.hit_at_5_pct, 0);
+
+    if (candAbst > baseAbst + 1e-6) {
+        return {
+            keep: false,
+            utility_baseline: Number(uBase.toFixed(4)),
+            utility_candidate: Number(uCand.toFixed(4)),
+            utility_delta: Number(uDelta.toFixed(4)),
+            reason: `REJECTED_ABSTENTION_REGRESSION (+${(candAbst - baseAbst).toFixed(2)} pp)`
+        };
+    }
+    if (hit5Delta < -maxHit5Drop) {
+        return {
+            keep: false,
+            utility_baseline: Number(uBase.toFixed(4)),
+            utility_candidate: Number(uCand.toFixed(4)),
+            utility_delta: Number(uDelta.toFixed(4)),
+            reason: `REJECTED_HIT5_DROP (${hit5Delta.toFixed(2)} pp)`
+        };
+    }
+    if (uDelta + 1e-9 < minGain) {
+        return {
+            keep: false,
+            utility_baseline: Number(uBase.toFixed(4)),
+            utility_candidate: Number(uCand.toFixed(4)),
+            utility_delta: Number(uDelta.toFixed(4)),
+            reason: `REJECTED_MARGINAL_OR_NEGATIVE_UTILITY (${uDelta >= 0 ? '+' : ''}${uDelta.toFixed(4)} < +${minGain.toFixed(4)})`
+        };
+    }
+
+    return {
+        keep: true,
+        utility_baseline: Number(uBase.toFixed(4)),
+        utility_candidate: Number(uCand.toFixed(4)),
+        utility_delta: Number(uDelta.toFixed(4)),
+        reason: `KEPT_UTILITY_IMPROVED (+${uDelta.toFixed(4)} pts)`
     };
 }
