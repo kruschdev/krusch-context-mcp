@@ -466,4 +466,161 @@ test('Zero-LLM Git & Co-Change Alignment Guards (INV-ALIGN-BLAME-01 / STALE-02 /
         });
         assert.equal(silencedGitNudge.content[0].text, 'NO_NUDGES_REQUIRED');
     });
+
+    await t.test('Wave 2C regressions: HEAD old-hunk blame, blame failure no-fake, SHA prefix, stateful hunks, glob bounds, path safety & stale-code timeout', async () => {
+        const {
+            findBlamedDiffMemories,
+            scanSupersededStaleCode,
+            normalizeRepoRelativePath
+        } = await import('../src/git-alignment-guard.js');
+        const { getProjectDb } = await import('../src/sqlite-engine.js');
+
+        // 1. S3A-02: findBlamedDiffMemories passes 'HEAD' when blaming unified diff old-hunk coordinates
+        const seenGitArgs = [];
+        const db = await getProjectDb(projName);
+        findBlamedDiffMemories(
+            [
+                'diff --git a/src/error-status.js b/src/error-status.js',
+                '--- a/src/error-status.js',
+                '+++ b/src/error-status.js',
+                '@@ -2,2 +2,2 @@',
+                '-  if (typeof code !== "number") return 500;',
+                '+  if (!Number.isFinite(code)) return 500;'
+            ].join('\n'),
+            {
+                targetProject: projName,
+                projectDb: db,
+                runGit: (args) => {
+                    seenGitArgs.push(args);
+                    return '';
+                }
+            }
+        );
+        assert.ok(seenGitArgs.length === 1, 'Expected single git blame invocation');
+        assert.ok(seenGitArgs[0].includes('HEAD'), `Expected 'HEAD' revision in diff old-hunk blame args: ${JSON.stringify(seenGitArgs[0])}`);
+
+        // 2. S3A-25: When git blame throws, static provenance line overlap must NOT emit fake blameMatched: true
+        const overlapMem = await addMemory({
+            project: projName,
+            category: 'invariant',
+            content: 'Keep error status guard on lines 1-4.',
+            provenance: { file: 'src/error-status.js', start_line: 1, end_line: 4 },
+            force: true
+        });
+        const blameThrowRes = findBlamedDiffMemories(
+            [
+                'diff --git a/src/error-status.js b/src/error-status.js',
+                '--- a/src/error-status.js',
+                '+++ b/src/error-status.js',
+                '@@ -2,2 +2,2 @@',
+                '-  if (typeof code !== "number") return 500;',
+                '+  if (!Number.isFinite(code)) return 500;'
+            ].join('\n'),
+            {
+                targetProject: projName,
+                projectDb: db,
+                runGit: () => {
+                    throw new Error('fatal: bad revision or out of range');
+                }
+            }
+        );
+        assert.deepEqual(blameThrowRes, [], 'Failed git blame must never emit fake blameMatched citations');
+        assert.ok(overlapMem.id);
+
+        // 3. S3A-24: Conflicting longer SHA sharing a 7-char prefix must NOT match
+        const prefix7 = commit1Sha.slice(0, 7);
+        const wrongTail = commit1Sha[7] === 'a' ? 'b' : 'a';
+        const conflictingLongSha = `${prefix7}${wrongTail}${'0'.repeat(32)}`;
+        await addMemory({
+            project: projName,
+            category: 'decision',
+            content: `Unrelated commit reference ${conflictingLongSha} sharing only 7-char prefix.`,
+            force: true
+        });
+        const conflictBlameRes = findBlamedDiffMemories(
+            [
+                'diff --git a/src/error-status.js b/src/error-status.js',
+                '--- a/src/error-status.js',
+                '+++ b/src/error-status.js',
+                '@@ -2,2 +2,2 @@',
+                '-  if (typeof code !== "number") return 500;',
+                '+  if (!Number.isFinite(code)) return 500;'
+            ].join('\n'),
+            {
+                targetProject: projName,
+                projectDb: db,
+                runGit: () => `${commit1Sha} 2 2 1\nsummary fix: real commit\n`
+            }
+        );
+        assert.equal(
+            conflictBlameRes.some((m) => m.content.includes(conflictingLongSha)),
+            false,
+            'Conflicting longer SHA sharing 7-char prefix must not match'
+        );
+
+        // 4. S3A-09: Stateful parseDiffOldHunks ignores body lines starting with `--- `
+        const bodyDashDiff = [
+            'diff --git a/scripts/schema.sql b/scripts/schema.sql',
+            '--- a/scripts/schema.sql',
+            '+++ b/scripts/schema.sql',
+            '@@ -1,3 +1,2 @@',
+            ' SELECT 1;',
+            '--- removed SQL comment',
+            ' SELECT 2;',
+            '@@ -10,2 +9,2 @@',
+            '-SELECT 10;',
+            '+SELECT 11;'
+        ].join('\n');
+        const parsedHunks = parseDiffOldHunks(bodyDashDiff);
+        assert.deepEqual(parsedHunks.get('scripts/schema.sql'), [[1, 3], [10, 11]]);
+
+        // 5. S3A-10: compileSafeCoChangeGlob rejects excessive wildcards and lengths
+        assert.equal(compileSafeCoChangeGlob('*/'.repeat(12) + 'a.js').valid, false);
+        assert.equal(compileSafeCoChangeGlob('a'.repeat(300)).valid, false);
+
+        // 6. S3A-22 & S3A-23: normalizeRepoRelativePath rejects control chars and preserves a/ when stripDiffPrefix is false
+        assert.equal(normalizeRepoRelativePath('a/util.js'), 'a/util.js');
+        assert.equal(normalizeRepoRelativePath('a/util.js', { stripDiffPrefix: true }), 'util.js');
+        assert.equal(normalizeRepoRelativePath('src/bad\nfile.js'), null);
+        assert.equal(normalizeRepoRelativePath('src/bad\tfile.js'), null);
+
+        // 7. S3A-04 & S3A-28: scanSupersededStaleCode sets budgetExceeded on timeout and passes --root to diff-tree
+        const staleOld = await addMemory({
+            project: projName,
+            category: 'decision',
+            content: 'Legacy unanchored root decision.',
+            provenance: { commit: oldPoolCommitSha },
+            force: true
+        });
+        await supersedeMemory({
+            project: projName,
+            id: staleOld.id,
+            category: 'decision',
+            content: 'Replaced root decision.'
+        });
+        const timeoutRes = scanSupersededStaleCode({
+            targetProject: projName,
+            projectDb: db,
+            runGit: () => {
+                const err = new Error('git timed out');
+                err.code = 'ETIMEDOUT';
+                throw err;
+            }
+        });
+        assert.equal(timeoutRes.budgetExceeded, true);
+
+        const staleArgs = [];
+        scanSupersededStaleCode({
+            targetProject: projName,
+            projectDb: db,
+            runGit: (args) => {
+                staleArgs.push(args);
+                return '';
+            }
+        });
+        assert.ok(
+            staleArgs.some((a) => a[0] === 'diff-tree' && a.includes('--root')),
+            `Expected diff-tree --root call, got: ${JSON.stringify(staleArgs)}`
+        );
+    });
 });

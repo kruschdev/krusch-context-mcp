@@ -122,6 +122,77 @@ test('MobileMem Memory Invalidation & Superseding Engine', async (t) => {
         );
     });
 
+    await t.test('6. Wave 2B Regressions: Terminal-state guards, idempotent invalidation, [INVALIDATED] badge & zero 0.5 floor', async () => {
+        const db = await getProjectDb(testProject);
+        const countBefore = db.prepare(`SELECT count(*) AS c FROM ide_agent_memory`).get().c;
+
+        // S2B-01: Cannot supersede already-SUPERSEDED or INVALIDATED records
+        await assert.rejects(
+            () => supersedeMemory({
+                id: initialId,
+                content: 'Fork attempt on SUPERSEDED record',
+                project: testProject,
+                _embedding: mockEmbedding
+            }),
+            /already SUPERSEDED/i
+        );
+        await assert.rejects(
+            () => addMemory({
+                category: 'lesson',
+                content: 'Fork attempt via addMemory on INVALIDATED record',
+                project: testProject,
+                supersedes_id: newId,
+                _embedding: mockEmbedding
+            }),
+            /already INVALIDATED/i
+        );
+        assert.strictEqual(
+            db.prepare(`SELECT count(*) AS c FROM ide_agent_memory`).get().c,
+            countBefore,
+            'Rejected terminal-state supersession must not leave orphaned successor rows'
+        );
+
+        // S2B-02: Cannot invalidate an already-SUPERSEDED record; re-invalidating an INVALIDATED record is idempotent
+        await assert.rejects(
+            () => invalidateMemory({
+                id: initialId,
+                project: testProject,
+                reason: 'Trying to overwrite superseded lineage'
+            }),
+            /already SUPERSEDED/i
+        );
+        const dupInv = await invalidateMemory({
+            id: newId,
+            project: testProject,
+            reason: 'Different second reason'
+        });
+        assert.strictEqual(dupInv.alreadyInvalidated, true);
+        const newRow = db.prepare(`SELECT status, invalidated_reason FROM ide_agent_memory WHERE id = ?`).get(newId);
+        assert.strictEqual(newRow.status, 'INVALIDATED');
+        assert.strictEqual(newRow.invalidated_reason, 'Deprecated by user policy', 'Original invalidated_reason must be preserved');
+
+        // S2B-36: include_superseded=true badges INVALIDATED records clearly
+        const auditSearch = await searchMemory({
+            category: 'lessons',
+            query: keywordMarker,
+            project: testProject,
+            limit: 10,
+            include_superseded: true,
+            _embedding: mockEmbedding
+        });
+        assert.ok(auditSearch.content[0].text.includes('[INVALIDATED]'), 'INVALIDATED records must be badged in audit search');
+        assert.ok(auditSearch.content[0].text.includes('[SUPERSEDED]'), 'SUPERSEDED records must be badged in audit search');
+
+        // S2B-35: No artificial 0.5 floor — zero lexical/semantic match returns 0 results
+        const noMatchRes = await searchMemory({
+            query: `zzznomatchtoken_${runId}`,
+            project: testProject,
+            limit: 5,
+            _embedding: null
+        });
+        assert.ok(noMatchRes.content[0].text.includes('(0 results)'), `Expected 0 results without 0.5 floor, got: ${noMatchRes.content[0].text}`);
+    });
+
     t.after(async () => {
         closeAllDatabases();
         try {

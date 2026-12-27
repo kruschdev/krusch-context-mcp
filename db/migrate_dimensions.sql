@@ -3,17 +3,33 @@
 -- ==============================================================================
 --
 -- This script migrates memory and nugget vector column dimensions between
--- 1024-d (default: bge-large) and 1536-d or arbitrary sizes in PostgreSQL.
+-- 1024-d (default: snowflake-arctic-embed2 / bge-large) and 1536-d or arbitrary sizes in PostgreSQL.
 --
 -- Usage:
---   psql "$DATABASE_URL" -v target_dim=1536 -f db/migrate_dimensions.sql
+--   psql "$DATABASE_URL" -v target_dim=1024 -v confirm_wipe=YES -f db/migrate_dimensions.sql
+--
+-- WARNING: pgvector requires clearing existing embeddings (SET embedding = NULL)
+-- before altering vector column dimensions.
 -- ==============================================================================
 
 \set ON_ERROR_STOP on
 
 \if :{?target_dim}
 \else
-  \set target_dim 1536
+  \set target_dim 1024
+\endif
+
+\if :{?confirm_wipe}
+\else
+  \set confirm_wipe ''
+\endif
+
+SELECT (:'confirm_wipe' = 'YES') AS wipe_confirmed \gset
+\if :wipe_confirmed
+\else
+  \echo 'WARNING: This migration sets ALL embeddings in ide_agent_memory and ide_agent_nuggets to NULL before resizing to vector(' :target_dim ').'
+  \echo 'Aborted safely. Re-run with -v confirm_wipe=YES to confirm.'
+  \quit 1
 \endif
 
 \echo 'Migrating memory vector columns to dimension :' target_dim '...'

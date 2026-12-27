@@ -180,42 +180,95 @@ export function cosineSimilarity(vecA, vecB) {
  * Detects near-duplicate memories in SQLite or Postgres.
  * Returns match object if similarity >= threshold, null otherwise.
  */
-export async function checkNearDuplicateMemory({ project, category, embedding, threshold = 0.85 }) {
+export async function checkNearDuplicateMemory({ project, category, embedding, threshold = 0.85, _pool = pool }) {
     if (!embedding || (!Array.isArray(embedding) && !ArrayBuffer.isView(embedding))) return null;
+    if (embedding.length === 0) return null;
+
+    const vecArray = Array.from(embedding);
+    if (!vecArray.every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
 
     const mode = getStorageMode();
+    let pgSucceeded = false;
+
     if (mode === 'postgres') {
         try {
-            const client = await pool.connect();
+            const client = await _pool.connect();
             try {
+                const params = [`[${vecArray.join(',')}]`];
+                const clauses = [`status = 'ACTIVE'`, `embedding IS NOT NULL`];
+                if (project) {
+                    params.push(project);
+                    clauses.push(`project = $${params.length}`);
+                } else {
+                    clauses.push(`project IS NULL`);
+                }
+                if (category) {
+                    params.push(category);
+                    clauses.push(`category = $${params.length}`);
+                }
+
                 const res = await client.query(`
                     SELECT id, content, category, 1 - (embedding <=> $1::vector) as similarity
                     FROM ide_agent_memory
-                    WHERE (project = $2 OR project IS NULL)
-                      AND status = 'ACTIVE'
+                    WHERE ${clauses.join(' AND ')}
                     ORDER BY embedding <=> $1::vector ASC
                     LIMIT 1
-                `, [`[${embedding.join(',')}]`, project || null]);
+                `, params);
 
-                if (res.rows.length > 0 && res.rows[0].similarity >= threshold) {
-                    return res.rows[0];
+                pgSucceeded = true;
+
+                if (res.rows.length > 0 && Number(res.rows[0].similarity) >= threshold) {
+                    const pgHit = res.rows[0];
+                    const localDb = await getProjectDb(project);
+                    if (localDb) {
+                        const localRow = localDb.prepare(`
+                            SELECT id, content, category
+                            FROM ide_agent_memory
+                            WHERE pg_id = ?
+                            LIMIT 1
+                        `).get(pgHit.id);
+                        if (localRow) {
+                            return {
+                                id: localRow.id,
+                                pg_id: pgHit.id,
+                                content: localRow.content ?? pgHit.content,
+                                category: localRow.category ?? pgHit.category,
+                                similarity: Number(pgHit.similarity)
+                            };
+                        }
+                    }
+                    // Do not emit an unmapped global pg_id as a local SQLite target_id (C2-02)
+                    return null;
                 }
             } finally {
                 client.release();
             }
         } catch (e) {
-            // Postgres failed or unconfigured, fall back to SQLite
+            // Postgres failed or unconfigured, fall back to full SQLite scan
+            pgSucceeded = false;
         }
     }
 
-    // SQLite in-memory cosine comparison with zero-parse Float32Array blobs / cached vectors
+    // SQLite in-memory cosine comparison with zero-parse Float32Array blobs / cached vectors.
+    // On a clean PG miss (pgSucceeded === true), restrict to unsynced local rows (pg_id IS NULL).
     const db = await getProjectDb(project);
     if (!db) return null;
+
+    const sqlClauses = [`status = 'ACTIVE'`];
+    const sqlParams = [];
+    if (pgSucceeded) {
+        sqlClauses.push(`pg_id IS NULL`);
+    }
+    if (category) {
+        sqlClauses.push(`category = ?`);
+        sqlParams.push(category);
+    }
+
     const rows = db.prepare(`
         SELECT id, content, category, embedding, embedding_blob
         FROM ide_agent_memory
-        WHERE status = 'ACTIVE'
-    `).all();
+        WHERE ${sqlClauses.join(' AND ')}
+    `).all(...sqlParams);
 
     let bestMatch = null;
     let maxSim = 0;

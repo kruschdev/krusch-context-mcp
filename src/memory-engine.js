@@ -23,10 +23,64 @@ import { generateTagsFromLLM, extractHeuristicTags } from './llm-tags.js';
 import { detectCurrentProject, getWorktreeStatus } from './project-helper.js';
 import { ensureEpisodeRollups } from './episode-rollup.js';
 import { scanSupersededStaleCode } from './git-alignment-guard.js';
+import { sliceUtf16Safe } from './text-utils.js';
 
-export const CLOSED_CATEGORIES = new Set(['decision', 'bug', 'invariant', 'lesson', 'blocker']);
+function createReadOnlySet(values) {
+    const s = new Set(values);
+    const immutableErr = () => {
+        throw new TypeError('CLOSED_CATEGORIES is immutable');
+    };
+    Object.defineProperties(s, {
+        add: { value: immutableErr, writable: false, enumerable: false, configurable: false },
+        delete: { value: immutableErr, writable: false, enumerable: false, configurable: false },
+        clear: { value: immutableErr, writable: false, enumerable: false, configurable: false }
+    });
+    return Object.freeze(s);
+}
+
+export const CLOSED_CATEGORIES = createReadOnlySet(['decision', 'bug', 'invariant', 'lesson', 'blocker']);
 const DECAY_RATE = 0.01;
 const AUTO_TAG = true;
+
+function clampLimit(limit, defaultVal, min = 1, max = 500) {
+    if (limit === undefined || limit === null || limit === '') return defaultVal;
+    const n = Number(limit);
+    if (!Number.isFinite(n)) return defaultVal;
+    return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
+function normalizeQuoteSpan(text) {
+    return String(text || '').replace(/\r\n?/g, '\n').trim();
+}
+
+function findClosestQuotePos(normalizedFileText, normalizedQuote, preferredStartLine = null) {
+    if (!normalizedQuote) return -1;
+    const firstPos = normalizedFileText.indexOf(normalizedQuote);
+    if (firstPos === -1) return -1;
+    const targetLine = Number(preferredStartLine);
+    if (!Number.isFinite(targetLine) || targetLine <= 0) {
+        return firstPos;
+    }
+    let bestPos = firstPos;
+    let bestDist = Infinity;
+    let pos = firstPos;
+    let curLine = 1;
+    let lastIdx = 0;
+    while (pos !== -1) {
+        for (let i = lastIdx; i < pos; i++) {
+            if (normalizedFileText.charCodeAt(i) === 10) curLine++;
+        }
+        lastIdx = pos;
+        const dist = Math.abs(curLine - targetLine);
+        if (dist < bestDist) {
+            bestDist = dist;
+            bestPos = pos;
+            if (dist === 0) break;
+        }
+        pos = normalizedFileText.indexOf(normalizedQuote, pos + 1);
+    }
+    return bestPos;
+}
 
 const SECRET_PATTERNS = [
     { label: 'OpenRouter API Key', regex: /\bsk-or-v1-[A-Za-z0-9_-]{20,}\b/ },
@@ -56,6 +110,7 @@ const RELOC_IGNORED_DIRS = new Set([
 
 const MAX_RELOC_SCAN_FILES = 250;
 const MAX_RELOC_FILE_BYTES = 512 * 1024;
+const MAX_RELOC_WALKS_PER_CALL = 8;
 
 /**
  * Triggers fire-and-forget PostgreSQL/HydraDB mirror sync after local SQLite commit,
@@ -114,7 +169,17 @@ export function computeNormalizedSpanHash(text) {
  */
 const anchoredFileCache = new Map();
 const MAX_ANCHORED_FILE_CACHE = 300;
+const MAX_ANCHORED_FILE_CACHE_BYTES = 32 * 1024 * 1024;
+let anchoredFileCacheBytes = 0;
 let _anchoredCacheLock = Promise.resolve();
+
+function deleteAnchoredCacheEntry(key) {
+    const prev = anchoredFileCache.get(key);
+    if (prev) {
+        anchoredFileCacheBytes = Math.max(0, anchoredFileCacheBytes - (prev.byteLength || 0));
+        anchoredFileCache.delete(key);
+    }
+}
 
 export async function withAnchoredCacheLock(fn) {
     const next = _anchoredCacheLock.then(fn, fn);
@@ -125,24 +190,50 @@ export async function withAnchoredCacheLock(fn) {
 }
 
 /**
- * Reads an anchored file and computes its normalized SHA-256 hash with (mtimeMs, size) memoization.
+ * Reads an anchored file and computes its normalized SHA-256 hash with (mtimeMs, ctimeMs, ino, size) memoization
+ * and a 32 MiB total byte cap.
  */
 export function readAnchoredFileCached(absPath, { fsImpl = fs, throwOnError = false } = {}) {
     try {
         const st = fsImpl.statSync(absPath);
         if (!st.isFile() || st.size > 5 * 1024 * 1024) return null;
         const cached = anchoredFileCache.get(absPath);
-        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        if (
+            cached &&
+            cached.mtimeMs === st.mtimeMs &&
+            cached.ctimeMs === st.ctimeMs &&
+            cached.ino === st.ino &&
+            cached.size === st.size
+        ) {
             return cached;
         }
         const fileText = fsImpl.readFileSync(absPath, 'utf8');
         const currentHash = computeNormalizedSpanHash(fileText);
-        const entry = Object.freeze({ mtimeMs: st.mtimeMs, size: st.size, fileText, currentHash });
-        if (anchoredFileCache.size >= MAX_ANCHORED_FILE_CACHE) {
-            const oldestKey = anchoredFileCache.keys().next().value;
-            anchoredFileCache.delete(oldestKey);
+        const byteLength = Buffer.byteLength(fileText, 'utf8');
+        const entry = Object.freeze({
+            mtimeMs: st.mtimeMs,
+            ctimeMs: st.ctimeMs,
+            ino: st.ino,
+            size: st.size,
+            byteLength,
+            fileText,
+            currentHash
+        });
+        if (anchoredFileCache.has(absPath)) {
+            deleteAnchoredCacheEntry(absPath);
         }
-        anchoredFileCache.set(absPath, entry);
+        while (
+            anchoredFileCache.size > 0 &&
+            (anchoredFileCache.size >= MAX_ANCHORED_FILE_CACHE ||
+                anchoredFileCacheBytes + byteLength > MAX_ANCHORED_FILE_CACHE_BYTES)
+        ) {
+            const oldestKey = anchoredFileCache.keys().next().value;
+            deleteAnchoredCacheEntry(oldestKey);
+        }
+        if (byteLength <= MAX_ANCHORED_FILE_CACHE_BYTES) {
+            anchoredFileCache.set(absPath, entry);
+            anchoredFileCacheBytes += byteLength;
+        }
         return entry;
     } catch (err) {
         console.error(JSON.stringify({
@@ -163,7 +254,8 @@ export async function readAnchoredFileCachedAsync(absPath, options = {}) {
 }
 
 /**
- * Safely resolves a provenance file path within a project workspace root (strict path-traversal & symlink guard).
+ * Safely resolves a provenance file path strictly within targetProject's workspace root
+ * (strict path-traversal, cross-project, sensitive-file & symlink guard — INV-12 / C2-01).
  */
 export function resolveAnchoredFilePath(fileRef, targetProject) {
     if (!fileRef || typeof fileRef !== 'string') return null;
@@ -172,73 +264,105 @@ export function resolveAnchoredFilePath(fileRef, targetProject) {
     if (isSensitiveAnchorFile(cleaned)) return null;
 
     const projectRoot = resolveProjectPath(targetProject);
-    const candidateRoots = [projectRoot, process.cwd()];
-    for (const baseRoot of [projectRoot, process.cwd()]) {
-        if (baseRoot && path.basename(path.dirname(baseRoot)) === 'projects') {
-            candidateRoots.push(path.resolve(baseRoot, '../..'));
+    if (!projectRoot) return null;
+
+    const resolvedRoot = path.resolve(projectRoot);
+    let realRoot = resolvedRoot;
+    try {
+        if (fs.existsSync(resolvedRoot)) {
+            realRoot = fs.realpathSync(resolvedRoot);
         }
+    } catch (err) {
+        console.error(JSON.stringify({
+            module: 'memory-engine',
+            operation: 'resolveAnchorRoot',
+            target: resolvedRoot,
+            error: err.message
+        }));
+        return null;
     }
 
-    for (const rootDir of candidateRoots) {
-        if (!rootDir) continue;
-        const resolvedRoot = path.resolve(rootDir);
-        let realRoot = resolvedRoot;
-        try {
-            if (fs.existsSync(resolvedRoot)) {
-                realRoot = fs.realpathSync(resolvedRoot);
-            }
-        } catch (err) {
-            console.error(JSON.stringify({
-                module: 'memory-engine',
-                operation: 'resolveAnchorRoot',
-                target: resolvedRoot,
-                error: err.message
-            }));
-            continue;
-        }
-        const candidates = path.isAbsolute(cleaned)
-            ? [path.resolve(cleaned), path.resolve(resolvedRoot, cleaned.replace(/^[/\\]+/, ''))]
-            : [path.resolve(resolvedRoot, cleaned)];
-
-        for (const resolvedTarget of candidates) {
-            if (isSensitiveAnchorFile(resolvedTarget)) continue;
-            const rel = path.relative(resolvedRoot, resolvedTarget);
-            if (!rel.startsWith('..') && !path.isAbsolute(rel) && rel !== '') {
-                if (fs.existsSync(resolvedTarget)) {
-                    try {
-                        const realTarget = fs.realpathSync(resolvedTarget);
-                        if (isSensitiveAnchorFile(realTarget)) continue;
-                        const realRel = path.relative(realRoot, realTarget);
-                        if (realRel.startsWith('..') || path.isAbsolute(realRel) || realRel === '') {
-                            continue;
-                        }
-                        const st = fs.statSync(realTarget);
-                        if (st.isFile() && st.size <= 5 * 1024 * 1024) {
-                            return realTarget;
-                        }
-                    } catch (err) {
-                        console.error(JSON.stringify({
-                            module: 'memory-engine',
-                            operation: 'resolveAnchorTarget',
-                            target: resolvedTarget,
-                            error: err.message,
-                            stack: err.stack
-                        }));
-                    }
-                }
-            }
-        }
-    }
-    // Return expected path inside projectRoot ONLY if the target does not exist on disk (for missing-file drift check)
-    if (path.isAbsolute(cleaned)) {
-        const relAbs = path.relative(projectRoot, path.resolve(cleaned));
-        if (relAbs.startsWith('..') || path.isAbsolute(relAbs) || relAbs === '') {
+    // Only strip a leading `projects/<targetProject>/` prefix when it explicitly matches targetProject's own dir.
+    const normProjNames = new Set(
+        [path.basename(resolvedRoot), path.basename(realRoot), targetProject ? String(targetProject).trim() : '']
+            .filter(Boolean)
+            .map((n) => n.toLowerCase())
+    );
+    let relativeCandidate = cleaned.replace(/\\/g, '/');
+    const projPrefixMatch = relativeCandidate.match(/^(?:\.\/|\/)?projects\/([^/]+)\/(.*)$/i);
+    let strippedMatchingPrefix = false;
+    if (projPrefixMatch) {
+        if (normProjNames.has(projPrefixMatch[1].toLowerCase())) {
+            relativeCandidate = projPrefixMatch[2];
+            strippedMatchingPrefix = true;
+        } else {
             return null;
         }
     }
-    const defaultTarget = path.resolve(projectRoot, cleaned.replace(/^[/\\]+/, ''));
+    if (!relativeCandidate || relativeCandidate.includes('\0') || relativeCandidate.includes('..')) {
+        return null;
+    }
+    if (isSensitiveAnchorFile(relativeCandidate)) return null;
+
+    const candidates = [];
+    if (path.isAbsolute(cleaned) && !strippedMatchingPrefix) {
+        candidates.push(path.resolve(cleaned));
+    } else {
+        candidates.push(path.resolve(realRoot, relativeCandidate));
+        if (resolvedRoot !== realRoot) {
+            candidates.push(path.resolve(resolvedRoot, relativeCandidate));
+        }
+    }
+
+    for (const resolvedTarget of candidates) {
+        if (isSensitiveAnchorFile(resolvedTarget)) continue;
+        const relResolved = path.relative(resolvedRoot, resolvedTarget);
+        const relReal = path.relative(realRoot, resolvedTarget);
+        const inResolved = !relResolved.startsWith('..') && !path.isAbsolute(relResolved) && relResolved !== '';
+        const inReal = !relReal.startsWith('..') && !path.isAbsolute(relReal) && relReal !== '';
+        if (!inResolved && !inReal) continue;
+
+        if (fs.existsSync(resolvedTarget)) {
+            try {
+                const realTarget = fs.realpathSync(resolvedTarget);
+                if (isSensitiveAnchorFile(realTarget)) continue;
+                const realRel = path.relative(realRoot, realTarget);
+                if (realRel.startsWith('..') || path.isAbsolute(realRel) || realRel === '') {
+                    continue;
+                }
+                const st = fs.statSync(realTarget);
+                if (st.isFile() && st.size <= 5 * 1024 * 1024) {
+                    return realTarget;
+                }
+            } catch (err) {
+                console.error(JSON.stringify({
+                    module: 'memory-engine',
+                    operation: 'resolveAnchorTarget',
+                    target: resolvedTarget,
+                    error: err.message,
+                    stack: err.stack
+                }));
+            }
+        }
+    }
+
+    // Return expected path inside realRoot ONLY if the target does not exist on disk (for missing-file drift check)
+    if (path.isAbsolute(cleaned) && !strippedMatchingPrefix) {
+        const absResolved = path.resolve(cleaned);
+        const relAbsReal = path.relative(realRoot, absResolved);
+        const relAbsResolved = path.relative(resolvedRoot, absResolved);
+        const inReal = !relAbsReal.startsWith('..') && !path.isAbsolute(relAbsReal) && relAbsReal !== '';
+        const inResolved = !relAbsResolved.startsWith('..') && !path.isAbsolute(relAbsResolved) && relAbsResolved !== '';
+        if (!inReal && !inResolved) {
+            return null;
+        }
+    }
+
+    const defaultTarget = path.isAbsolute(cleaned) && !strippedMatchingPrefix
+        ? path.resolve(cleaned)
+        : path.resolve(realRoot, relativeCandidate.replace(/^[/\\]+/, ''));
     if (isSensitiveAnchorFile(defaultTarget)) return null;
-    const relDefault = path.relative(projectRoot, defaultTarget);
+    const relDefault = path.relative(realRoot, defaultTarget);
     if (!relDefault.startsWith('..') && !path.isAbsolute(relDefault) && relDefault !== '') {
         try {
             // If the path or symlink exists on disk here, it failed validation above -> reject!
@@ -307,39 +431,64 @@ export function anchorProvenanceToFile(provenance, targetProject) {
 
     if (!base.file) return base;
 
-    const absPath = resolveAnchoredFilePath(base.file, targetProject);
-    if (absPath) {
-        const cachedFile = readAnchoredFileCached(absPath);
-        if (cachedFile) {
-            const { fileText, currentHash } = cachedFile;
-            const normalizedFileText = fileText.replace(/\r\n/g, '\n');
-            if (!base.anchor_hash) {
-                base.anchor_hash = currentHash;
-            }
-            if (base.quoted_sentence && typeof base.quoted_sentence === 'string') {
-                const normalizedQuote = base.quoted_sentence.replace(/\r\n/g, '\n');
-                const pos = normalizedFileText.indexOf(normalizedQuote);
-                if (pos !== -1) {
-                    base.char_start = pos;
-                    base.char_end = pos + normalizedQuote.length;
-                    const { startLine, endLine } = getSpanLineRange(normalizedFileText, base.char_start, base.char_end);
-                    base.start_line = startLine;
-                    base.end_line = endLine;
-                    base.is_drifted = false;
-                    base.drift_reason = null;
-                } else {
-                    base.is_drifted = true;
-                    base.drift_reason = 'quoted_span_not_found';
-                }
-            }
-            if (!base.citation) {
-                const lineSuffix = base.start_line
-                    ? `#L${base.start_line}${base.end_line && base.end_line !== base.start_line ? `-L${base.end_line}` : ''}`
-                    : '';
-                const locSuffix = base.locator ? ` [${base.locator}]` : '';
-                base.citation = `${base.file}${lineSuffix}${locSuffix}`;
-            }
+    if (typeof base.file !== 'string') {
+        throw new McpError(ErrorCode.InvalidParams, 'Invalid provenance.file: expected string path.');
+    }
+    const cleanedFile = base.file.trim();
+    if (!cleanedFile || cleanedFile.includes('\0') || cleanedFile.includes('..')) {
+        throw new McpError(
+            ErrorCode.InvalidParams,
+            'Invalid provenance.file: path traversal or null byte rejected.'
+        );
+    }
+    if (isSensitiveAnchorFile(cleanedFile)) {
+        throw new McpError(
+            ErrorCode.InvalidParams,
+            'Invalid provenance.file: sensitive credential or key file rejected.'
+        );
+    }
+
+    const absPath = resolveAnchoredFilePath(cleanedFile, targetProject);
+    if (!absPath) {
+        base.is_drifted = true;
+        base.drift_reason = 'file_missing';
+        return base;
+    }
+
+    const cachedFile = readAnchoredFileCached(absPath);
+    if (!cachedFile) {
+        base.is_drifted = true;
+        base.drift_reason = 'file_missing';
+        return base;
+    }
+
+    const { fileText, currentHash } = cachedFile;
+    const normalizedFileText = fileText.replace(/\r\n?/g, '\n');
+    if (!base.anchor_hash) {
+        base.anchor_hash = currentHash;
+    }
+    if (base.quoted_sentence && typeof base.quoted_sentence === 'string') {
+        const normalizedQuote = normalizeQuoteSpan(base.quoted_sentence);
+        const pos = findClosestQuotePos(normalizedFileText, normalizedQuote, provenance?.start_line);
+        if (pos !== -1) {
+            base.char_start = pos;
+            base.char_end = pos + normalizedQuote.length;
+            const { startLine, endLine } = getSpanLineRange(normalizedFileText, base.char_start, base.char_end);
+            base.start_line = startLine;
+            base.end_line = endLine;
+            base.is_drifted = false;
+            base.drift_reason = null;
+        } else {
+            base.is_drifted = true;
+            base.drift_reason = 'quoted_span_not_found';
         }
+    }
+    if (!base.citation) {
+        const lineSuffix = base.start_line
+            ? `#L${base.start_line}${base.end_line && base.end_line !== base.start_line ? `-L${base.end_line}` : ''}`
+            : '';
+        const locSuffix = base.locator ? ` [${base.locator}]` : '';
+        base.citation = `${base.file}${lineSuffix}${locSuffix}`;
     }
     return base;
 }
@@ -421,7 +570,7 @@ function countSharedDirSegments(dirPartsA, dirPartsB) {
  */
 export function findRelocatedSpanCandidate(quotedSentence, originalFile, targetProject) {
     if (!quotedSentence || typeof quotedSentence !== 'string') return null;
-    const normalizedQuote = quotedSentence.replace(/\r\n?/g, '\n').trim();
+    const normalizedQuote = normalizeQuoteSpan(quotedSentence);
     if (normalizedQuote.replace(/\s+/g, '').length < 10) return null;
 
     const projectRoot = resolveProjectPath(targetProject);
@@ -638,7 +787,7 @@ export function findRelocatedSpanCandidate(quotedSentence, originalFile, targetP
  * - If the file mutated but quoted_sentence still exists verbatim -> Auto-heals offsets & anchor_hash!
  * - If the file is missing or quoted_sentence was mutated/removed -> Flags is_drifted = true (STALE_DRIFT).
  */
-export function evaluateMemorySpanDrift(row, targetProject, db = null) {
+export function evaluateMemorySpanDrift(row, targetProject, db = null, options = {}) {
     if (!row || !row.provenance) {
         return { anchored: false, is_drifted: false, provenance: null };
     }
@@ -653,6 +802,7 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null) {
         return { anchored: false, is_drifted: false, provenance: prov };
     }
 
+    const relocBudget = options?.relocBudget || null;
     const canSearchRelocation =
         Boolean(prov.quoted_sentence && typeof prov.quoted_sentence === 'string') &&
         Boolean(prov.file && typeof prov.file === 'string') &&
@@ -660,11 +810,20 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null) {
         !prov.file.includes('\0') &&
         !isSensitiveAnchorFile(prov.file);
 
+    const resolveMovedCandidate = () => {
+        if (!canSearchRelocation) return null;
+        if (relocBudget) {
+            if (relocBudget.remaining <= 0) {
+                return prov.moved_candidate || null;
+            }
+            relocBudget.remaining -= 1;
+        }
+        return findRelocatedSpanCandidate(prov.quoted_sentence, prov.file, targetProject);
+    };
+
     const absPath = resolveAnchoredFilePath(prov.file, targetProject);
     if (!absPath || !fs.existsSync(absPath)) {
-        const movedCandidate = canSearchRelocation
-            ? findRelocatedSpanCandidate(prov.quoted_sentence, prov.file, targetProject)
-            : null;
+        const movedCandidate = resolveMovedCandidate();
         const driftedProv = {
             ...prov,
             is_drifted: true,
@@ -675,7 +834,7 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null) {
         const nextMovedCit = movedCandidate?.citation || null;
         if (db && row.id && (!prov.is_drifted || prevMovedCit !== nextMovedCit || prov.drift_reason !== 'file_missing')) {
             try {
-                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(JSON.stringify(driftedProv), row.id);
+                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ?`).run(JSON.stringify(driftedProv), row.id);
             } catch (err) {
                 console.error('[memory-engine] Failed to update provenance:', err);
                 throw err;
@@ -696,23 +855,33 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null) {
     }
 
     const { fileText, currentHash } = cachedFile;
+    const hasQuoted = Boolean(prov.quoted_sentence && typeof prov.quoted_sentence === 'string');
+    const normalizedFileText = hasQuoted ? fileText.replace(/\r\n?/g, '\n') : '';
+    const normalizedQuote = hasQuoted ? normalizeQuoteSpan(prov.quoted_sentence) : '';
+
     if (prov.anchor_hash && currentHash === prov.anchor_hash && !prov.is_drifted) {
-        return { anchored: true, is_drifted: false, current_hash: currentHash, provenance: prov };
+        // S2B-14: Detect BOF blank-line shifts even when trimmed file hash is unchanged
+        let spanStillAtRecordedOffset = true;
+        if (hasQuoted && prov.char_start != null && prov.char_end != null) {
+            spanStillAtRecordedOffset = normalizedFileText.slice(prov.char_start, prov.char_end) === normalizedQuote;
+        }
+        if (spanStillAtRecordedOffset) {
+            return { anchored: true, is_drifted: false, current_hash: currentHash, provenance: prov };
+        }
     }
 
-    // File hash changed or needs verification against verbatim quoted_sentence (INV-12)
-    if (prov.quoted_sentence && typeof prov.quoted_sentence === 'string') {
-        const normalizedFileText = fileText.replace(/\r\n/g, '\n');
-        const normalizedQuote = prov.quoted_sentence.replace(/\r\n/g, '\n');
-        const pos = normalizedFileText.indexOf(normalizedQuote);
+    // File hash changed, BOF whitespace shifted, or needs verification against verbatim quoted_sentence (INV-12)
+    if (hasQuoted) {
+        const pos = findClosestQuotePos(normalizedFileText, normalizedQuote, prov.start_line);
         if (pos !== -1) {
             const charStart = pos;
             const charEnd = pos + normalizedQuote.length;
             const { startLine, endLine } = getSpanLineRange(normalizedFileText, charStart, charEnd);
             const lineSuffix = `#L${startLine}${endLine !== startLine ? `-L${endLine}` : ''}`;
             const locSuffix = prov.locator ? ` [${prov.locator}]` : '';
+            const { current_hash: _staleCurrentHash, ...restProv } = prov;
             const healedProv = {
-                ...prov,
+                ...restProv,
                 char_start: charStart,
                 char_end: charEnd,
                 start_line: startLine,
@@ -725,7 +894,7 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null) {
             };
             if (db && row.id) {
                 try {
-                    db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(JSON.stringify(healedProv), row.id);
+                    db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ?`).run(JSON.stringify(healedProv), row.id);
                 } catch (err) {
                     console.error('[memory-engine] Failed to update provenance:', err);
                     throw err;
@@ -734,9 +903,7 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null) {
             return { anchored: true, is_drifted: false, healed: true, current_hash: currentHash, provenance: healedProv };
         } else {
             const reason = prov.drift_reason === 'quoted_span_not_found' ? 'quoted_span_not_found' : 'quoted_span_mutated';
-            const movedCandidate = canSearchRelocation
-                ? findRelocatedSpanCandidate(prov.quoted_sentence, prov.file, targetProject)
-                : null;
+            const movedCandidate = resolveMovedCandidate();
             const driftedProv = {
                 ...prov,
                 current_hash: currentHash,
@@ -746,9 +913,16 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null) {
             };
             const prevMovedCit = prov.moved_candidate?.citation || null;
             const nextMovedCit = movedCandidate?.citation || null;
-            if (db && row.id && (!prov.is_drifted || prevMovedCit !== nextMovedCit)) {
+            if (
+                db &&
+                row.id &&
+                (!prov.is_drifted ||
+                    prevMovedCit !== nextMovedCit ||
+                    prov.drift_reason !== reason ||
+                    prov.current_hash !== currentHash)
+            ) {
                 try {
-                    db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(JSON.stringify(driftedProv), row.id);
+                    db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ?`).run(JSON.stringify(driftedProv), row.id);
                 } catch (err) {
                     console.error('[memory-engine] Failed to update provenance:', err);
                     throw err;
@@ -773,9 +947,15 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null) {
             is_drifted: true,
             drift_reason: 'file_hash_mutated'
         };
-        if (db && row.id && !prov.is_drifted) {
+        if (
+            db &&
+            row.id &&
+            (!prov.is_drifted ||
+                prov.drift_reason !== 'file_hash_mutated' ||
+                prov.current_hash !== currentHash)
+        ) {
             try {
-                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(JSON.stringify(driftedProv), row.id);
+                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ?`).run(JSON.stringify(driftedProv), row.id);
             } catch (err) {
                 console.error('Failed to update memory provenance:', err);
                 throw err;
@@ -785,8 +965,9 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null) {
     }
 
     if (!prov.anchor_hash || prov.is_drifted) {
+        const { current_hash: _staleCurrentHash, ...restProv } = prov;
         const healedProv = {
-            ...prov,
+            ...restProv,
             anchor_hash: prov.anchor_hash || currentHash,
             is_drifted: false,
             drift_reason: null,
@@ -794,7 +975,7 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null) {
         };
         if (db && row.id) {
             try {
-                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(JSON.stringify(healedProv), row.id);
+                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ?`).run(JSON.stringify(healedProv), row.id);
             } catch (err) {
                 console.error('Failed to update memory provenance:', err);
                 throw err;
@@ -872,11 +1053,18 @@ export async function addMemory({
 
     let resolvedCategory = category;
     if (supersedes_id && db) {
-        const targetRow = db.prepare(`SELECT id, category FROM ide_agent_memory WHERE id = ?`).get(supersedes_id);
+        const targetRow = db.prepare(`SELECT id, category, status, superseded_by FROM ide_agent_memory WHERE id = ?`).get(supersedes_id);
         if (!targetRow) {
             throw new McpError(
                 ErrorCode.InvalidParams,
                 `Target memory #${supersedes_id} not found in project '${targetProject}'.`
+            );
+        }
+        const targetStatus = String(targetRow.status || 'ACTIVE').toUpperCase();
+        if (targetStatus !== 'ACTIVE' || targetRow.superseded_by != null) {
+            throw new McpError(
+                ErrorCode.InvalidParams,
+                `Target memory #${supersedes_id} cannot be superseded because it is already ${targetStatus}${targetRow.superseded_by != null ? ` (superseded_by #${targetRow.superseded_by})` : ''}.`
             );
         }
         if (!resolvedCategory) {
@@ -886,8 +1074,8 @@ export async function addMemory({
 
     const normCat = normalizeCategory(resolvedCategory);
     
-    // 1. Compute embedding (gracefully null in Zero-GPU offline mode when no provider is configured/reachable)
-    const embeddingArray = _embedding || await getEmbedding(content);
+    // 1. Compute embedding (gracefully null in Zero-GPU offline mode; honor explicit _embedding: null)
+    const embeddingArray = _embedding !== undefined ? _embedding : await getEmbedding(content);
 
     // 2. Near-duplicate detection (non-blocking: proposes revise with candidate id & similarity, does not reject write)
     let nearDup = null;
@@ -900,7 +1088,7 @@ export async function addMemory({
                 threshold: 0.85
             });
         } else if (db) {
-            nearDup = checkOfflineLexicalDuplicate(db, content, 0.82);
+            nearDup = checkOfflineLexicalDuplicate(db, content, 0.82, normCat);
         }
     }
 
@@ -919,7 +1107,7 @@ export async function addMemory({
     const anchoredProv = anchorProvenanceToFile(provenance, targetProject);
     const provPayload = JSON.stringify(anchoredProv);
 
-    const embeddingStr = embeddingArray ? `[${embeddingArray.join(',')}]` : null;
+    const embeddingStr = embeddingArray ? `[${Array.from(embeddingArray).join(',')}]` : null;
     const embeddingBlob = embeddingArray ? encodeEmbeddingBlob(embeddingArray) : null;
 
     // 5. Insert into SQLite project DB atomically
@@ -935,12 +1123,12 @@ export async function addMemory({
                 const upd = db.prepare(`
                     UPDATE ide_agent_memory
                     SET status = 'SUPERSEDED', superseded_by = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP
-                    WHERE id = ?
+                    WHERE id = ? AND status = 'ACTIVE' AND superseded_by IS NULL
                 `).run(insertedId, supersedes_id);
                 if (upd.changes === 0) {
                     throw new McpError(
                         ErrorCode.InvalidParams,
-                        `Target memory #${supersedes_id} not found in project '${targetProject}'.`
+                        `Target memory #${supersedes_id} is no longer ACTIVE or was already superseded in project '${targetProject}'.`
                     );
                 }
             }
@@ -987,20 +1175,17 @@ export async function addMemory({
 /**
  * Deterministic token-Jaccard near-duplicate detector for Zero-GPU offline writes.
  */
-function checkOfflineLexicalDuplicate(db, content, threshold = 0.82) {
+function checkOfflineLexicalDuplicate(db, content, threshold = 0.82, category = null) {
     const tokenize = (str) => new Set(
         String(str || '').toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length >= 3)
     );
     const targetTokens = tokenize(content);
     if (targetTokens.size === 0) return null;
 
-    const rows = db.prepare(`
-        SELECT id, category, content
-        FROM ide_agent_memory
-        WHERE status = 'ACTIVE'
-        ORDER BY id DESC
-        LIMIT 300
-    `).all();
+    const sql = category
+        ? `SELECT id, category, content FROM ide_agent_memory WHERE status = 'ACTIVE' AND category = ? ORDER BY id DESC LIMIT 300`
+        : `SELECT id, category, content FROM ide_agent_memory WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 300`;
+    const rows = category ? db.prepare(sql).all(category) : db.prepare(sql).all();
 
     let best = null;
     let maxSim = 0;
@@ -1029,28 +1214,34 @@ export async function backfillMissingEmbeddings({ project, active_project, limit
     const db = await getProjectDb(targetProject);
     if (!db) return { backfilledCount: 0, remainingNullCount: 0 };
 
+    const safeLimit = clampLimit(limit, 25, 1, 500);
     const nullRows = db.prepare(`
         SELECT id, content
         FROM ide_agent_memory
         WHERE status = 'ACTIVE' AND embedding IS NULL
         ORDER BY id DESC
         LIMIT ?
-    `).all(Math.max(1, Number(limit) || 25));
+    `).all(safeLimit);
 
     let backfilledCount = 0;
     const updStmt = db.prepare(`
         UPDATE ide_agent_memory
-        SET embedding = ?, embedding_blob = ?, pg_synced = 0, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
+        SET embedding = ?, embedding_blob = ?, pg_synced = 0
+        WHERE id = ? AND status = 'ACTIVE' AND embedding IS NULL AND content = ?
     `);
 
     for (const row of nullRows) {
         const vec = await _embedFn(row.content);
-        if (Array.isArray(vec) && vec.length > 0) {
-            updStmt.run(`[${vec.join(',')}]`, encodeEmbeddingBlob(vec), row.id);
-            backfilledCount++;
+        const isValidVecType = Array.isArray(vec) || vec instanceof Float32Array || vec instanceof Float64Array;
+        const blob = isValidVecType && vec.length > 0 ? encodeEmbeddingBlob(vec) : null;
+        if (blob) {
+            const vecStr = `[${Array.from(vec).join(',')}]`;
+            const info = updStmt.run(vecStr, blob, row.id, row.content);
+            if (info.changes > 0) {
+                backfilledCount++;
+            }
         } else {
-            break; // Provider still offline; fail fast
+            break; // Provider still offline or returned invalid vector; fail fast
         }
     }
 
@@ -1086,11 +1277,18 @@ export async function supersedeMemory({ id, target_id, category, content, projec
     const db = await getProjectDb(targetProject);
     if (!db) throw new McpError(ErrorCode.InternalError, "Failed to access local database");
 
-    const targetRow = db.prepare(`SELECT id, category FROM ide_agent_memory WHERE id = ?`).get(resolvedTargetId);
+    const targetRow = db.prepare(`SELECT id, category, status, superseded_by FROM ide_agent_memory WHERE id = ?`).get(resolvedTargetId);
     if (!targetRow) {
         throw new McpError(
             ErrorCode.InvalidParams,
             `Target memory #${resolvedTargetId} not found in project '${targetProject}'.`
+        );
+    }
+    const targetStatus = String(targetRow.status || 'ACTIVE').toUpperCase();
+    if (targetStatus !== 'ACTIVE' || targetRow.superseded_by != null) {
+        throw new McpError(
+            ErrorCode.InvalidParams,
+            `Target memory #${resolvedTargetId} cannot be superseded because it is already ${targetStatus}${targetRow.superseded_by != null ? ` (superseded_by #${targetRow.superseded_by})` : ''}.`
         );
     }
 
@@ -1133,13 +1331,30 @@ export async function invalidateMemory({ id, target_id, reason, project, active_
         const info = db.prepare(`
             UPDATE ide_agent_memory 
             SET status = 'INVALIDATED', invalidated_reason = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
+            WHERE id = ? AND status = 'ACTIVE' AND superseded_by IS NULL
         `).run(reason.trim(), resolvedId);
 
         if (info.changes === 0) {
+            const existing = db.prepare(`SELECT id, status, superseded_by, invalidated_reason FROM ide_agent_memory WHERE id = ?`).get(resolvedId);
+            if (!existing) {
+                throw new McpError(
+                    ErrorCode.InvalidParams,
+                    `Target memory #${resolvedId} not found in project '${targetProject}'.`
+                );
+            }
+            const existingStatus = String(existing.status || '').toUpperCase();
+            if (existingStatus === 'INVALIDATED') {
+                return {
+                    alreadyInvalidated: true,
+                    content: [{
+                        type: "text",
+                        text: `[krusch-context] ℹ️ Memory #${resolvedId} was already INVALIDATED (no change).\nOriginal reason: "${existing.invalidated_reason || ''}"`
+                    }]
+                };
+            }
             throw new McpError(
                 ErrorCode.InvalidParams,
-                `Target memory #${resolvedId} not found in project '${targetProject}'.`
+                `Target memory #${resolvedId} cannot be invalidated because it is already ${existingStatus}${existing.superseded_by != null ? ` (superseded_by #${existing.superseded_by})` : ''}.`
             );
         }
 
@@ -1191,32 +1406,50 @@ export async function searchMemory({
     }
     sql += ` ORDER BY created_at DESC LIMIT 250`;
 
+    const safeLimit = clampLimit(limit, 5, 1, 500);
     const rows = db.prepare(sql).all(...params);
-    const embeddingArray = _embedding || await getEmbedding(query, { mode: 'query', domain: 'memory' });
-    const lowerQuery = query.toLowerCase();
+    const embeddingArray = _embedding !== undefined ? _embedding : await getEmbedding(query, { mode: 'query', domain: 'memory' });
+    const trimmedQuery = String(query).trim();
+    const isBrowseAll = trimmedQuery === '*';
+    const lowerQuery = trimmedQuery.toLowerCase();
 
-    const scored = rows.map(r => {
-        let score = 0.5;
+    const scored = [];
+    for (const r of rows) {
+        let score = 0;
+        let matched = isBrowseAll;
         if (embeddingArray && (r.embedding || r.embedding_blob)) {
             const vec = getParsedEmbedding(r.embedding, r.embedding_blob);
             if (vec) {
-                score = calibrateQuerySimilarity(cosineSimilarity(embeddingArray, vec), { queryVec: embeddingArray });
+                const sim = calibrateQuerySimilarity(cosineSimilarity(embeddingArray, vec), { queryVec: embeddingArray });
+                if (sim > 0) {
+                    score = sim;
+                    matched = true;
+                }
             }
         }
-        if (r.content.toLowerCase().includes(lowerQuery)) {
+        if (!isBrowseAll && r.content.toLowerCase().includes(lowerQuery)) {
             score = Math.max(score, 0.8);
+            matched = true;
         }
-        return { ...r, score };
-    }).sort((a, b) => b.score - a.score).slice(0, limit);
+        if (matched) {
+            scored.push({ ...r, score });
+        }
+    }
+    scored.sort((a, b) => b.score - a.score);
+    const topResults = scored.slice(0, safeLimit);
 
-    if (scored.length === 0) {
+    if (topResults.length === 0) {
         return { content: [{ type: "text", text: `=== 🧠 Memory Retrieval: "${query}" (0 results) ===\n\nNo memories found matching "${query}".` }] };
     }
 
-
-    let output = `=== 🧠 Memory Retrieval: "${query}" (${scored.length} results) ===\n\n`;
-    for (const s of scored) {
-        const badge = s.status === 'SUPERSEDED' ? ' [SUPERSEDED]' : '';
+    let output = `=== 🧠 Memory Retrieval: "${query}" (${topResults.length} results) ===\n\n`;
+    for (const s of topResults) {
+        const normStatus = String(s.status || 'ACTIVE').toUpperCase();
+        const badge = normStatus === 'SUPERSEDED'
+            ? ' [SUPERSEDED]'
+            : normStatus === 'INVALIDATED'
+                ? ' [INVALIDATED]'
+                : '';
         output += `* **#${s.id}** [${s.category}]${badge} (Score: ${(s.score * 100).toFixed(1)}%): ${s.content}\n`;
     }
 
@@ -1282,7 +1515,7 @@ function compactStateText(raw, maxChars) {
     const flat = raw.replace(/\s+/g, ' ').trim();
     if (flat.length <= maxChars) return flat;
     const limit = Math.max(40, maxChars - 3);
-    const slice = flat.slice(0, limit);
+    const slice = sliceUtf16Safe(flat, limit);
     const lastSpace = slice.lastIndexOf(' ');
     const clean = lastSpace > limit * 0.65 ? slice.slice(0, lastSpace) : slice;
     return `${clean.replace(/[,;:\s]+$/, '')}...`;
@@ -1329,11 +1562,12 @@ export async function getStaleMemories({ project, days = 30, limit = 10 } = {}) 
     const db = await getProjectDb(targetProject);
     if (!db) return [];
 
+    const safeLimit = clampLimit(limit, 10, 1, 500);
     const hasLastAcc = hasMemoryColumn(db, 'last_accessed_at');
     const tsExpr = hasLastAcc
-        ? `COALESCE(last_accessed_at, updated_at, created_at)`
-        : `COALESCE(updated_at, created_at)`;
-    const fetchPool = Math.max(limit, 30);
+        ? `COALESCE(last_accessed_at, created_at)`
+        : `created_at`;
+    const fetchPool = Math.max(safeLimit, 30);
 
     const rows = db.prepare(`
         SELECT id, category, content, provenance, created_at, updated_at
@@ -1346,7 +1580,7 @@ export async function getStaleMemories({ project, days = 30, limit = 10 } = {}) 
     `).all(days, fetchPool);
 
     if (!targetProject || targetProject === 'default' || targetProject === 'homelab' || /^(test_|smoke_)/i.test(String(targetProject))) {
-        return rows.slice(0, limit);
+        return rows.slice(0, safeLimit);
     }
 
     return rows
@@ -1357,7 +1591,7 @@ export async function getStaleMemories({ project, days = 30, limit = 10 } = {}) 
             aff: computeProjectAffinity(r, targetProject)
         }))
         .sort((a, b) => (a.isInv - b.isInv) || (b.aff - a.aff) || (a.idx - b.idx))
-        .slice(0, limit)
+        .slice(0, safeLimit)
         .map(x => x.r);
 }
 
@@ -1368,7 +1602,8 @@ export async function getStaleMemories({ project, days = 30, limit = 10 } = {}) 
 export async function compileProjectState({ project, active_project, max_tokens } = {}) {
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
-    const maxStateTokens = Math.max(300, Number(max_tokens) || Number(process.env.KRUSCH_STATE_MAX_TOKENS) || 2400);
+    const rawMaxTokens = Number(max_tokens) || Number(process.env.KRUSCH_STATE_MAX_TOKENS) || 2400;
+    const maxStateTokens = Math.max(1, Math.floor(rawMaxTokens));
     const maxCharsBudget = maxStateTokens * 4;
 
     let decisions = [];
@@ -1382,24 +1617,50 @@ export async function compileProjectState({ project, active_project, max_tokens 
     const drifted = [];
 
     if (db) {
-        const rows = db.prepare(`
+        // Query top-N per closed category separately so older foundational invariants/blockers
+        // are never starved on large stores (S2B-16).
+        const perCatLimit = 50;
+        const catStmt = db.prepare(`
             SELECT id, category, content, status, invalidated_reason, provenance, created_at
             FROM ide_agent_memory
+            WHERE status = 'ACTIVE' AND category = ?
             ORDER BY created_at DESC, id DESC
-            LIMIT 250
-        `).all();
-        const seenContents = new Set();
+            LIMIT ?
+        `);
+        const activeRows = [];
+        for (const cat of CLOSED_CATEGORIES) {
+            const catRows = catStmt.all(cat, perCatLimit);
+            for (const r of catRows) activeRows.push(r);
+        }
+        try {
+            const otherRows = db.prepare(`
+                SELECT id, category, content, status, invalidated_reason, provenance, created_at
+                FROM ide_agent_memory
+                WHERE status = 'ACTIVE'
+                  AND category NOT IN ('decision', 'bug', 'invariant', 'lesson', 'blocker')
+                ORDER BY created_at DESC, id DESC
+                LIMIT 20
+            `).all();
+            for (const r of otherRows) activeRows.push(r);
+        } catch {}
 
-        for (const r of rows) {
-            const normStatus = String(r.status || 'ACTIVE').toUpperCase();
-            if (normStatus === 'INVALIDATED') {
-                if (invalidated.length < 5) invalidated.push(r);
-                continue;
-            }
-            if (normStatus !== 'ACTIVE') continue;
+        const invRows = db.prepare(`
+            SELECT id, category, content, status, invalidated_reason, provenance, created_at
+            FROM ide_agent_memory
+            WHERE status = 'INVALIDATED'
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 5
+        `).all();
+        for (const r of invRows) invalidated.push(r);
+
+        const seenContents = new Set();
+        const relocBudget = { remaining: MAX_RELOC_WALKS_PER_CALL };
+
+        for (const r of activeRows) {
             seenContents.add(String(r.content || '').trim());
 
-            const driftCheck = evaluateMemorySpanDrift(r, targetProject, db);
+            // Read-only briefing: pass null as db so retrieve never executes UPDATE writes (S2B-13)
+            const driftCheck = evaluateMemorySpanDrift(r, targetProject, null, { relocBudget });
             r._drift = driftCheck;
             if (driftCheck.is_drifted) {
                 drifted.push({ ...r, provenance: driftCheck.provenance, drift_reason: driftCheck.drift_reason });
@@ -1431,11 +1692,12 @@ export async function compileProjectState({ project, active_project, max_tokens 
                             const normContent = String(jr.content || '').trim();
                             if (seenContents.has(normContent)) continue;
                             seenContents.add(normContent);
-                            if (jr.category === 'decision') decisions.push(jr);
-                            else if (jr.category === 'invariant') invariants.push(jr);
-                            else if (jr.category === 'blocker') blockers.push(jr);
-                            else if (jr.category === 'bug') bugs.push(jr);
-                            else lessons.push(jr);
+                            const taggedJr = { ...jr, _source: 'jean-sre' };
+                            if (jr.category === 'decision') decisions.push(taggedJr);
+                            else if (jr.category === 'invariant') invariants.push(taggedJr);
+                            else if (jr.category === 'blocker') blockers.push(taggedJr);
+                            else if (jr.category === 'bug') bugs.push(taggedJr);
+                            else lessons.push(taggedJr);
                         }
                     }
                 }
@@ -1484,17 +1746,19 @@ export async function compileProjectState({ project, active_project, max_tokens 
             ? ` ⚠️ *[DRIFTED: ${cit} -> moved_candidate: ${movedCit}]*`
             : ` ⚠️ *[DRIFTED: ${cit}]*`;
     };
+    const formatRowIdLabel = (row) => (row._source === 'jean-sre' ? `[jean-sre #${row.id}]` : `#${row.id}`);
 
     const renderState = (cfg = null) => {
-        const packedIds = [];
-        const packedNuggetKeys = [];
+        const renderedMemoryEntries = [];
+        const renderedNuggetEntries = [];
         let out = `# 🧠 Compiled Project State: ${targetProject}\n\n`;
 
         if (handoffs.length > 0) {
             out += `## 🤝 Active Session Handoff (${handoffs.length})\n`;
             for (const h of handoffs) {
-                packedNuggetKeys.push(h.key);
+                const start = out.length;
                 out += `- **${h.key}**: ${compactStateText(h.value, cfg?.handoffChars)}\n`;
+                renderedNuggetEntries.push({ key: h.key, start, end: out.length - 1 });
             }
             out += `\n`;
         }
@@ -1503,8 +1767,11 @@ export async function compileProjectState({ project, active_project, max_tokens 
         out += `## 🎯 Decisions & Priorities (${decisions.length})\n`;
         if (decisions.length === 0) out += `- No active decisions or priorities recorded.\n`;
         for (const d of decisions.slice(0, decLimit)) {
-            packedIds.push(d.id);
-            out += `- **#${d.id}**: ${compactStateText(d.content, cfg?.decisionChars)}${formatSpanBadge(d)}\n`;
+            const start = out.length;
+            out += `- **${formatRowIdLabel(d)}**: ${compactStateText(d.content, cfg?.decisionChars)}${formatSpanBadge(d)}\n`;
+            if (d._source !== 'jean-sre') {
+                renderedMemoryEntries.push({ id: d.id, start, end: out.length - 1 });
+            }
         }
         out += `\n`;
 
@@ -1512,8 +1779,11 @@ export async function compileProjectState({ project, active_project, max_tokens 
         out += `## 🛡️ Project Invariants (${invariants.length})\n`;
         if (invariants.length === 0) out += `- No invariants recorded.\n`;
         for (const inv of invariants.slice(0, invLimit)) {
-            packedIds.push(inv.id);
-            out += `- **#${inv.id}**: ${compactStateText(inv.content, cfg?.invariantChars)}${formatSpanBadge(inv)}\n`;
+            const start = out.length;
+            out += `- **${formatRowIdLabel(inv)}**: ${compactStateText(inv.content, cfg?.invariantChars)}${formatSpanBadge(inv)}\n`;
+            if (inv._source !== 'jean-sre') {
+                renderedMemoryEntries.push({ id: inv.id, start, end: out.length - 1 });
+            }
         }
         out += `\n`;
 
@@ -1523,9 +1793,12 @@ export async function compileProjectState({ project, active_project, max_tokens 
         out += `## 🐛 Known Bugs & Blockers (${bugsAndBlockers.length})\n`;
         if (bugsAndBlockers.length === 0) out += `- Zero active blockers.\n`;
         for (const b of bugsAndBlockers.slice(0, bugLimit)) {
-            packedIds.push(b.id);
             const charCap = b.category === 'blocker' ? cfg?.blockerChars : cfg?.bugChars;
-            out += `- **#${b.id}** [${b.category}]: ${compactStateText(b.content, charCap)}${formatSpanBadge(b)}\n`;
+            const start = out.length;
+            out += `- **${formatRowIdLabel(b)}** [${b.category}]: ${compactStateText(b.content, charCap)}${formatSpanBadge(b)}\n`;
+            if (b._source !== 'jean-sre') {
+                renderedMemoryEntries.push({ id: b.id, start, end: out.length - 1 });
+            }
         }
         out += `\n`;
 
@@ -1533,8 +1806,11 @@ export async function compileProjectState({ project, active_project, max_tokens 
         out += `## 📖 Core Lessons (${lessons.length})\n`;
         if (lessons.length === 0) out += `- No lessons recorded yet.\n`;
         for (const l of lessons.slice(0, lesLimit)) {
-            packedIds.push(l.id);
-            out += `- **#${l.id}**: ${compactStateText(l.content, cfg?.lessonChars)}${formatSpanBadge(l)}\n`;
+            const start = out.length;
+            out += `- **${formatRowIdLabel(l)}**: ${compactStateText(l.content, cfg?.lessonChars)}${formatSpanBadge(l)}\n`;
+            if (l._source !== 'jean-sre') {
+                renderedMemoryEntries.push({ id: l.id, start, end: out.length - 1 });
+            }
         }
         out += `\n`;
 
@@ -1542,8 +1818,9 @@ export async function compileProjectState({ project, active_project, max_tokens 
             const nugSlice = cfg?.maxNuggets ? nuggets.slice(0, cfg.maxNuggets) : nuggets;
             out += `## ⚡ Steering Nuggets (${nuggets.length})\n`;
             for (const n of nugSlice) {
-                packedNuggetKeys.push(n.key);
+                const start = out.length;
                 out += `- **${n.key}**: ${compactStateText(n.value, cfg?.nuggetChars)}\n`;
+                renderedNuggetEntries.push({ key: n.key, start, end: out.length - 1 });
             }
             out += `\n`;
         }
@@ -1556,7 +1833,7 @@ export async function compileProjectState({ project, active_project, max_tokens 
                 const movedSuffix = dr.provenance?.moved_candidate?.citation
                     ? ` -> moved_candidate: ${dr.provenance.moved_candidate.citation}`
                     : '';
-                out += `- Memory #${dr.id} [${dr.category}] (${cit}${movedSuffix} — ${dr.drift_reason}): "${dr.content.substring(0, 80)}..."\n`;
+                out += `- Memory #${dr.id} [${dr.category}] (${cit}${movedSuffix} — ${dr.drift_reason}): "${sliceUtf16Safe(dr.content, 80)}..."\n`;
             }
             out += `\n`;
         }
@@ -1574,12 +1851,12 @@ export async function compileProjectState({ project, active_project, max_tokens 
             const staleSlice = cfg?.maxStale ? stale.slice(0, cfg.maxStale) : stale;
             out += `## ⏳ Decay Review (${stale.length} items >30 days old)\n`;
             for (const s of staleSlice) {
-                out += `- Memory #${s.id} [${s.category}]: "${s.content.substring(0, 80)}..." (Review if still valid)\n`;
+                out += `- Memory #${s.id} [${s.category}]: "${sliceUtf16Safe(s.content, 80)}..." (Review if still valid)\n`;
             }
             out += `\n`;
         }
 
-        return { out, packedIds, packedNuggetKeys };
+        return { out, renderedMemoryEntries, renderedNuggetEntries };
     };
 
     // Pass 1: Un-compacted rendering (preserves 100% verbatim text on small/medium stores)
@@ -1624,14 +1901,24 @@ export async function compileProjectState({ project, active_project, max_tokens 
             maxStale: 3
         });
         if (rendered.out.length > maxCharsBudget) {
-            rendered.out = rendered.out.slice(0, Math.max(200, maxCharsBudget - 4)).trimEnd() + '\n';
+            const cutBudget = Math.max(0, maxCharsBudget - (maxCharsBudget > 1 ? 1 : 0));
+            const trimmed = sliceUtf16Safe(rendered.out, cutBudget).trimEnd();
+            rendered.out = maxCharsBudget > 1 ? `${trimmed}\n` : sliceUtf16Safe(rendered.out, maxCharsBudget);
         }
     }
 
+    const finalLen = rendered.out.length;
+    const packedIds = rendered.renderedMemoryEntries
+        .filter((e) => e.end <= finalLen)
+        .map((e) => e.id);
+    const packedNuggetKeys = rendered.renderedNuggetEntries
+        .filter((e) => e.end <= finalLen)
+        .map((e) => e.key);
+
     return {
         content: [{ type: "text", text: rendered.out }],
-        packedIds: rendered.packedIds,
-        packedNuggetKeys: rendered.packedNuggetKeys
+        packedIds,
+        packedNuggetKeys
     };
 }
 
@@ -1655,16 +1942,22 @@ export async function getHealthStats({ project } = {}) {
     const categoryCounts = {};
 
     if (db) {
-        const memRows = db.prepare(`SELECT id, category, status, provenance, embedding FROM ide_agent_memory`).all();
+        const hasEmbBlob = hasMemoryColumn(db, 'embedding_blob');
+        const unembExpr = hasEmbBlob
+            ? `(embedding IS NULL AND embedding_blob IS NULL)`
+            : `(embedding IS NULL)`;
+        const memRows = db.prepare(`SELECT id, category, status, provenance, ${unembExpr} AS is_unembedded FROM ide_agent_memory`).all();
+        const relocBudget = { remaining: MAX_RELOC_WALKS_PER_CALL };
         for (const r of memRows) {
             const normStatus = String(r.status || 'ACTIVE').toUpperCase();
             if (normStatus === 'ACTIVE') {
                 activeCount++;
-                if (!r.embedding) unembeddedCount++;
+                if (r.is_unembedded) unembeddedCount++;
                 let normCat = 'lesson';
                 try { normCat = normalizeCategory(r.category); } catch { normCat = 'lesson'; }
                 categoryCounts[normCat] = (categoryCounts[normCat] || 0) + 1;
-                const driftCheck = evaluateMemorySpanDrift(r, targetProject, db);
+                // Read-only health check: pass null as db so health never executes UPDATE writes (S2B-13)
+                const driftCheck = evaluateMemorySpanDrift(r, targetProject, null, { relocBudget });
                 if (driftCheck.anchored) {
                     anchoredCount++;
                     if (driftCheck.is_drifted) driftedCount++;
@@ -1685,8 +1978,8 @@ export async function getHealthStats({ project } = {}) {
 
         const hasLastAcc = hasMemoryColumn(db, 'last_accessed_at');
         const tsExpr = hasLastAcc
-            ? `COALESCE(last_accessed_at, updated_at, created_at)`
-            : `COALESCE(updated_at, created_at)`;
+            ? `COALESCE(last_accessed_at, created_at)`
+            : `created_at`;
         const staleRow = db.prepare(`
             SELECT count(*) as count
             FROM ide_agent_memory
@@ -1701,37 +1994,53 @@ export async function getHealthStats({ project } = {}) {
         ? scanSupersededStaleCode({ targetProject, projectDb: db })
         : { findings: [], totalStaleLines: 0, budgetExceeded: false };
 
-    let output = `# 🩺 Krusch Context Health Status\n\n`;
-    output += `* **Storage Mode**: \`${mode}\` (${mode === 'sqlite' ? '.agent/context.db' : 'PostgreSQL'})\n`;
-    output += `* **Active Project**: \`${targetProject}\`\n`;
-    output += `* **Worktree Dirty**: ${worktree.isDirty ? `⚠️ Yes (${worktree.modifiedCount} uncommitted files)` : `✅ Clean`}\n`;
-    output += `* **Active Memories**: ${activeCount}\n`;
-    for (const cat of CLOSED_CATEGORIES) {
-        output += `  - ${cat}: ${categoryCounts[cat] || 0}\n`;
-    }
-    output += `* **Span-Anchored Memories (INV-12)**: ${anchoredCount} (${driftedCount > 0 ? `⚠️ ${driftedCount} drifted` : '✅ 0 drifted'})\n`;
-    if (unembeddedCount > 0) {
-        output += `* **Offline / Unembedded Memories**: ${unembeddedCount} (lexical-indexed)\n`;
-    }
-    output += `* **Superseded Lineage**: ${supersededCount}\n`;
-    if (staleCodeScan.findings.length > 0) {
-        output += `* **Superseded Stale-Code Scan (INV-ALIGN-STALE-02)**: ⚠️ ${staleCodeScan.findings.length} superseded commit(s) still own ${staleCodeScan.totalStaleLines} line(s) on HEAD:\n`;
-        for (const sf of staleCodeScan.findings.slice(0, 5)) {
-            const locList = sf.files.map((f) => f.citation).join(', ');
-            output += `  - ~~#${sf.supersededId}~~ (\`${sf.commit}\`) -> **#${sf.replacedById}**: ${locList}\n`;
-        }
-    } else if (supersededCount > 0) {
-        output += `* **Superseded Stale-Code Scan (INV-ALIGN-STALE-02)**: ✅ 0 surviving lines blamed to superseded commits.\n`;
-    }
-    output += `* **Invalidated Records**: ${invalidatedCount}\n`;
-    output += `* **Steering Nuggets**: ${nuggetCount}\n`;
-    if (rollupCount > 0) {
-        output += `* **Episode Rollups**: ${rollupCount}\n`;
-    }
-    if (staleCount > 0) {
-        output += `* **Decay Review**: ⏳ ${staleCount} memories have not been referenced in >30 days.\n`;
+    let worktreeLabel;
+    if (worktree.isDirty === true) {
+        worktreeLabel = `⚠️ Yes (${worktree.modifiedCount} uncommitted files)`;
+    } else if (worktree.isDirty === false) {
+        worktreeLabel = `✅ Clean`;
     } else {
-        output += `* **Decay Review**: ✅ All active memories fresh (<30 days).\n`;
+        worktreeLabel = worktree.unknown ? `⚠️ Unknown` : `⚠️ Unavailable`;
+    }
+
+    let output = `# 🩺 Krusch Context Health Status\n\n`;
+    output += `* **Storage Mode**: \`${mode}\` (${mode === 'sqlite' ? '.agent/context.db' : 'PostgreSQL; counts below reflect local SQLite cache'})\n`;
+    output += `* **Active Project**: \`${targetProject}\`\n`;
+    output += `* **Worktree Dirty**: ${worktreeLabel}\n`;
+    if (!db) {
+        output += `* **Database Status**: ⚠️ Unavailable (local SQLite database could not be opened)\n`;
+    } else {
+        output += `* **Active Memories**: ${activeCount}\n`;
+        for (const cat of CLOSED_CATEGORIES) {
+            output += `  - ${cat}: ${categoryCounts[cat] || 0}\n`;
+        }
+        output += `* **Span-Anchored Memories (INV-12)**: ${anchoredCount} (${driftedCount > 0 ? `⚠️ ${driftedCount} drifted` : '✅ 0 drifted'})\n`;
+        if (unembeddedCount > 0) {
+            output += `* **Offline / Unembedded Memories**: ${unembeddedCount} (lexical-indexed)\n`;
+        }
+        output += `* **Superseded Lineage**: ${supersededCount}\n`;
+        if (staleCodeScan.findings.length > 0) {
+            const budgetSuffix = staleCodeScan.budgetExceeded ? ' (partial scan — time budget exceeded)' : '';
+            output += `* **Superseded Stale-Code Scan (INV-ALIGN-STALE-02)**: ⚠️ ${staleCodeScan.findings.length} superseded commit(s) still own ${staleCodeScan.totalStaleLines} line(s) on HEAD${budgetSuffix}:\n`;
+            for (const sf of staleCodeScan.findings.slice(0, 5)) {
+                const locList = sf.files.map((f) => f.citation).join(', ');
+                output += `  - ~~#${sf.supersededId}~~ (\`${sf.commit}\`) -> **#${sf.replacedById}**: ${locList}\n`;
+            }
+        } else if (staleCodeScan.budgetExceeded) {
+            output += `* **Superseded Stale-Code Scan (INV-ALIGN-STALE-02)**: ⚠️ Incomplete (time budget exceeded; 0 findings observed before deadline).\n`;
+        } else if (supersededCount > 0) {
+            output += `* **Superseded Stale-Code Scan (INV-ALIGN-STALE-02)**: ✅ 0 surviving lines blamed to superseded commits.\n`;
+        }
+        output += `* **Invalidated Records**: ${invalidatedCount}\n`;
+        output += `* **Steering Nuggets**: ${nuggetCount}\n`;
+        if (rollupCount > 0) {
+            output += `* **Episode Rollups**: ${rollupCount}\n`;
+        }
+        if (staleCount > 0) {
+            output += `* **Decay Review**: ⏳ ${staleCount} memories have not been referenced in >30 days.\n`;
+        } else {
+            output += `* **Decay Review**: ✅ All active memories fresh (<30 days).\n`;
+        }
     }
 
     return {
@@ -1739,6 +2048,8 @@ export async function getHealthStats({ project } = {}) {
         stats: {
             storageMode: mode,
             project: targetProject,
+            dbAvailable: Boolean(db),
+            worktreeDirty: worktree.isDirty,
             activeCount,
             anchoredCount,
             driftedCount,
@@ -1746,6 +2057,7 @@ export async function getHealthStats({ project } = {}) {
             supersededCount,
             staleCodeFindings: staleCodeScan.findings.length,
             staleCodeLines: staleCodeScan.totalStaleLines,
+            staleCodeBudgetExceeded: Boolean(staleCodeScan.budgetExceeded),
             invalidatedCount,
             nuggetCount,
             rollupCount,
@@ -1762,6 +2074,7 @@ export async function listMemories({ category, project, active_project, limit = 
     const db = await getProjectDb(targetProject);
     if (!db) return { content: [{ type: "text", text: "Database not available." }] };
 
+    const safeLimit = clampLimit(limit, 10, 1, 500);
     let sql = `SELECT id, category, content, tags, status, created_at FROM ide_agent_memory`;
     const params = [];
     if (category) {
@@ -1769,7 +2082,7 @@ export async function listMemories({ category, project, active_project, limit = 
         params.push(normalizeCategory(category));
     }
     sql += ` ORDER BY created_at DESC LIMIT ?`;
-    params.push(limit);
+    params.push(safeLimit);
 
     const rows = db.prepare(sql).all(...params);
     if (rows.length === 0) {
@@ -1791,7 +2104,13 @@ export async function deleteMemory({ id, project, active_project } = {}) {
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (db) {
-        db.prepare(`DELETE FROM ide_agent_memory WHERE id = ?`).run(id);
+        const info = db.prepare(`DELETE FROM ide_agent_memory WHERE id = ?`).run(id);
+        if (info.changes === 0) {
+            return {
+                notFound: true,
+                content: [{ type: "text", text: `[krusch-context] ⚠️ Memory record #${id} not found in project '${targetProject}'.` }]
+            };
+        }
         return { content: [{ type: "text", text: `[krusch-context] 🗑️ Deleted memory record #${id}` }] };
     }
     throw new McpError(ErrorCode.InternalError, "Database unavailable");
@@ -1814,11 +2133,24 @@ export async function updateMemory({ id, content, tags, project, active_project,
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (db) {
-        const emb = _embedding || await getEmbedding(content);
-        const embStr = emb ? `[${emb.join(',')}]` : null;
+        const existing = db.prepare(`SELECT id FROM ide_agent_memory WHERE id = ?`).get(id);
+        if (!existing) {
+            return {
+                notFound: true,
+                content: [{ type: "text", text: `[krusch-context] ⚠️ Memory record #${id} not found in project '${targetProject}'.` }]
+            };
+        }
+        const emb = _embedding !== undefined ? _embedding : await getEmbedding(content);
+        const embStr = emb ? `[${Array.from(emb).join(',')}]` : null;
         const embBlob = emb ? encodeEmbeddingBlob(emb) : null;
         const tagStr = tags ? JSON.stringify(tags) : null;
-        db.prepare(`UPDATE ide_agent_memory SET content = ?, tags = ?, embedding = ?, embedding_blob = ?, pg_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(content, tagStr, embStr, embBlob, id);
+        const info = db.prepare(`UPDATE ide_agent_memory SET content = ?, tags = ?, embedding = ?, embedding_blob = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(content, tagStr, embStr, embBlob, id);
+        if (info.changes === 0) {
+            return {
+                notFound: true,
+                content: [{ type: "text", text: `[krusch-context] ⚠️ Memory record #${id} not found in project '${targetProject}'.` }]
+            };
+        }
         triggerBackgroundMemoryPush(targetProject, db);
         return { content: [{ type: "text", text: `[krusch-context] ✅ Updated memory record #${id}` }] };
     }
@@ -1835,7 +2167,7 @@ export async function consolidateMemories({ category, project, active_project, t
     const db = await getProjectDb(targetProject);
     if (!db) return { content: [{ type: "text", text: "Database unavailable" }] };
 
-    const rows = db.prepare(`SELECT id, content, embedding, embedding_blob FROM ide_agent_memory WHERE category = ? AND status = 'ACTIVE'`).all(normCat);
+    const rows = db.prepare(`SELECT id, content, embedding, embedding_blob FROM ide_agent_memory WHERE category = ? AND status = 'ACTIVE' ORDER BY id ASC`).all(normCat);
     const pairs = [];
 
     for (let i = 0; i < rows.length; i++) {
@@ -1859,18 +2191,38 @@ export async function consolidateMemories({ category, project, active_project, t
     if (dry_run) {
         let output = `=== 🔍 Consolidation Preview (${pairs.length} duplicate pairs) ===\n\n`;
         for (const p of pairs) {
-            output += `* Distance: ${p.dist.toFixed(3)}\n  - #${p.a.id}: "${p.a.content.substring(0, 60)}..."\n  - #${p.b.id}: "${p.b.content.substring(0, 60)}..."\n`;
+            output += `* Distance: ${p.dist.toFixed(3)}\n  - #${p.a.id}: "${sliceUtf16Safe(p.a.content, 60)}..."\n  - #${p.b.id}: "${sliceUtf16Safe(p.b.content, 60)}..."\n`;
         }
         return { content: [{ type: "text", text: output }] };
     }
 
+    // Collapse transitive duplicate pairs onto the earliest surviving root ID (S2B-03)
+    const rootMap = new Map();
+    const findRoot = (id) => {
+        let cur = id;
+        while (rootMap.has(cur) && rootMap.get(cur) !== cur) {
+            cur = rootMap.get(cur);
+        }
+        return cur;
+    };
+    for (const p of pairs) {
+        const rootA = findRoot(p.a.id);
+        const rootB = findRoot(p.b.id);
+        if (rootA === rootB) continue;
+        const keep = Math.min(rootA, rootB);
+        const drop = Math.max(rootA, rootB);
+        rootMap.set(drop, keep);
+    }
+
     let mergedCount = 0;
-    const updStmt = db.prepare(`UPDATE ide_agent_memory SET status = 'SUPERSEDED', superseded_by = ?, pg_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`);
+    const updStmt = db.prepare(`UPDATE ide_agent_memory SET status = 'SUPERSEDED', superseded_by = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'ACTIVE' AND superseded_by IS NULL`);
     withTransaction(db, () => {
-        for (const p of pairs) {
-            // Mark the newer one as superseded by the older one
-            updStmt.run(p.a.id, p.b.id);
-            mergedCount++;
+        const dropIds = [...rootMap.keys()].sort((a, b) => a - b);
+        for (const dropId of dropIds) {
+            const rootId = findRoot(dropId);
+            if (rootId === dropId) continue;
+            const res = updStmt.run(rootId, dropId);
+            if (res.changes > 0) mergedCount++;
         }
     });
 
@@ -1886,6 +2238,6 @@ export async function consolidateMemories({ category, project, active_project, t
 
     triggerBackgroundMemoryPush(targetProject, db);
 
-    return { content: [{ type: "text", text: `🔗 Consolidated ${mergedCount} duplicate pairs in category '${normCat}'.` }] };
+    return { content: [{ type: "text", text: `🔗 Consolidated ${mergedCount} duplicate record(s) in category '${normCat}'.` }] };
 }
 

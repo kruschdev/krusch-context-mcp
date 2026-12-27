@@ -1,4 +1,3 @@
-import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -11,18 +10,36 @@ import {
     stemToken,
     isSyntheticConstantVector
 } from './retrieval-lexical.js';
-import { getProjectDb, getParsedEmbedding, cosineSimilarity } from './sqlite-engine.js';
+import { getProjectDb, getParsedEmbedding, cosineSimilarity, withTransaction } from './sqlite-engine.js';
 import { detectCurrentProject } from './project-helper.js';
 import { detectHandRolledBoilerplate } from './lego-boilerplate-guard.js';
+import { loadWorkspaceEnv, sliceUtf16Safe } from './text-utils.js';
 import {
     isUnifiedDiffText,
+    extractDiffTouchedFiles,
     findBlamedDiffMemories,
     extractProjectCoChangeRules,
     evaluateCoChangeRules
 } from './git-alignment-guard.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.resolve(__dirname, '..', '.env'), quiet: true });
+loadWorkspaceEnv(path.resolve(__dirname, '..'));
+
+const MAX_DIFF_CHARS = 262_144;
+const MAX_OUTPUT_CONTENT_CHARS = 600;
+const MAX_TRIGGERED_BY_CHARS = 200;
+const VALID_FEEDBACK_VALUES = new Set(['helpful', 'unhelpful', 'false_positive']);
+const FEEDBACK_MAX_WEIGHT = 2.0;
+const _seenFeedbackIdempotencyKeys = new Set();
+const MAX_SEEN_IDEMPOTENCY_KEYS = 2048;
+
+const DETERMINISTIC_CATEGORY_RANK = {
+    blocker: 4,
+    invariant: 3,
+    decision: 2,
+    bug: 1,
+    nugget: 0
+};
 
 const EXTRA_NUDGE_NOISE_WORDS = [
     'should', 'always', 'never', 'before', 'after',
@@ -445,34 +462,127 @@ export function scoreRuleRelevance(rule, queryCtx, idfMap = new Map()) {
     };
 }
 
+function safeParseProvenance(rawProvenance) {
+    if (!rawProvenance) return null;
+    if (typeof rawProvenance === 'object') return rawProvenance;
+    if (typeof rawProvenance === 'string') {
+        try {
+            const parsed = JSON.parse(rawProvenance);
+            return parsed && typeof parsed === 'object' ? parsed : null;
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
+function normalizeFeedbackRuleId(ruleId) {
+    const trimmed = String(ruleId ?? '').trim();
+    if (!trimmed) return '';
+    if (/^(?:mem|nug|lego|git):/i.test(trimmed)) {
+        const colonIdx = trimmed.indexOf(':');
+        return `${trimmed.slice(0, colonIdx).toLowerCase()}:${trimmed.slice(colonIdx + 1)}`;
+    }
+    if (/^INV-LEGO-/i.test(trimmed)) return `lego:${trimmed}`;
+    if (/^cochange:/i.test(trimmed)) return `nug:${trimmed}`;
+    if (/^\d+$/.test(trimmed)) return `mem:${trimmed}`;
+    return trimmed;
+}
+
+function legacyRuleIdFromNormalized(normalizedId) {
+    const m = /^(?:mem|nug|lego):(.+)$/i.exec(normalizedId);
+    return m ? m[1] : null;
+}
+
+function lookupRuleWeight(ruleWeights, ruleKey, legacyId) {
+    if (ruleWeights.has(ruleKey)) return ruleWeights.get(ruleKey);
+    const legacyKey = String(legacyId);
+    if (ruleWeights.has(legacyKey)) return ruleWeights.get(legacyKey);
+    return 1.0;
+}
+
+function compareDeterministicCandidates(a, b) {
+    const catDiff = (DETERMINISTIC_CATEGORY_RANK[b.category] ?? 0) - (DETERMINISTIC_CATEGORY_RANK[a.category] ?? 0);
+    if (catDiff !== 0) return catDiff;
+    const driftDiff = (a.is_drifted ? 1 : 0) - (b.is_drifted ? 1 : 0);
+    if (driftDiff !== 0) return driftDiff;
+    const quoteDiff = (b.quoteMatched ? 1 : 0) - (a.quoteMatched ? 1 : 0);
+    if (quoteDiff !== 0) return quoteDiff;
+    const weightDiff = (b.weight ?? 1.0) - (a.weight ?? 1.0);
+    if (weightDiff !== 0) return weightDiff;
+    const numA = Number(a.id);
+    const numB = Number(b.id);
+    if (Number.isFinite(numA) && Number.isFinite(numB)) return numB - numA;
+    return String(b.id).localeCompare(String(a.id));
+}
+
 /**
  * Record developer feedback on an auditor nudge.
  * Feedback adjusts rule weights to prevent repeated false positives.
  */
-export async function recordNudgeFeedback({ rule_id, feedback, project, getDbFn = getProjectDb }) {
-    if (!rule_id || !feedback) {
+export async function recordNudgeFeedback({ rule_id, feedback, project, idempotency_key, getDbFn = getProjectDb }) {
+    const normalizedRuleId = normalizeFeedbackRuleId(rule_id);
+    if (!normalizedRuleId || typeof feedback !== 'string' || !feedback.trim()) {
         throw new McpError(ErrorCode.InvalidParams, "Missing rule_id or feedback");
     }
+    const cleanFeedback = feedback.trim();
+    if (!VALID_FEEDBACK_VALUES.has(cleanFeedback)) {
+        throw new McpError(
+            ErrorCode.InvalidParams,
+            `Invalid feedback '${cleanFeedback}'. Must be one of: helpful, unhelpful, false_positive.`
+        );
+    }
+
     const targetProject = project || detectCurrentProject();
     let weightDelta = 0.0;
-    if (feedback === 'helpful') weightDelta = 0.2;
-    else if (feedback === 'unhelpful') weightDelta = -0.3;
-    else if (feedback === 'false_positive') weightDelta = -0.6;
+    if (cleanFeedback === 'helpful') weightDelta = 0.2;
+    else if (cleanFeedback === 'unhelpful') weightDelta = -0.3;
+    else if (cleanFeedback === 'false_positive') weightDelta = -0.6;
 
-    // Record in SQLite
+    const cleanIdemKey = typeof idempotency_key === 'string' && idempotency_key.trim()
+        ? `${targetProject || ''}\0${normalizedRuleId}\0${cleanFeedback}\0${idempotency_key.trim()}`
+        : null;
+    if (cleanIdemKey && _seenFeedbackIdempotencyKeys.has(cleanIdemKey)) {
+        return {
+            content: [{
+                type: "text",
+                text: `[krusch-context] ✅ Feedback '${cleanFeedback}' for rule #${rule_id} already recorded (idempotent replay).`
+            }]
+        };
+    }
+
+    // Record in SQLite inside BEGIN IMMEDIATE transaction
     let persisted = false;
     let persistError = null;
     if (targetProject) {
         try {
             const db = await getDbFn(targetProject);
             if (db) {
-                const existing = db.prepare(`SELECT weight FROM auditor_feedback WHERE project = ? AND rule_id = ? ORDER BY id DESC LIMIT 1`).get(targetProject, String(rule_id));
-                const newWeight = existing ? Math.max(0.0, existing.weight + weightDelta) : Math.max(0.0, 1.0 + weightDelta);
-                db.prepare(`
-                    INSERT INTO auditor_feedback (project, rule_id, feedback, weight)
-                    VALUES (?, ?, ?, ?)
-                `).run(targetProject, String(rule_id), feedback, newWeight);
+                const legacyId = legacyRuleIdFromNormalized(normalizedRuleId);
+                withTransaction(db, () => {
+                    let existing = db.prepare(
+                        `SELECT weight FROM auditor_feedback WHERE project = ? AND rule_id = ? ORDER BY id DESC LIMIT 1`
+                    ).get(targetProject, normalizedRuleId);
+                    if (!existing && legacyId) {
+                        existing = db.prepare(
+                            `SELECT weight FROM auditor_feedback WHERE project = ? AND rule_id = ? ORDER BY id DESC LIMIT 1`
+                        ).get(targetProject, legacyId);
+                    }
+                    const baseWeight = existing && Number.isFinite(existing.weight) ? existing.weight : 1.0;
+                    const newWeight = Math.min(FEEDBACK_MAX_WEIGHT, Math.max(0.0, Number((baseWeight + weightDelta).toFixed(4))));
+                    db.prepare(`
+                        INSERT INTO auditor_feedback (project, rule_id, feedback, weight)
+                        VALUES (?, ?, ?, ?)
+                    `).run(targetProject, normalizedRuleId, cleanFeedback, newWeight);
+                });
                 persisted = true;
+                if (cleanIdemKey) {
+                    if (_seenFeedbackIdempotencyKeys.size >= MAX_SEEN_IDEMPOTENCY_KEYS) {
+                        const firstKey = _seenFeedbackIdempotencyKeys.values().next().value;
+                        _seenFeedbackIdempotencyKeys.delete(firstKey);
+                    }
+                    _seenFeedbackIdempotencyKeys.add(cleanIdemKey);
+                }
             }
         } catch (e) {
             persistError = e.message;
@@ -485,7 +595,7 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, getDbFn 
             isError: true,
             content: [{
                 type: "text",
-                text: `[krusch-context] ❌ Failed to record '${feedback}' feedback for rule #${rule_id}: ${persistError || 'project SQLite database unavailable'}.`
+                text: `[krusch-context] ❌ Failed to record '${cleanFeedback}' feedback for rule #${rule_id}: ${persistError || 'project SQLite database unavailable'}.`
             }]
         };
     }
@@ -493,7 +603,7 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, getDbFn 
     return {
         content: [{
             type: "text",
-            text: `[krusch-context] ✅ Recorded '${feedback}' feedback for rule #${rule_id}. Weight updated.`
+            text: `[krusch-context] ✅ Recorded '${cleanFeedback}' feedback for rule #${rule_id}. Weight updated.`
         }]
     };
 }
@@ -521,11 +631,18 @@ async function getRuleWeights(project) {
     try {
         const db = await getProjectDb(project);
         if (db) {
-            const rows = db.prepare(`SELECT rule_id, weight FROM auditor_feedback WHERE project = ? ORDER BY id DESC`).all(project);
+            const rows = db.prepare(`
+                SELECT rule_id, weight
+                FROM auditor_feedback
+                WHERE id IN (
+                    SELECT MAX(id)
+                    FROM auditor_feedback
+                    WHERE project = ?
+                    GROUP BY rule_id
+                )
+            `).all(project);
             for (const r of rows) {
-                if (!weights.has(r.rule_id)) {
-                    weights.set(r.rule_id, r.weight);
-                }
+                weights.set(String(r.rule_id), r.weight);
             }
         }
     } catch (e) {
@@ -545,49 +662,58 @@ export async function handleProactiveNudge({
     code,
     file_path,
     hook,
-    trigger = 'manual',
+    trigger,
     rule_id,
     feedback,
+    idempotency_key,
     project,
     _embedding
 } = {}) {
     const targetProject = project || detectCurrentProject();
-    const effectiveTrigger = (trigger || hook || 'manual').toLowerCase();
+    const rawTrigger = (typeof trigger === 'string' && trigger.trim())
+        ? trigger.trim()
+        : ((typeof hook === 'string' && hook.trim()) ? hook.trim() : 'manual');
+    const effectiveTrigger = rawTrigger.toLowerCase();
+    const safeFilePath = typeof file_path === 'string' ? file_path : '';
 
     // 1. If action is feedback, record and return
     if (action === 'feedback' || (rule_id && feedback)) {
-        return await recordNudgeFeedback({ rule_id, feedback, project: targetProject });
+        return await recordNudgeFeedback({ rule_id, feedback, idempotency_key, project: targetProject });
     }
 
     // 2. Reject/no-op on every_turn to avoid tool call explosion & audit fatigue
     if (effectiveTrigger === 'every_turn') {
-        return { 
-            content: [{ 
-                type: "text", 
-                text: "NO_NUDGES_REQUIRED (auditing disabled on every_turn to avoid spam; run on pre_commit or manual)" 
-            }] 
+        return {
+            content: [{
+                type: "text",
+                text: "NO_NUDGES_REQUIRED (auditing disabled on every_turn to avoid spam; run on pre_commit or manual)"
+            }]
         };
     }
 
     // 2. Parse candidate text to audit
-    let queryText = code || "";
+    let queryText = typeof code === 'string' ? code : '';
     if (!queryText && history) {
         if (Array.isArray(history)) {
-            const lastUser = history.slice().reverse().find(m => m.role === 'user');
-            queryText = lastUser ? (typeof lastUser.content === 'string' ? lastUser.content : JSON.stringify(lastUser.content)) : "";
+            const lastUser = history.slice().reverse().find(m => m && typeof m === 'object' && m.role === 'user');
+            if (lastUser && lastUser.content !== undefined && lastUser.content !== null) {
+                queryText = typeof lastUser.content === 'string'
+                    ? lastUser.content
+                    : JSON.stringify(lastUser.content);
+            }
         } else if (typeof history === 'string') {
             queryText = history;
         }
     }
 
-    if (!queryText.trim()) {
+    if (typeof queryText !== 'string' || !queryText.trim()) {
         return { content: [{ type: "text", text: "NO_NUDGES_REQUIRED" }] };
     }
 
-    // Bound maximum text to prevent regex DoS on massive diff dumps
-    if (queryText.length > 50000) {
-        queryText = queryText.slice(0, 50000);
-    }
+    // Bound maximum text to prevent regex DoS on massive diff dumps while matching lego-boilerplate-guard limit (262,144)
+    queryText = sliceUtf16Safe(queryText, MAX_DIFF_CHARS);
+    const isDiffInput = isUnifiedDiffText(queryText);
+    const diffTouchedFiles = isDiffInput ? extractDiffTouchedFiles(queryText) : [];
 
     // 3. Retrieve active project invariants & blockers
     const ruleWeights = await getRuleWeights(targetProject);
@@ -599,24 +725,28 @@ export async function handleProactiveNudge({
             projectDb = await getProjectDb(targetProject);
             if (projectDb) {
                 const rows = projectDb.prepare(`
-                    SELECT id, category, content, tags, embedding, provenance
+                    SELECT id, category, content, tags, embedding, embedding_blob, provenance
                     FROM ide_agent_memory
                     WHERE status = 'ACTIVE' AND category IN ('invariant', 'blocker', 'bug')
                 `).all();
 
                 for (const r of rows) {
-                    const weight = ruleWeights.has(String(r.id)) ? ruleWeights.get(String(r.id)) : 1.0;
+                    const ruleKey = `mem:${r.id}`;
+                    const weight = lookupRuleWeight(ruleWeights, ruleKey, r.id);
                     if (weight > 0.2) {
-                        const driftCheck = evaluateMemorySpanDrift(r, targetProject, projectDb);
+                        const prov = safeParseProvenance(r.provenance);
                         candidateRules.push({
                             id: r.id,
+                            ruleKey,
                             category: r.category,
                             content: r.content,
                             tags: r.tags || null,
                             embedding: r.embedding || null,
+                            embedding_blob: r.embedding_blob || null,
                             weight,
-                            provenance: driftCheck.provenance,
-                            is_drifted: driftCheck.is_drifted
+                            provenance: prov,
+                            is_drifted: Boolean(prov?.is_drifted),
+                            _rawRow: r
                         });
                     }
                 }
@@ -625,48 +755,75 @@ export async function handleProactiveNudge({
                 const nugs = projectDb.prepare(`SELECT key, value, embedding FROM ide_agent_nuggets`).all();
                 for (const n of nugs) {
                     if (/^cochange:/i.test(String(n.key || ''))) continue;
-                    const weight = ruleWeights.has(n.key) ? ruleWeights.get(n.key) : 1.0;
+                    const ruleKey = `nug:${n.key}`;
+                    const weight = lookupRuleWeight(ruleWeights, ruleKey, n.key);
                     if (weight > 0.2) {
                         candidateRules.push({
                             id: n.key,
+                            ruleKey,
                             category: 'nugget',
                             content: `${n.key}: ${n.value}`,
                             tags: null,
                             embedding: n.embedding || null,
-                            weight
+                            embedding_blob: null,
+                            weight,
+                            is_drifted: false
                         });
                     }
                 }
             }
         } catch (e) {
             console.warn(`[proactive-engine] SQLite rules query error: ${e.message}`);
+            return {
+                isError: true,
+                content: [{
+                    type: "text",
+                    text: `[krusch-context] ❌ Failed to load project rules for '${targetProject}': ${e.message}`
+                }]
+            };
         }
     }
 
     // 3b. Deterministic Lego Toolkit boilerplate-reinvention guard (INV-LEGO-01)
-    const legoFindings = detectHandRolledBoilerplate(queryText, file_path || '').filter((finding) => {
-        const w = ruleWeights.has(String(finding.id)) ? ruleWeights.get(String(finding.id)) : 1.0;
-        return w > 0.2;
-    });
+    const legoFindings = detectHandRolledBoilerplate(queryText, safeFilePath)
+        .filter((finding) => {
+            const w = lookupRuleWeight(ruleWeights, `lego:${finding.id}`, finding.id);
+            return w > 0.2;
+        })
+        .map((finding) => ({
+            ...finding,
+            ruleKey: `lego:${finding.id}`,
+            is_drifted: false
+        }));
 
-    // 3c. Deterministic Co-Change companion-file gate (INV-ALIGN-COCHANGE-03) on pre_commit / multi-file diffs
+    // 3c. Deterministic Co-Change companion-file gate (INV-ALIGN-COCHANGE-03) on pre_commit / multi-file diffs / single-file pre_commit
     const coChangeFindings = [];
     if (projectDb) {
         const { rules: coChangeRules, malformedRules } = extractProjectCoChangeRules({ projectDb, ruleWeights });
         if (coChangeRules.length > 0 || malformedRules.length > 0) {
-            const coChangeRuleIds = new Set([
-                ...coChangeRules.map((r) => String(r.id)),
-                ...malformedRules.map((r) => String(r.id))
-            ]);
+            const coChangeRuleKeys = new Set();
+            for (const r of coChangeRules) {
+                coChangeRuleKeys.add(typeof r.id === 'number' || /^\d+$/.test(String(r.id)) ? `mem:${r.id}` : `nug:${r.id}`);
+            }
+            for (const bad of malformedRules) {
+                coChangeRuleKeys.add(typeof bad.id === 'number' || /^\d+$/.test(String(bad.id)) ? `mem:${bad.id}` : `nug:${bad.id}`);
+            }
             for (let idx = candidateRules.length - 1; idx >= 0; idx--) {
-                if (coChangeRuleIds.has(String(candidateRules[idx].id))) {
+                if (coChangeRuleKeys.has(candidateRules[idx].ruleKey)) {
                     candidateRules.splice(idx, 1);
                 }
             }
-            if (effectiveTrigger !== 'pre_edit' && isUnifiedDiffText(queryText)) {
+            const shouldEvalCoChange =
+                effectiveTrigger !== 'pre_edit' &&
+                (isDiffInput || Boolean(safeFilePath));
+            if (shouldEvalCoChange) {
                 for (const bad of malformedRules) {
+                    const badRuleKey = typeof bad.id === 'number' || /^\d+$/.test(String(bad.id))
+                        ? `mem:${bad.id}`
+                        : `nug:${bad.id}`;
                     coChangeFindings.push({
                         id: bad.id,
+                        ruleKey: badRuleKey,
                         category: 'blocker',
                         content: `Invalid co-change rule syntax in '${bad.id}': ${bad.error}`,
                         is_drifted: false,
@@ -675,16 +832,22 @@ export async function handleProactiveNudge({
                 }
                 if (coChangeRules.length > 0) {
                     const coChangeEval = evaluateCoChangeRules({
-                        diff: queryText,
-                        changedFiles: file_path ? [file_path] : [],
+                        diff: isDiffInput ? queryText : '',
+                        changedFiles: safeFilePath ? [safeFilePath] : [],
                         rules: coChangeRules
                     });
                     for (const v of coChangeEval.violations) {
+                        const vRuleKey = typeof v.id === 'number' || /^\d+$/.test(String(v.id))
+                            ? `mem:${v.id}`
+                            : `nug:${v.id}`;
+                        const triggeredLabel = sliceUtf16Safe(v.triggeredBy.join(', '), MAX_TRIGGERED_BY_CHARS);
+                        const missingLabel = sliceUtf16Safe(v.missingAnyOf.join(' or '), MAX_TRIGGERED_BY_CHARS);
                         coChangeFindings.push({
                             id: v.id,
+                            ruleKey: vRuleKey,
                             category: v.category || 'invariant',
-                            content: `${v.description} (triggered by ${v.triggeredBy.join(', ')}; missing companion update in ${v.missingAnyOf.join(' or ')})`,
-                            is_drifted: false,
+                            content: `${sliceUtf16Safe(v.description, MAX_OUTPUT_CONTENT_CHARS)} (triggered by ${triggeredLabel}; missing companion update in ${missingLabel})`,
+                            is_drifted: Boolean(v.provenance?.is_drifted),
                             provenance: v.provenance || { citation: `Co-Change ${v.triggeredBy[0]}` }
                         });
                     }
@@ -695,7 +858,12 @@ export async function handleProactiveNudge({
 
     // 3d. Zero-LLM Old-Hunk & Pre-Edit Snippet `git blame -w -M` attribution (INV-ALIGN-BLAME-01)
     const blameFindings = projectDb
-        ? findBlamedDiffMemories(queryText, { filePath: file_path || '', targetProject, projectDb, ruleWeights })
+        ? findBlamedDiffMemories(queryText, { filePath: safeFilePath, targetProject, projectDb, ruleWeights })
+            .map((bf) => ({
+                ...bf,
+                ruleKey: bf.ruleKey || (String(bf.id).startsWith('git:') ? String(bf.id) : `mem:${bf.id}`),
+                is_drifted: Boolean(bf.is_drifted ?? bf.provenance?.is_drifted)
+            }))
         : [];
 
     if (
@@ -709,30 +877,36 @@ export async function handleProactiveNudge({
 
     // 4. Deterministic KruschNexus span/co-change/blame matching first, then hybrid IDF-stem + symbol + embedding scorer
     const activeViolations = [];
-    const seenIds = new Set();
+    const seenRuleKeys = new Set();
     for (const lf of legoFindings) {
         if (activeViolations.length >= 3) break;
-        activeViolations.push({ ...lf, is_drifted: false });
-        seenIds.add(String(lf.id));
+        if (seenRuleKeys.has(lf.ruleKey)) continue;
+        activeViolations.push(lf);
+        seenRuleKeys.add(lf.ruleKey);
     }
     for (const cf of coChangeFindings) {
         if (activeViolations.length >= 3) break;
-        if (seenIds.has(String(cf.id))) continue;
+        if (seenRuleKeys.has(cf.ruleKey)) continue;
         activeViolations.push(cf);
-        seenIds.add(String(cf.id));
+        seenRuleKeys.add(cf.ruleKey);
     }
-    for (const bf of blameFindings) {
-        if (activeViolations.length >= 3) break;
-        if (seenIds.has(String(bf.id))) continue;
-        activeViolations.push(bf);
-        seenIds.add(String(bf.id));
-    }
-    const lowerQuery = queryText.toLowerCase();
-    const lowerFilePath = (file_path || '').toLowerCase();
 
+    const lowerQuery = queryText.toLowerCase();
+    const lowerFilePath = safeFilePath.toLowerCase();
+    const lowerDiffFiles = diffTouchedFiles.map((f) => f.toLowerCase());
+    const deterministicMatches = [];
+    const deterministicSeen = new Set();
+
+    // Collect ALL blame findings before ranking and slicing to top 3
+    for (const bf of blameFindings) {
+        if (seenRuleKeys.has(bf.ruleKey) || deterministicSeen.has(bf.ruleKey)) continue;
+        deterministicMatches.push({ ...bf, quoteMatched: false });
+        deterministicSeen.add(bf.ruleKey);
+    }
+
+    // Collect ALL span-matched candidate rules before ranking and slicing to top 3
     for (const rule of candidateRules) {
-        if (activeViolations.length >= 3) break;
-        if (seenIds.has(String(rule.id))) continue;
+        if (seenRuleKeys.has(rule.ruleKey) || deterministicSeen.has(rule.ruleKey)) continue;
         const prov = rule.provenance;
         if (!prov) continue;
         const provFile = (prov.file || '').toLowerCase();
@@ -741,62 +915,92 @@ export async function handleProactiveNudge({
         const fileMatched = Boolean(
             (provFile && (
                 matchesFilePathBoundary(lowerFilePath, provFile) ||
-                lowerQuery.includes(provFile)
+                lowerDiffFiles.some((df) => matchesFilePathBoundary(df, provFile))
             )) ||
             (movedProvFile && (
                 matchesFilePathBoundary(lowerFilePath, movedProvFile) ||
-                lowerQuery.includes(movedProvFile)
+                lowerDiffFiles.some((df) => matchesFilePathBoundary(df, movedProvFile))
             ))
         );
-        const quoteMatched = quotedSpan && lowerQuery.includes(quotedSpan);
+        const quoteMatched = Boolean(quotedSpan && lowerQuery.includes(quotedSpan));
         if (fileMatched || quoteMatched) {
-            activeViolations.push({ ...rule, spanMatched: true });
-            seenIds.add(String(rule.id));
+            deterministicMatches.push({ ...rule, spanMatched: true, quoteMatched });
+            deterministicSeen.add(rule.ruleKey);
         }
+    }
+
+    deterministicMatches.sort(compareDeterministicCandidates);
+    for (const dm of deterministicMatches) {
         if (activeViolations.length >= 3) break;
+        activeViolations.push(dm);
+        seenRuleKeys.add(dm.ruleKey);
     }
 
     if (activeViolations.length < 3) {
-        const remainingRules = candidateRules.filter(r => !seenIds.has(String(r.id)));
+        const remainingRules = candidateRules.filter(r => !seenRuleKeys.has(r.ruleKey));
         if (remainingRules.length > 0) {
             const idfMap = computeRuleIdfMap(candidateRules);
+            const slotsRemaining = 3 - activeViolations.length;
 
-            let queryEmbedding = null;
-            if (_embedding && !isSyntheticConstantVector(_embedding)) {
-                queryEmbedding = _embedding;
-            } else if (isEmbeddingProviderConfigured()) {
-                const hasRealRuleVector = remainingRules.some(r => {
-                    if (!r.embedding) return false;
-                    const vec = getParsedEmbedding(r.embedding);
-                    return Boolean(vec && !isSyntheticConstantVector(vec));
-                });
-                if (hasRealRuleVector) {
-                    try {
-                        const computed = await getEmbedding(queryText.slice(0, 2000), { mode: 'query', domain: 'memory' });
-                        if (computed && !isSyntheticConstantVector(computed)) {
-                            queryEmbedding = computed;
-                        }
-                    } catch {
-                        queryEmbedding = null;
-                    }
-                }
-            }
-
-            const queryCtx = buildQueryNudgeContext(queryText, queryEmbedding);
-            const scoredCandidates = [];
+            // Phase 4a: Evaluate deterministic symbol/stem qualification FIRST before any network embedding call
+            const detQueryCtx = buildQueryNudgeContext(queryText, null);
+            const detScored = [];
+            const unqualifiedWithVector = [];
 
             for (const rule of remainingRules) {
-                const scored = scoreRuleRelevance(rule, queryCtx, idfMap);
+                const scored = scoreRuleRelevance(rule, detQueryCtx, idfMap);
                 if (scored.qualifies) {
-                    scoredCandidates.push({
+                    detScored.push({
                         rule,
                         effectiveScore: scored.effectiveScore,
                         relevanceScore: scored.relevanceScore
                     });
+                } else if (rule.embedding || rule.embedding_blob) {
+                    unqualifiedWithVector.push(rule);
                 }
             }
 
-            scoredCandidates.sort((a, b) => {
+            let finalScored = detScored;
+
+            // Phase 4b: Compute query embedding only if remaining slots aren't already filled and unqualified rules have vectors
+            if (detScored.length < slotsRemaining && unqualifiedWithVector.length > 0) {
+                let queryEmbedding = null;
+                if (_embedding && !isSyntheticConstantVector(_embedding)) {
+                    queryEmbedding = _embedding;
+                } else if (isEmbeddingProviderConfigured()) {
+                    const hasRealRuleVector = unqualifiedWithVector.some(r => {
+                        const vec = getParsedEmbedding(r.embedding, r.embedding_blob);
+                        return Boolean(vec && !isSyntheticConstantVector(vec));
+                    });
+                    if (hasRealRuleVector) {
+                        try {
+                            const computed = await getEmbedding(sliceUtf16Safe(queryText, 2000), { mode: 'query', domain: 'memory' });
+                            if (computed && !isSyntheticConstantVector(computed)) {
+                                queryEmbedding = computed;
+                            }
+                        } catch {
+                            queryEmbedding = null;
+                        }
+                    }
+                }
+
+                if (queryEmbedding) {
+                    const semQueryCtx = buildQueryNudgeContext(queryText, queryEmbedding);
+                    finalScored = [];
+                    for (const rule of remainingRules) {
+                        const scored = scoreRuleRelevance(rule, semQueryCtx, idfMap);
+                        if (scored.qualifies) {
+                            finalScored.push({
+                                rule,
+                                effectiveScore: scored.effectiveScore,
+                                relevanceScore: scored.relevanceScore
+                            });
+                        }
+                    }
+                }
+            }
+
+            finalScored.sort((a, b) => {
                 if (b.effectiveScore !== a.effectiveScore) {
                     return b.effectiveScore - a.effectiveScore;
                 }
@@ -806,11 +1010,10 @@ export async function handleProactiveNudge({
                 return String(a.rule.id).localeCompare(String(b.rule.id));
             });
 
-            const slotsRemaining = 3 - activeViolations.length;
-            for (let i = 0; i < Math.min(slotsRemaining, scoredCandidates.length); i++) {
-                const picked = scoredCandidates[i].rule;
+            for (let i = 0; i < Math.min(slotsRemaining, finalScored.length); i++) {
+                const picked = finalScored[i].rule;
                 activeViolations.push(picked);
-                seenIds.add(picked.id);
+                seenRuleKeys.add(picked.ruleKey);
             }
         }
     }
@@ -819,8 +1022,23 @@ export async function handleProactiveNudge({
         return { content: [{ type: "text", text: "NO_NUDGES_REQUIRED" }] };
     }
 
+    // Lazily evaluate live span drift ONLY on the <= 3 selected memory rules that aren't already marked drifted
+    if (projectDb && targetProject) {
+        for (const v of activeViolations) {
+            if (v._rawRow && v.provenance?.file && !v.is_drifted) {
+                try {
+                    const driftCheck = evaluateMemorySpanDrift(v._rawRow, targetProject, projectDb);
+                    v.provenance = driftCheck.provenance;
+                    v.is_drifted = driftCheck.is_drifted;
+                } catch {
+                    // Keep stored provenance if live drift check fails (e.g., read-only DB)
+                }
+            }
+        }
+    }
+
     // 5. Format concise Markdown findings (capped to 1-3)
-    const triggerLabel = file_path || hook || trigger || 'manual';
+    const triggerLabel = safeFilePath || rawTrigger;
     let output = `### 🛡️ Invariant Check (${triggerLabel})\n\n`;
     output += `Found ${activeViolations.length} relevant active invariant(s) for this action:\n\n`;
 
@@ -833,7 +1051,8 @@ export async function handleProactiveNudge({
         const badge = cit
             ? (v.is_drifted ? driftedBadge : ` *[Anchor: ${cit}]*`)
             : '';
-        output += `* **Rule #${v.id}** [${v.category}]${badge}: ${v.content}\n`;
+        const boundedContent = sliceUtf16Safe(v.content, MAX_OUTPUT_CONTENT_CHARS);
+        output += `* **Rule #${v.id}** [${v.category}]${badge}: ${boundedContent}\n`;
     }
     output += `\n*If this nudge is unhelpful or a false positive, call 'nudge' with action: 'feedback', rule_id: '<id>', feedback: 'false_positive'.*`;
 

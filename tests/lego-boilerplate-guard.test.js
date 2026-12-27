@@ -558,6 +558,77 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         ].join('\n');
         assert.deepEqual(detectHandRolledBoilerplate(cleanWebhookCode, 'projects/demo-api/src/webhook.js'), []);
     });
+
+    await t.test('14. Wave 2C regressions: DatabaseSync, plain diff -u delete isolation, useEffect abort scoping & string/comment masking', () => {
+        // S3A-33: INV-LEGO-DB detects node:sqlite + new DatabaseSync( and exempts @krusch/toolkit/sqlite openSqliteDb
+        const rawNodeSqlite = [
+            "import { DatabaseSync } from 'node:sqlite';",
+            "const db = new DatabaseSync('./data.db');"
+        ].join('\n');
+        const nodeSqliteFindings = detectHandRolledBoilerplate(rawNodeSqlite, 'projects/demo-app/src/store.js');
+        assert.equal(nodeSqliteFindings.length, 1);
+        assert.equal(nodeSqliteFindings[0].id, 'INV-LEGO-DB');
+        assert.match(nodeSqliteFindings[0].content, /openSqliteDb/);
+
+        const safeNodeSqlite = [
+            "import { openSqliteDb } from '@krusch/toolkit/sqlite';",
+            "import { DatabaseSync } from 'node:sqlite';",
+            "const db = openSqliteDb('./data.db', { DatabaseSync });"
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(safeNodeSqlite, 'projects/demo-app/src/store.js'), []);
+
+        // S3A-32: Plain `diff -u` (no `diff --git`) deleting file2 must NOT drop boilerplate findings from file1
+        const plainDiffU = [
+            '--- projects/demo-app/src/db.js',
+            '+++ projects/demo-app/src/db.js',
+            '@@ -0,0 +1,2 @@',
+            "+import pg from 'pg';",
+            '+export const pool = new pg.Pool();',
+            '--- projects/demo-app/src/removed.js',
+            '+++ /dev/null',
+            '@@ -1,2 +0,0 @@',
+            '-export const old = true;',
+            '-export const val = 2;'
+        ].join('\n');
+        const plainDiffFindings = detectHandRolledBoilerplate(plainDiffU);
+        assert.equal(plainDiffFindings.length, 1);
+        assert.equal(plainDiffFindings[0].id, 'INV-LEGO-DB');
+        assert.equal(plainDiffFindings[0].provenance.file, 'projects/demo-app/src/db.js');
+
+        // S3A-34: REACT_ABORT_SAFE_RE is scoped to individual useEffect body span
+        const mixedEffects = [
+            "import { useEffect } from 'react';",
+            'export function DualEffects() {',
+            '  const signal = "unrelated-string";',
+            '  useEffect(() => {',
+            "    fetch('/api/unaborted').then((r) => r.json());",
+            '  }, []);',
+            '  useEffect(() => {',
+            '    const controller = new AbortController();',
+            "    fetch('/api/aborted', { signal: controller.signal });",
+            '    return () => controller.abort();',
+            '  }, []);',
+            '  return signal;',
+            '}'
+        ].join('\n');
+        const reactScopedFindings = detectHandRolledBoilerplate(mixedEffects, 'projects/demo-ui/src/DualEffects.jsx');
+        assert.equal(reactScopedFindings.length, 1);
+        assert.equal(reactScopedFindings[0].id, 'INV-LEGO-REACT-FETCH');
+
+        // S3A-35: String literals mentioning constructor do not trigger, while inline /*...*/ comment emits space
+        const stringDoc = [
+            'export const help = "Never call new pg.Pool() directly";'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(stringDoc, 'projects/demo-app/src/help.js'), []);
+
+        const commentSplit = [
+            "import pg from 'pg';",
+            'export const p = new/*comment*/pg.Pool();'
+        ].join('\n');
+        const splitFindings = detectHandRolledBoilerplate(commentSplit, 'projects/demo-app/src/pool.js');
+        assert.equal(splitFindings.length, 1);
+        assert.equal(splitFindings[0].id, 'INV-LEGO-DB');
+    });
 });
 
 

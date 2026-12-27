@@ -1,23 +1,65 @@
 import { pool } from '../db/pool.js';
 import { getEmbedding } from './embedding-helper.js';
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { getProjectDb, cosineSimilarity, getParsedEmbedding, pushProjectMemory } from './sqlite-engine.js';
+import { getProjectDb, cosineSimilarity, getParsedEmbedding, pushProjectMemory, parseUtcTimestamp } from './sqlite-engine.js';
 import { getStorageMode } from './storage-adapter.js';
 import { detectCurrentProject } from './project-helper.js';
 import { scanForSecretLeak } from './memory-engine.js';
 
 const VALID_KINDS = new Set(['project', 'user', 'agent']);
 
+function isPgEnvConfigured() {
+    return Boolean(process.env.DATABASE_URL || process.env.DBOS_DATABASE_URL || process.env.DB_PASSWORD);
+}
+
+function isPermanentPgError(err) {
+    const code = typeof err?.code === 'string' ? err.code : '';
+    return code.startsWith('22') || code.startsWith('23') || code.startsWith('42');
+}
+
+function shouldQueryLocalSqlite(targetProject, kinds) {
+    return Boolean(targetProject) && (!Array.isArray(kinds) || kinds.length === 0 || kinds.includes('project'));
+}
+
+function validatePositiveLimit(limit, defaultVal = 3) {
+    if (limit === undefined || limit === null) return defaultVal;
+    const num = Number(limit);
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num <= 0) {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid limit: ${limit}. Must be a positive finite integer.`);
+    }
+    return Math.min(num, 100);
+}
+
+function nuggetDedupKey(row, targetProject = null) {
+    const kind = row.kind || 'project';
+    if (kind === 'project') {
+        const src = String(row.source || '');
+        const scope = row.project
+            ?? (src.startsWith('sqlite:') ? src.slice(7) : null)
+            ?? targetProject
+            ?? '';
+        return `project:${scope}:${row.key}`;
+    }
+    const scope = row.project ?? 'global';
+    return `${kind}:${scope}:${row.key}`;
+}
+
+function toUtcMs(raw) {
+    const d = parseUtcTimestamp(raw);
+    return d ? d.getTime() : 0;
+}
+
 /**
- * Store a short, durable nugget fact. UPSERTs by key.
+ * Store a short, durable nugget fact. UPSERTs by (project, key).
  * @param {object} params
  * @param {string} params.key - Unique identifier for the nugget
  * @param {string} params.value - The fact content to store
  * @param {string} [params.kind='project'] - One of 'project', 'user', 'agent'
- * @param {string} [params.active_project] - Project context for SQLite isolation
+ * @param {string} [params.project] - Project context for isolation (takes precedence over active_project)
+ * @param {string} [params.active_project] - Optional alias for project
  * @returns {Promise<{content: Array}>} MCP tool response
  */
-export async function nuggetRemember({ key, value, content, kind = 'project', active_project, project, _embedding }) {
+export async function nuggetRemember({ key, value, content, kind = 'project', active_project, project, _embedding, _pool = pool }) {
     const resolvedValue = value ?? content;
     if (!key || !resolvedValue) throw new McpError(ErrorCode.InvalidParams, "Missing key or value");
     if (!VALID_KINDS.has(kind)) throw new McpError(ErrorCode.InvalidParams, `Invalid kind: ${kind}. Must be one of: ${[...VALID_KINDS].join(', ')}`);
@@ -31,58 +73,93 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
     }
 
     const mode = getStorageMode();
-    const targetProject = active_project || project || (mode === 'sqlite' ? detectCurrentProject() : null);
-    const embeddingArray = _embedding || await getEmbedding(resolvedValue);
+    const explicitProject = project || active_project || null;
+    const targetProject = explicitProject || (mode === 'sqlite' || kind === 'project' ? (detectCurrentProject() || 'default') : null);
+    const pgProject = kind === 'project' ? targetProject : null;
+    const embeddingArray = _embedding !== undefined ? _embedding : await getEmbedding(resolvedValue);
     const embeddingStr = embeddingArray ? `[${embeddingArray.join(',')}]` : null;
 
-    if (kind === 'project' && targetProject) {
+    if (kind === 'project' && targetProject && mode !== 'postgres') {
         const localDb = await getProjectDb(targetProject);
         if (localDb) {
             localDb.prepare(`
-                INSERT INTO ide_agent_nuggets (key, value, kind, embedding, created_at, updated_at, pg_synced)
-                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)
+                INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)
                 ON CONFLICT (key) DO UPDATE 
-                SET value = excluded.value, kind = excluded.kind, embedding = excluded.embedding, updated_at = CURRENT_TIMESTAMP, pg_synced = 0
-            `).run(key, resolvedValue, kind, embeddingStr);
+                SET project = excluded.project, value = excluded.value, kind = excluded.kind, embedding = excluded.embedding, updated_at = CURRENT_TIMESTAMP, pg_synced = 0
+            `).run(key, targetProject, resolvedValue, kind, embeddingStr);
             
             // Asynchronous write-behind (Compute Cache -> Object Storage)
-            pushProjectMemory(targetProject, localDb).catch(e =>
+            pushProjectMemory(targetProject, localDb, _pool).catch(e =>
                 console.error(`[nuggets-engine] Async push failed for ${targetProject}:`, e)
             );
 
-            return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/memory.db) for project '${targetProject}': '${key}'` }] };
+            return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/context.db) for project '${targetProject}': '${key}'` }] };
         }
     }
 
     let client = null;
+    let pgErr = null;
     try {
-        if (!embeddingStr) throw new Error('Offline mode: skipping PostgreSQL vector insert');
-        client = await pool.connect();
-        await client.query(`
-            INSERT INTO ide_agent_nuggets (key, value, kind, embedding)
-            VALUES ($1, $2, $3, $4::vector)
-            ON CONFLICT (key) DO UPDATE 
-            SET value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
-            RETURNING id
-        `, [key, resolvedValue, kind, embeddingStr]);
-        return { content: [{ type: "text", text: `[krusch-context] 🧠 Global Nugget remembered (Postgres): '${key}'` }] };
-    } catch (err) {
-        console.warn(`[nuggets-engine] PostgreSQL unavailable for global nugget: ${err.message}`);
-        const fallbackProject = targetProject || detectCurrentProject() || 'default';
-        const localDb = await getProjectDb(fallbackProject);
-        if (localDb) {
-            localDb.prepare(`
-                INSERT INTO ide_agent_nuggets (key, value, kind, embedding, created_at, updated_at, pg_synced)
-                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)
+        client = await _pool.connect();
+        try {
+            await client.query(`
+                INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
+                VALUES ($1, $2, $3, $4, $5::vector)
+                ON CONFLICT (COALESCE(project, ''), key) DO UPDATE 
+                SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
+                RETURNING id
+            `, [pgProject, key, resolvedValue, kind, embeddingStr]);
+        } catch (conflictErr) {
+            if (conflictErr?.code !== '42P10') throw conflictErr;
+            const legacyRes = await client.query(`
+                INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
+                VALUES ($1, $2, $3, $4, $5::vector)
                 ON CONFLICT (key) DO UPDATE 
-                SET value = excluded.value, kind = excluded.kind, embedding = excluded.embedding, updated_at = CURRENT_TIMESTAMP, pg_synced = 0
-            `).run(key, resolvedValue, kind, embeddingStr);
-            return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/memory.db) [PG fallback]: '${key}'` }] };
+                SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
+                WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
+                RETURNING id
+            `, [pgProject, key, resolvedValue, kind, embeddingStr]);
+            if (!legacyRes || (legacyRes.rowCount === 0 && (!Array.isArray(legacyRes.rows) || legacyRes.rows.length === 0))) {
+                const dupErr = new Error(`Nugget key '${key}' collides with another project on legacy global UNIQUE(key) constraint; run db/migrate_v21_sync_parity.sql.`);
+                dupErr.code = '23505';
+                throw dupErr;
+            }
         }
-        throw err;
+        return {
+            content: [{
+                type: "text",
+                text: pgProject
+                    ? `[krusch-context] 🧠 Nugget remembered (Postgres) for project '${pgProject}': '${key}'`
+                    : `[krusch-context] 🧠 Global Nugget remembered (Postgres): '${key}'`
+            }]
+        };
+    } catch (err) {
+        pgErr = err;
     } finally {
-        if (client) client.release();
+        if (client) {
+            client.release();
+            client = null;
+        }
     }
+
+    if (isPermanentPgError(pgErr)) {
+        throw pgErr;
+    }
+
+    console.warn(`[nuggets-engine] PostgreSQL unavailable for nugget '${key}': ${pgErr?.message || pgErr}`);
+    const fallbackProject = targetProject || detectCurrentProject() || 'default';
+    const localDb = await getProjectDb(fallbackProject);
+    if (localDb) {
+        localDb.prepare(`
+            INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
+            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)
+            ON CONFLICT (key) DO UPDATE 
+            SET project = excluded.project, value = excluded.value, kind = excluded.kind, embedding = excluded.embedding, updated_at = CURRENT_TIMESTAMP, pg_synced = 0
+        `).run(key, pgProject ?? fallbackProject, resolvedValue, kind, embeddingStr);
+        return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/context.db) [PG fallback]: '${key}'` }] };
+    }
+    throw pgErr;
 }
 
 
@@ -92,66 +169,78 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
  * @param {string} params.query - Semantic search query
  * @param {string[]} [params.kinds] - Filter by kind ('project', 'user', 'agent')
  * @param {number} [params.limit=3] - Max results to return
- * @param {string} [params.active_project] - Project context for SQLite isolation
- * @param {string} [params.project] - Optional alias for active_project
+ * @param {string} [params.project] - Project context for isolation (takes precedence over active_project)
+ * @param {string} [params.active_project] - Optional alias for project
  * @returns {Promise<{content: Array}>} MCP tool response
  */
-export async function nuggetNudges({ query, context, kinds, limit = 3, active_project, project, _embedding }) {
+export async function nuggetNudges({ query, context, kinds, limit = 3, active_project, project, _embedding, _pool = pool }) {
     const resolvedQuery = query ?? context;
     if (!resolvedQuery && !_embedding) throw new McpError(ErrorCode.InvalidParams, "Missing query or embedding");
+    const safeLimit = validatePositiveLimit(limit, 3);
 
     const mode = getStorageMode();
-    const targetProject = active_project || project || (mode === 'sqlite' ? detectCurrentProject() : null);
-    const embeddingArray = _embedding || await getEmbedding(resolvedQuery, { mode: 'query', domain: 'memory' });
+    const targetProject = project || active_project || (mode === 'sqlite' ? (detectCurrentProject() || 'default') : null);
+    const embeddingArray = _embedding !== undefined ? _embedding : await getEmbedding(resolvedQuery, { mode: 'query', domain: 'memory' });
 
     let combinedResults = [];
+    let pgError = null;
 
-    // 1. Fetch from Global Postgres (only when in postgres mode or when no local project is targeted)
+    // 1. Fetch from Postgres (scoped by project + global NULL rows; never leak other projects)
     if (embeddingArray && (mode === 'postgres' || !targetProject)) {
         let client = null;
         try {
-            client = await pool.connect();
+            client = await _pool.connect();
             const embeddingStr = `[${embeddingArray.join(',')}]`;
-            const fetchLimit = limit * 2;
+            const fetchLimit = safeLimit * 2;
 
+            const params = [embeddingStr];
             let sql = `
-                SELECT key, value, kind, created_at, (embedding <=> $1::vector) as distance, 'global' as source
+                SELECT key, project, value, kind, created_at, (embedding <=> $1::vector) as distance, 'global' as source
                 FROM ide_agent_nuggets
                 WHERE embedding IS NOT NULL
             `;
-            let params = [embeddingStr];
-            
-            if (kinds && kinds.length > 0) {
-                sql += ` AND kind = ANY($2)`;
-                params.push(kinds);
+
+            if (targetProject) {
+                params.push(targetProject);
+                sql += ` AND (project = $${params.length} OR project IS NULL)`;
+            } else {
+                sql += ` AND project IS NULL`;
             }
-            
-            sql += ` ORDER BY embedding <=> $1::vector LIMIT $${params.length + 1}`;
+
+            if (Array.isArray(kinds) && kinds.length > 0) {
+                params.push(kinds);
+                sql += ` AND kind = ANY($${params.length})`;
+            }
+
             params.push(fetchLimit);
+            sql += ` ORDER BY embedding <=> $1::vector LIMIT $${params.length}`;
 
             const res = await client.query(sql, params);
-            combinedResults.push(...res.rows);
-        } catch (_) {
-            // Postgres unreachable or table missing; proceed to local SQLite
+            if (Array.isArray(res?.rows)) {
+                combinedResults.push(...res.rows);
+            }
+        } catch (err) {
+            pgError = err?.message || String(err);
         } finally {
             if (client) client.release();
         }
     }
 
-    // 2. Fetch from Local SQLite if project is provided and 'project' kind is allowed
-    if (targetProject && (!kinds || kinds.includes('project'))) {
+    // 2. Fetch from Local SQLite if project is targeted and kinds is omitted, empty, or includes 'project'
+    if (shouldQueryLocalSqlite(targetProject, kinds)) {
         const localDb = await getProjectDb(targetProject);
         if (localDb) {
-            let sql = `SELECT key, value, kind, created_at, embedding FROM ide_agent_nuggets`;
-            if (kinds && kinds.length > 0) {
+            let sql = `SELECT key, project, value, kind, created_at, embedding FROM ide_agent_nuggets`;
+            const hasKindsFilter = Array.isArray(kinds) && kinds.length > 0;
+            if (hasKindsFilter) {
                 const placeholders = kinds.map(() => '?').join(',');
                 sql += ` WHERE kind IN (${placeholders})`;
             }
-            
+
             const stmt = localDb.prepare(sql);
-            const localRows = kinds && kinds.length > 0 ? stmt.all(...kinds) : stmt.all();
+            const localRows = hasKindsFilter ? stmt.all(...kinds) : stmt.all();
             const qTokens = String(resolvedQuery || '').toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length >= 3);
-            
+
             for (const row of localRows) {
                 if (embeddingArray && row.embedding) {
                     const dbEmbedding = getParsedEmbedding(row.embedding);
@@ -159,6 +248,7 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
                         const similarity = cosineSimilarity(embeddingArray, dbEmbedding);
                         combinedResults.push({
                             key: row.key,
+                            project: row.project ?? targetProject,
                             value: row.value,
                             kind: row.kind,
                             created_at: row.created_at,
@@ -174,6 +264,7 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
                     if (hits > 0) {
                         combinedResults.push({
                             key: row.key,
+                            project: row.project ?? targetProject,
                             value: row.value,
                             kind: row.kind,
                             created_at: row.created_at,
@@ -186,17 +277,32 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
         }
     }
 
-    // 3. Sort and limit
-    combinedResults.sort((a, b) => a.distance - b.distance);
-    combinedResults = combinedResults.slice(0, limit);
+    // 3. Deduplicate by (scope, key), sort by distance, and limit
+    const deduped = new Map();
+    for (const r of combinedResults) {
+        const dk = nuggetDedupKey(r, targetProject);
+        const prev = deduped.get(dk);
+        if (!prev || Number(r.distance) < Number(prev.distance)) {
+            deduped.set(dk, r);
+        }
+    }
+    combinedResults = [...deduped.values()]
+        .sort((a, b) => Number(a.distance) - Number(b.distance))
+        .slice(0, safeLimit);
 
     if (combinedResults.length === 0) {
+        if (pgError) {
+            return { content: [{ type: "text", text: `=== 💎 Steering Nuggets ===\n\n⚠️ PostgreSQL error while querying nuggets: ${pgError}` }] };
+        }
         return { content: [{ type: "text", text: `=== 💎 Steering Nuggets ===\n\nNo relevant nudges found.` }] };
     }
 
     let output = `=== 💎 Steering Nuggets ===\n`;
     for (const r of combinedResults) {
         output += `\n[${r.kind}] ${r.key}:\n${r.value}\n`;
+    }
+    if (pgError) {
+        output += `\n[Note: PostgreSQL unavailable (${pgError}); showing local SQLite results only.]\n`;
     }
     return { content: [{ type: "text", text: output }] };
 }
@@ -205,19 +311,21 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
  * Delete a specific nugget by key.
  * @param {object} params
  * @param {string} params.key - The nugget key to delete
- * @param {string} [params.active_project] - Project context for SQLite isolation
- * @param {string} [params.project] - Optional alias for active_project
+ * @param {string} [params.project] - Project context for isolation (takes precedence over active_project)
+ * @param {string} [params.active_project] - Optional alias for project
  * @returns {Promise<{content: Array}>} MCP tool response
  */
-export async function nuggetForget({ key, active_project, project }) {
+export async function nuggetForget({ key, active_project, project, _pool = pool }) {
     if (!key) throw new McpError(ErrorCode.InvalidParams, "Missing key");
 
     const mode = getStorageMode();
-    const targetProject = active_project || project || (mode === 'sqlite' ? detectCurrentProject() : null);
+    const explicitProject = project || active_project || null;
+    const targetProject = explicitProject || detectCurrentProject() || 'default';
     let deletedSqlite = false;
     let deletedPg = false;
+    let pgError = null;
 
-    // 1. Delete from SQLite if targetProject is provided
+    // 1. Delete from SQLite (using consistent fallback project matching nuggetRemember)
     if (targetProject) {
         const localDb = await getProjectDb(targetProject);
         if (localDb) {
@@ -228,25 +336,34 @@ export async function nuggetForget({ key, active_project, project }) {
         }
     }
 
-    // 2. Also delete from Global Postgres when configured or in postgres mode
-    if (mode === 'postgres' || !targetProject || process.env.DATABASE_URL || process.env.DB_PASSWORD) {
+    // 2. Also delete from Postgres when configured, in postgres mode, or when a mock pool is injected
+    if (mode === 'postgres' || !explicitProject || _pool !== pool || isPgEnvConfigured()) {
         try {
             const res = targetProject
-                ? await pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND (project = $2 OR project IS NULL) RETURNING key`, [key, targetProject])
-                : await pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 RETURNING key`, [key]);
+                ? await _pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND (project = $2 OR project IS NULL) RETURNING key`, [key, targetProject])
+                : await _pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL RETURNING key`, [key]);
             if (res && res.rowCount > 0) {
                 deletedPg = true;
             }
-        } catch (_) {
-            // Fall through if Postgres is unreachable
+        } catch (err) {
+            pgError = err?.message || String(err);
         }
     }
 
+    if (deletedSqlite && pgError) {
+        return { content: [{ type: "text", text: `[krusch-context] ⚠️ Deleted nugget '${key}' locally from SQLite (.agent/context.db), but PostgreSQL delete failed (${pgError}); it may reappear on next sync.` }] };
+    }
+    if (deletedSqlite && deletedPg) {
+        return { content: [{ type: "text", text: `[krusch-context] 🗑️ Forgot nugget from SQLite (.agent/context.db) and Postgres: ${key}` }] };
+    }
     if (deletedSqlite) {
-        return { content: [{ type: "text", text: `[krusch-context] 🗑️ Forgot nugget natively from SQLite (.agent/memory.db): ${key}` }] };
+        return { content: [{ type: "text", text: `[krusch-context] 🗑️ Forgot nugget natively from SQLite (.agent/context.db): ${key}` }] };
     }
     if (deletedPg) {
         return { content: [{ type: "text", text: `[krusch-context] 🗑️ Forgot global nugget (Postgres): ${key}` }] };
+    }
+    if (pgError) {
+        return { content: [{ type: "text", text: `[krusch-context] ⚠️ Failed to forget nugget '${key}' from PostgreSQL: ${pgError}` }] };
     }
     return { content: [{ type: "text", text: `[krusch-context] ⚠️ No nugget found with key: ${key}` }] };
 }
@@ -255,52 +372,69 @@ export async function nuggetForget({ key, active_project, project }) {
  * List all saved nuggets chronologically.
  * @param {object} params
  * @param {string[]} [params.kinds] - Filter by kind ('project', 'user', 'agent')
- * @param {string} [params.active_project] - Project context for SQLite isolation
- * @param {string} [params.project] - Optional alias for active_project
+ * @param {string} [params.project] - Project context for isolation (takes precedence over active_project)
+ * @param {string} [params.active_project] - Optional alias for project
  * @returns {Promise<{content: Array}>} MCP tool response
  */
-export async function nuggetList({ kinds, active_project, project }) {
+export async function nuggetList({ kinds, active_project, project, _pool = pool }) {
     const mode = getStorageMode();
-    const targetProject = active_project || project || (mode === 'sqlite' ? detectCurrentProject() : null);
+    const targetProject = project || active_project || (mode === 'sqlite' ? (detectCurrentProject() || 'default') : null);
     let combinedResults = [];
+    let pgError = null;
 
-    // 1. Fetch from Global Postgres (if in postgres mode or no local project)
+    // 1. Fetch from Postgres (scoped by project + global NULL rows; never leak other projects)
     if (mode === 'postgres' || !targetProject) {
         let client = null;
         try {
-            client = await pool.connect();
-            let sql = `SELECT key, value, kind, created_at, updated_at, 'global' as source FROM ide_agent_nuggets`;
-            let params = [];
-            if (kinds && kinds.length > 0) {
-                sql += ` WHERE kind = ANY($1)`;
-                params.push(kinds);
+            client = await _pool.connect();
+            const whereClauses = [];
+            const params = [];
+
+            if (targetProject) {
+                params.push(targetProject);
+                whereClauses.push(`(project = $${params.length} OR project IS NULL)`);
+            } else {
+                whereClauses.push(`project IS NULL`);
             }
-            sql += ` ORDER BY updated_at DESC`;
+
+            if (Array.isArray(kinds) && kinds.length > 0) {
+                params.push(kinds);
+                whereClauses.push(`kind = ANY($${params.length})`);
+            }
+
+            const sql = `
+                SELECT key, project, value, kind, created_at, updated_at, 'global' as source
+                FROM ide_agent_nuggets
+                WHERE ${whereClauses.join(' AND ')}
+                ORDER BY updated_at DESC
+            `;
             const res = await client.query(sql, params);
-            combinedResults.push(...res.rows);
-        } catch (_) {
-            // Postgres unreachable; proceed to local SQLite
+            if (Array.isArray(res?.rows)) {
+                combinedResults.push(...res.rows);
+            }
+        } catch (err) {
+            pgError = err?.message || String(err);
         } finally {
             if (client) client.release();
         }
     }
 
     // 2. Fetch from Local SQLite
-    if (targetProject && (!kinds || kinds.includes('project'))) {
+    if (shouldQueryLocalSqlite(targetProject, kinds)) {
         try {
             const localDb = await getProjectDb(targetProject);
             if (localDb) {
-                let sql = `SELECT key, value, kind, created_at, updated_at, 'sqlite:' || ? as source FROM ide_agent_nuggets`;
-                let params = [targetProject];
-                
-                if (kinds && kinds.length > 0) {
+                let sql = `SELECT key, project, value, kind, created_at, updated_at, 'sqlite:' || ? as source FROM ide_agent_nuggets`;
+                const params = [targetProject];
+
+                if (Array.isArray(kinds) && kinds.length > 0) {
                     const placeholders = kinds.map(() => '?').join(',');
                     sql += ` WHERE kind IN (${placeholders})`;
                     params.push(...kinds);
                 }
-                
+
                 sql += ` ORDER BY updated_at DESC`;
-                
+
                 const stmt = localDb.prepare(sql);
                 const localRows = stmt.all(...params);
                 combinedResults.push(...localRows);
@@ -310,16 +444,30 @@ export async function nuggetList({ kinds, active_project, project }) {
         }
     }
 
-    // 3. Sort chronologically
-    combinedResults.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
+    // 3. Deduplicate by (scope, key) and sort chronologically as UTC
+    const deduped = new Map();
+    for (const r of combinedResults) {
+        const dk = nuggetDedupKey(r, targetProject);
+        const prev = deduped.get(dk);
+        if (!prev || toUtcMs(r.updated_at) > toUtcMs(prev.updated_at)) {
+            deduped.set(dk, r);
+        }
+    }
+    combinedResults = [...deduped.values()].sort((a, b) => toUtcMs(b.updated_at) - toUtcMs(a.updated_at));
 
     if (combinedResults.length === 0) {
+        if (pgError) {
+            return { content: [{ type: "text", text: `=== 💎 Nuggets List ===\n\n⚠️ PostgreSQL error while listing nuggets: ${pgError}` }] };
+        }
         return { content: [{ type: "text", text: `=== 💎 Nuggets List ===\n\nNo nuggets found.` }] };
     }
 
     let output = `=== 💎 Nuggets List (${combinedResults.length}) ===\n`;
     for (const r of combinedResults) {
         output += `\n- [${r.kind}] ${r.key}`;
+    }
+    if (pgError) {
+        output += `\n\n[Note: PostgreSQL unavailable (${pgError}); showing local SQLite results only.]`;
     }
     return { content: [{ type: "text", text: output }] };
 }

@@ -5,9 +5,11 @@ import path from 'node:path';
 import os from 'node:os';
 import {
   addMemory,
+  anchorProvenanceToFile,
   compileProjectState,
   evaluateMemorySpanDrift,
-  findRelocatedSpanCandidate
+  findRelocatedSpanCandidate,
+  readAnchoredFileCached
 } from '../src/memory-engine.js';
 import {
   handleProactiveNudge,
@@ -483,5 +485,79 @@ test('Cross-File Relocation Hints on STALE_DRIFT (INV-RELOC-01..04)', async (t) 
       match_kind: 'workspace_exact_quote',
       candidate_count: 1
     });
+  });
+
+  await t.test('6. Wave 2B Regressions: BOF blank-line shift, duplicate quote closest start_line, ino/ctimeMs cache key & relocBudget cap', async () => {
+    const tmpProj = `test_reloc_w2b_${Date.now()}`;
+    const projRoot = resolveProjectPath(tmpProj);
+    fs.mkdirSync(projRoot, { recursive: true });
+
+    // S2B-14: Leading blank lines shift line numbers even when trimmed anchor_hash matches
+    const bofFile = path.join(projRoot, 'bof.js');
+    fs.writeFileSync(bofFile, 'export const BOF_GUARD = 1;\nexport const BOF_END = 2;\n', 'utf8');
+    const bofMem = await addMemory({
+      category: 'invariant',
+      content: 'BOF guard line coordinate must track leading blank lines.',
+      project: tmpProj,
+      provenance: { file: 'bof.js', quoted_sentence: 'export const BOF_GUARD = 1;' },
+      force: true,
+      _embedding: DUMMY_EMBEDDING
+    });
+    const db = await getProjectDb(tmpProj);
+    const bofRowInitial = db.prepare('SELECT id, provenance FROM ide_agent_memory WHERE id = ?').get(bofMem.id);
+    assert.equal(JSON.parse(bofRowInitial.provenance).start_line, 1);
+
+    fs.writeFileSync(bofFile, '\n\nexport const BOF_GUARD = 1;\nexport const BOF_END = 2;\n', 'utf8');
+    const bofDrift = evaluateMemorySpanDrift(bofRowInitial, tmpProj, db);
+    assert.equal(bofDrift.is_drifted, false);
+    assert.equal(bofDrift.healed, true);
+    assert.equal(bofDrift.provenance.start_line, 3, 'Leading blank lines must shift start_line from L1 to L3');
+    assert.equal(bofDrift.provenance.citation, 'bof.js#L3');
+
+    // S2B-15: Duplicate quotes pick occurrence closest to caller-supplied start_line
+    const dupFile = path.join(projRoot, 'dup.js');
+    fs.writeFileSync(dupFile, [
+      'export const MARKER = true;', // L1
+      'const fillerA = 1;',
+      'const fillerB = 2;',
+      'const fillerC = 3;',
+      'export const MARKER = true;', // L5
+      'const fillerD = 4;'
+    ].join('\n') + '\n', 'utf8');
+    const closestAnchor = anchorProvenanceToFile({
+      file: 'dup.js',
+      quoted_sentence: 'export const MARKER = true;',
+      start_line: 5
+    }, tmpProj);
+    assert.equal(closestAnchor.start_line, 5, 'Must anchor duplicate quote closest to requested start_line=5');
+
+    // S2B-23: readAnchoredFileCached invalidates when ino or ctimeMs changes even with identical mtimeMs and size
+    const fakePath = path.join(projRoot, 'ino_test.js');
+    let fakeIno = 1001;
+    let fakeContent = 'export const V = 1;\n';
+    const fakeFs = {
+      statSync() {
+        return { isFile: () => true, size: fakeContent.length, mtimeMs: 1700000000000, ctimeMs: 1700000000000, ino: fakeIno };
+      },
+      readFileSync() {
+        return fakeContent;
+      }
+    };
+    const firstRead = readAnchoredFileCached(fakePath, { fsImpl: fakeFs });
+    fakeIno = 2002;
+    fakeContent = 'export const V = 2;\n';
+    const secondRead = readAnchoredFileCached(fakePath, { fsImpl: fakeFs });
+    assert.notEqual(firstRead.currentHash, secondRead.currentHash, 'Same mtimeMs/size with different inode must refresh cache');
+
+    // S2B-24: relocBudget cap skips additional synchronous relocation walks once exhausted
+    const budgetTest = { remaining: 0 };
+    const skippedDrift = evaluateMemorySpanDrift(
+      { id: 777, provenance: JSON.stringify({ file: 'missing_a.js', quoted_sentence: 'export const BOF_GUARD = 1;', is_drifted: false }) },
+      tmpProj,
+      null,
+      { relocBudget: budgetTest }
+    );
+    assert.equal(skippedDrift.is_drifted, true);
+    assert.equal(skippedDrift.moved_candidate, null, 'Exhausted relocBudget must skip directory walk');
   });
 });

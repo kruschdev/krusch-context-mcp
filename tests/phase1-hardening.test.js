@@ -454,6 +454,115 @@ test('Phase 1 Production Hardening Suite (Zero-GPU Offline, Token Budget, Hybrid
     void inoBefore;
   });
 
+  await t.test('5. Wave 2C nudge regressions: 50K+ diff, blocker>invariant>bug ranking, hook alias, embedding_blob, non-enum feedback & rule_id namespacing', async () => {
+    const { recordNudgeFeedback } = await import('../src/proactive-engine.js');
+    const { encodeEmbeddingBlob } = await import('../src/sqlite-engine.js');
+    const proj = makeTestProject('wave2c');
+    const db = await getProjectDb(proj);
+
+    // 5a. S3A-15: Non-enum feedback rejected cleanly
+    await assert.rejects(
+      () => recordNudgeFeedback({ rule_id: '1', feedback: 'bogus_value', project: proj }),
+      /Invalid feedback/
+    );
+
+    // 5b. S3A-01: 50K+ multi-file diff still detects Lego violation past 50,000 chars
+    const paddingLines = Array.from({ length: 1200 }, (_, i) => `+export const pad${i} = '${'x'.repeat(40)}';`).join('\n');
+    const hugeDiff = [
+      'diff --git a/src/padding.js b/src/padding.js',
+      '--- a/src/padding.js',
+      '+++ b/src/padding.js',
+      '@@ -0,0 +1,1200 @@',
+      paddingLines,
+      'diff --git a/src/late-db.js b/src/late-db.js',
+      '--- /dev/null',
+      '+++ b/src/late-db.js',
+      '@@ -0,0 +1,2 @@',
+      "+import pg from 'pg';",
+      '+export const latePool = new pg.Pool();'
+    ].join('\n');
+    assert.ok(hugeDiff.length > 52_000);
+    const hugeRes = await handleProactiveNudge({
+      trigger: 'pre_commit',
+      project: proj,
+      code: hugeDiff
+    });
+    assert.match(hugeRes.content[0].text, /INV-LEGO-DB/);
+    assert.match(hugeRes.content[0].text, /src\/late-db\.js/);
+
+    // 5c. C3-02: Blocker and invariant rules rank ahead of older bug rows on hub file
+    const hubFile = 'src/hub-router.js';
+    const b1 = db.prepare(`INSERT INTO ide_agent_memory (category, content, status, provenance) VALUES ('bug', ?, 'ACTIVE', ?)`).run(
+      'Older bug #1 on hub router', JSON.stringify({ file: hubFile })
+    ).lastInsertRowid;
+    const b2 = db.prepare(`INSERT INTO ide_agent_memory (category, content, status, provenance) VALUES ('bug', ?, 'ACTIVE', ?)`).run(
+      'Older bug #2 on hub router', JSON.stringify({ file: hubFile })
+    ).lastInsertRowid;
+    const b3 = db.prepare(`INSERT INTO ide_agent_memory (category, content, status, provenance) VALUES ('bug', ?, 'ACTIVE', ?)`).run(
+      'Older bug #3 on hub router', JSON.stringify({ file: hubFile })
+    ).lastInsertRowid;
+    const invId = db.prepare(`INSERT INTO ide_agent_memory (category, content, status, provenance) VALUES ('invariant', ?, 'ACTIVE', ?)`).run(
+      'Critical invariant on hub router', JSON.stringify({ file: hubFile })
+    ).lastInsertRowid;
+    const blkId = db.prepare(`INSERT INTO ide_agent_memory (category, content, status, provenance) VALUES ('blocker', ?, 'ACTIVE', ?)`).run(
+      'Active blocker on hub router', JSON.stringify({ file: hubFile })
+    ).lastInsertRowid;
+
+    const rankedRes = await handleProactiveNudge({
+      trigger: 'pre_commit',
+      project: proj,
+      file_path: hubFile,
+      code: 'export function route() { return true; }'
+    });
+    const rankedText = rankedRes.content[0].text;
+    assert.match(rankedText, new RegExp(`Rule #${blkId}\\b.*\\[blocker\\]`));
+    assert.match(rankedText, new RegExp(`Rule #${invId}\\b.*\\[invariant\\]`));
+    assert.ok(rankedText.indexOf(`Rule #${blkId}`) < rankedText.indexOf(`Rule #${invId}`));
+    void b1; void b2; void b3;
+
+    // 5d. S3A-19 / C1-03: hook: 'pre_edit' alias is honored when trigger is omitted
+    db.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind) VALUES ('cochange:hook-test', ?, 'when: openapi/** | require: docs/changelog.md | Sync docs', 'project')`).run(proj);
+    const openApiDiff = [
+      'diff --git a/openapi/v1.yaml b/openapi/v1.yaml',
+      '--- /dev/null',
+      '+++ b/openapi/v1.yaml',
+      '@@ -0,0 +1,1 @@',
+      '+openapi: 3.1.0'
+    ].join('\n');
+    const hookPreEdit = await handleProactiveNudge({
+      hook: 'pre_edit',
+      project: proj,
+      code: openApiDiff
+    });
+    assert.equal(hookPreEdit.content[0].text, 'NO_NUDGES_REQUIRED', 'hook: pre_edit must suppress co-change violations');
+
+    // S3A-21: single-file pre_commit with file_path evaluates co-change rules
+    const singleFilePreCommit = await handleProactiveNudge({
+      trigger: 'pre_commit',
+      project: proj,
+      file_path: 'openapi/v1.yaml',
+      code: 'openapi: 3.1.0'
+    });
+    assert.match(singleFilePreCommit.content[0].text, /cochange:hook-test/);
+
+    // 5e. S3A-12: Blob-only embedding_blob scoring without embedding JSON text
+    const vecProj = makeTestProject('blobonly');
+    const vecDb = await getProjectDb(vecProj);
+    const unitVec = Array.from({ length: 1024 }, (_, i) => (i % 2 === 0 ? 1 : -1) / Math.sqrt(1024));
+    const blob = encodeEmbeddingBlob(unitVec);
+    const blobId = vecDb.prepare(
+      `INSERT INTO ide_agent_memory (category, content, status, embedding, embedding_blob) VALUES ('invariant', 'Strict semantic-only rule without lexical tokens', 'ACTIVE', NULL, ?)`
+    ).run(blob).lastInsertRowid;
+
+    const blobNudge = await handleProactiveNudge({
+      trigger: 'pre_commit',
+      project: vecProj,
+      code: 'unrelated xyz tokens',
+      _embedding: unitVec
+    });
+    assert.match(blobNudge.content[0].text, new RegExp(`Rule #${blobId}\\b`));
+  });
+
   t.after(async () => {
     closeAllDatabases();
     for (const proj of createdProjects) {

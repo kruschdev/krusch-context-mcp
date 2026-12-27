@@ -4,6 +4,8 @@
  * that should use canonical `@krusch/toolkit` or `krusch_toolkit` Lego bricks.
  */
 
+import { sliceUtf16Safe } from './text-utils.js';
+
 const MAX_INSPECT_CHARS = 262_144;
 
 /**
@@ -117,10 +119,15 @@ function stripCodeComments(source = '', { isPython = false } = {}) {
         if (!isPython && ch === '/' && next === '*') {
             flushWord();
             i += 2;
+            let sawNewline = false;
             while (i < len && !(text[i] === '*' && text[i + 1] === '/')) {
-                if (text[i] === '\n') out += '\n';
+                if (text[i] === '\n') {
+                    out += '\n';
+                    sawNewline = true;
+                }
                 i += 1;
             }
+            if (!sawNewline) out += ' ';
             if (i < len) i += 2;
             continue;
         }
@@ -263,7 +270,181 @@ function stripCodeComments(source = '', { isPython = false } = {}) {
     return out;
 }
 
-function normalizeFilePath(rawPath = '') {
+function maskStringLiterals(source = '', { isPython = false } = {}) {
+    const text = String(source || '');
+    if (!text) return '';
+    let out = '';
+    const len = text.length;
+    let i = 0;
+    let lastSigChar = '';
+    let lastWord = '';
+    let wordBuf = '';
+    const templateBraceStack = [];
+
+    const flushWord = () => {
+        if (wordBuf) {
+            lastWord = wordBuf;
+            wordBuf = '';
+        }
+    };
+
+    const maskTemplateBody = () => {
+        while (i < len) {
+            if (text[i] === '\\' && i + 1 < len) {
+                out += text[i + 1] === '\n' ? '\n' : '  ';
+                i += 2;
+                continue;
+            }
+            if (text[i] === '$' && text[i + 1] === '{') {
+                out += '${';
+                i += 2;
+                templateBraceStack.push(0);
+                lastSigChar = '{';
+                lastWord = '';
+                return;
+            }
+            if (text[i] === '`') {
+                out += '`';
+                i += 1;
+                lastSigChar = '`';
+                lastWord = '';
+                return;
+            }
+            out += text[i] === '\n' ? '\n' : ' ';
+            i += 1;
+        }
+        lastSigChar = '`';
+        lastWord = '';
+    };
+
+    while (i < len) {
+        const ch = text[i];
+        const next = text[i + 1] || '';
+        const next2 = text[i + 2] || '';
+
+        if (isPython && ((ch === "'" && next === "'" && next2 === "'") || (ch === '"' && next === '"' && next2 === '"'))) {
+            flushWord();
+            const delim = ch;
+            out += delim + delim + delim;
+            i += 3;
+            while (i < len) {
+                if (text[i] === '\\' && i + 1 < len) {
+                    out += text[i + 1] === '\n' ? '\n' : '  ';
+                    i += 2;
+                    continue;
+                }
+                if (text[i] === delim && text[i + 1] === delim && text[i + 2] === delim) {
+                    out += delim + delim + delim;
+                    i += 3;
+                    break;
+                }
+                out += text[i] === '\n' ? '\n' : ' ';
+                i += 1;
+            }
+            lastSigChar = delim;
+            lastWord = '';
+            continue;
+        }
+
+        if (!isPython && ch === '/' && next !== '/' && next !== '*' && (i === 0 || text[i - 1] !== '<')) {
+            flushWord();
+            const canStartRegex =
+                lastSigChar === '' ||
+                '(,[=:{;!&|?+-*~^%>'.includes(lastSigChar) ||
+                (/[a-zA-Z_$]/.test(lastSigChar) && JS_REGEX_PREFIX_KEYWORDS.has(lastWord));
+            if (canStartRegex) {
+                const regexEnd = tryScanJsRegex(text, i);
+                if (regexEnd > i) {
+                    out += text.slice(i, regexEnd);
+                    lastSigChar = '/';
+                    lastWord = '';
+                    i = regexEnd;
+                    continue;
+                }
+            }
+        }
+
+        if (!isPython && ch === '`') {
+            flushWord();
+            out += '`';
+            i += 1;
+            maskTemplateBody();
+            continue;
+        }
+
+        if (ch === "'" || ch === '"') {
+            flushWord();
+            const quote = ch;
+            out += quote;
+            i += 1;
+            while (i < len) {
+                if (text[i] === '\\' && i + 1 < len) {
+                    out += text[i + 1] === '\n' ? '\n' : '  ';
+                    i += 2;
+                    continue;
+                }
+                if (text[i] === '\n') {
+                    out += '\n';
+                    i += 1;
+                    break;
+                }
+                if (text[i] === quote) {
+                    out += quote;
+                    i += 1;
+                    break;
+                }
+                out += ' ';
+                i += 1;
+            }
+            lastSigChar = quote;
+            lastWord = '';
+            continue;
+        }
+
+        if (!isPython && templateBraceStack.length > 0) {
+            if (ch === '{') {
+                flushWord();
+                templateBraceStack[templateBraceStack.length - 1] += 1;
+                lastSigChar = '{';
+                out += '{';
+                i += 1;
+                continue;
+            }
+            if (ch === '}') {
+                flushWord();
+                if (templateBraceStack[templateBraceStack.length - 1] > 0) {
+                    templateBraceStack[templateBraceStack.length - 1] -= 1;
+                    lastSigChar = '}';
+                    out += '}';
+                    i += 1;
+                    continue;
+                }
+                templateBraceStack.pop();
+                out += '}';
+                i += 1;
+                maskTemplateBody();
+                continue;
+            }
+        }
+
+        if (/[a-zA-Z0-9_$.]/.test(ch)) {
+            wordBuf += ch;
+            lastSigChar = ch;
+        } else {
+            flushWord();
+            if (!/\s/.test(ch)) {
+                lastSigChar = ch;
+            }
+        }
+
+        out += ch;
+        i += 1;
+    }
+
+    return out;
+}
+
+function normalizeFilePath(rawPath = '', { stripDiffPrefix = false } = {}) {
     if (!rawPath || typeof rawPath !== 'string') return '';
     let cleaned = rawPath.trim();
     const tabIdx = cleaned.indexOf('\t');
@@ -278,7 +459,10 @@ function normalizeFilePath(rawPath = '') {
     }
     cleaned = cleaned.replace(/\\/g, '/');
     if (cleaned === '/dev/null') return '/dev/null';
-    cleaned = cleaned.replace(/^(?:[ab]\/|\.\/*)/, '');
+    if (stripDiffPrefix && /^[ab]\//.test(cleaned)) {
+        cleaned = cleaned.slice(2);
+    }
+    cleaned = cleaned.replace(/^(?:\.\/)+/, '');
     return cleaned;
 }
 
@@ -286,7 +470,7 @@ function parseGitDiffHeaderPath(line) {
     // Matches `diff --git a/<path> b/<path>` or quoted variants
     const quotedMatch = line.match(/^diff --git\s+(?:"a\/([^"]+)"|a\/(\S+))\s+(?:"b\/([^"]+)"|b\/(\S+))/);
     if (quotedMatch) {
-        return normalizeFilePath(quotedMatch[3] || quotedMatch[4] || quotedMatch[1] || quotedMatch[2] || '');
+        return normalizeFilePath(quotedMatch[3] || quotedMatch[4] || quotedMatch[1] || quotedMatch[2] || '', { stripDiffPrefix: true });
     }
     return '';
 }
@@ -310,9 +494,7 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
         return { isDiff: false, addedText: '', hunks: [] };
     }
 
-    const boundedText = rawText.length > MAX_INSPECT_CHARS
-        ? rawText.slice(0, MAX_INSPECT_CHARS)
-        : rawText;
+    const boundedText = sliceUtf16Safe(rawText, MAX_INSPECT_CHARS);
 
     const defaultPath = normalizeFilePath(filePath);
 
@@ -350,12 +532,16 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
     let pendingDeleted = false;
     let seenPlusHeader = false;
     let inHunk = false;
+    let oldLinesRemaining = 0;
+    let newLinesRemaining = 0;
 
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
 
         if (line.startsWith('diff --git ')) {
             inHunk = false;
+            oldLinesRemaining = 0;
+            newLinesRemaining = 0;
             seenPlusHeader = false;
             pendingDeleted = false;
             pendingHeaderPath = parseGitDiffHeaderPath(line);
@@ -363,20 +549,29 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
             continue;
         }
 
-        // Detect `--- <old>` followed immediately by `+++ <new>` (supports plain `diff -u` without `diff --git`)
-        if (
+        // Detect `--- <old>` followed immediately by `+++ <new>` (supports plain `diff -u` without `diff --git`).
+        // Guard against hunk body lines starting with `--- ` when remaining hunk line counts are non-zero.
+        const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
+        const hunkBodyActive = inHunk && (oldLinesRemaining > 0 || newLinesRemaining > 0);
+        const looksLikeFileHeaderPair =
             line.startsWith('--- ') &&
-            i + 1 < lines.length &&
-            /^\+\+\+\s+\S/.test(lines[i + 1])
-        ) {
+            /^\+\+\+\s+\S/.test(nextLine) &&
+            (!hunkBodyActive || /^(?:---\s+(?:[ab]\/|"?[ab]\/|\/dev\/null)|\+\+\+\s+(?:[ab]\/|"?[ab]\/|\/dev\/null))/.test(line) || /^\+\+\+\s+(?:[ab]\/|"?[ab]\/|\/dev\/null)/.test(nextLine));
+
+        if (looksLikeFileHeaderPair) {
             inHunk = false;
+            oldLinesRemaining = 0;
+            newLinesRemaining = 0;
             seenPlusHeader = false;
+            pendingHeaderPath = '';
+            pendingDeleted = false;
+            currentEntry = null;
             continue;
         }
 
         if (!inHunk && /^\+\+\+\s+\S/.test(line)) {
             const rawTarget = line.slice(4);
-            const parsedTarget = normalizeFilePath(rawTarget);
+            const parsedTarget = normalizeFilePath(rawTarget, { stripDiffPrefix: true });
             seenPlusHeader = true;
             if (parsedTarget === '/dev/null') {
                 pendingDeleted = true;
@@ -391,8 +586,11 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
             continue;
         }
 
-        if (/^@@\s+-\d+/.test(line)) {
+        const hunkMatch = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
+        if (hunkMatch && (!hunkBodyActive || !/^[ +-]/.test(line))) {
             inHunk = true;
+            oldLinesRemaining = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
+            newLinesRemaining = hunkMatch[4] === undefined ? 1 : Number(hunkMatch[4]);
             if (!currentEntry && !pendingDeleted) {
                 currentEntry = getOrCreateEntry(pendingHeaderPath || defaultPath);
             }
@@ -403,11 +601,26 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
             continue;
         }
 
+        if (line.startsWith('-')) {
+            if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
+            continue;
+        }
+        if (line.startsWith('\\')) {
+            continue;
+        }
+
         if (pendingDeleted || (currentEntry && currentEntry.deleted)) {
+            if (line.startsWith('+') && newLinesRemaining > 0) {
+                newLinesRemaining -= 1;
+            } else if (line.startsWith(' ')) {
+                if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
+                if (newLinesRemaining > 0) newLinesRemaining -= 1;
+            }
             continue;
         }
 
         if (line.startsWith('+')) {
+            if (newLinesRemaining > 0) newLinesRemaining -= 1;
             if (!currentEntry) {
                 currentEntry = getOrCreateEntry(pendingHeaderPath || defaultPath);
             }
@@ -415,6 +628,8 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
             currentEntry.addedLines.push(content);
             currentEntry.survivingLines.push(content);
         } else if (line.startsWith(' ')) {
+            if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
+            if (newLinesRemaining > 0) newLinesRemaining -= 1;
             if (!currentEntry) {
                 currentEntry = getOrCreateEntry(pendingHeaderPath || defaultPath);
             }
@@ -470,8 +685,10 @@ const PG_TOOLKIT_SYMBOLS_RE = /\b(?:createPgPool|runSqlMigrations|createPolygres
 
 const SQLITE_RAW_DB_RE = /\bnew\s+Database\s*\(/;
 const SQLITE_DRIVER_RE = /\bbetter-sqlite3\b/;
-const SQLITE_TOOLKIT_IMPORT_RE = /@krusch\/toolkit\/db\b/;
-const SQLITE_TOOLKIT_SYMBOLS_RE = /\binitDb\b/;
+const SQLITE_NODE_DB_RE = /\bnew\s+DatabaseSync\s*\(/;
+const SQLITE_NODE_DRIVER_RE = /['"]node:sqlite['"]/;
+const SQLITE_TOOLKIT_IMPORT_RE = /@krusch\/toolkit\/(?:db|sqlite)\b/;
+const SQLITE_TOOLKIT_SYMBOLS_RE = /\b(?:initDb|openSqliteDb)\b/;
 
 const FASTAPI_CORS_RE = /\bCORSMiddleware\b/;
 const FASTAPI_HEALTH_ROUTE_RE = /@(?:app|router)\.get\(\s*['"]\/health['"]/;
@@ -479,7 +696,9 @@ const FASTAPI_TOOLKIT_RE = /\b(?:krusch_toolkit\.fastapi_app|create_fastapi_app)
 
 const REACT_USE_EFFECT_RE = /\buseEffect\s*\(/;
 const REACT_RAW_FETCH_RE = /\bfetch\s*\(/;
-const REACT_ABORT_SAFE_RE = /\b(?:AbortController|signal|useApiQuery|useSSEStream|fetchApiJson)\b/;
+const REACT_EFFECT_ABORT_RE = /\b(?:AbortController|signal|useApiQuery|useSSEStream|fetchApiJson)\b/;
+const REACT_TOOLKIT_IMPORT_RE = /@krusch\/toolkit\/react\b/;
+const REACT_TOOLKIT_SYMBOLS_RE = /\b(?:useApiQuery|useSSEStream|fetchApiJson)\b/;
 
 const TOOLKIT_JS_ROOT_RE = /@krusch\/toolkit\b/;
 const TOOLKIT_PY_ROOT_RE = /\bkrusch_toolkit\b/;
@@ -493,15 +712,15 @@ const BOILERPLATE_RULES = [
         toolkitAnchor: 'lib/spec.md#INV-LEGO-01 (@krusch/toolkit/mcp)',
         content:
             "Avoid hand-rolled MCP Server + StdioServerTransport setup. Use `import { defineMcpTool, createMcpServer, okMcpResult } from '@krusch/toolkit/mcp'` instead.",
-        matches(addedCode, survivingCode) {
+        matches(addedCode, survivingCode, maskedAdded = addedCode, maskedSurviving = survivingCode) {
             const hasSetup =
-                MCP_NEW_SERVER_RE.test(survivingCode) &&
-                MCP_STDIO_TRANSPORT_RE.test(survivingCode);
+                MCP_NEW_SERVER_RE.test(maskedSurviving) &&
+                MCP_STDIO_TRANSPORT_RE.test(maskedSurviving);
             if (!hasSetup) return false;
 
             const addedTrigger =
-                MCP_NEW_SERVER_RE.test(addedCode) ||
-                MCP_STDIO_TRANSPORT_RE.test(addedCode);
+                MCP_NEW_SERVER_RE.test(maskedAdded) ||
+                MCP_STDIO_TRANSPORT_RE.test(maskedAdded);
             if (!addedTrigger) return false;
 
             const hasToolkitMcp =
@@ -542,17 +761,17 @@ const BOILERPLATE_RULES = [
         id: 'INV-LEGO-DB',
         ruleKey: 'INV-LEGO-DB',
         toolkitFile: 'lib/pg.js',
-        toolkitAnchor: 'lib/spec.md#INV-LEGO-01 (@krusch/toolkit/pg | @krusch/toolkit/db)',
+        toolkitAnchor: 'lib/spec.md#INV-LEGO-01 (@krusch/toolkit/pg | @krusch/toolkit/db | @krusch/toolkit/sqlite)',
         content:
-            'Avoid raw database driver instantiation (`new pg.Pool` or `better-sqlite3` `new Database`). Use `createPgPool` / `runSqlMigrations` (`@krusch/toolkit/pg`) or `initDb` (`@krusch/toolkit/db`).',
-        matches(addedCode, survivingCode) {
+            'Avoid raw database driver instantiation (`new pg.Pool`, `better-sqlite3` `new Database`, or `node:sqlite` `new DatabaseSync`). Use `createPgPool` / `runSqlMigrations` (`@krusch/toolkit/pg`), `initDb` (`@krusch/toolkit/db`), or `openSqliteDb` (`@krusch/toolkit/sqlite`).',
+        matches(addedCode, survivingCode, maskedAdded = addedCode, maskedSurviving = survivingCode) {
             const hasQualifiedPg =
-                PG_QUALIFIED_POOL_RE.test(survivingCode) &&
-                PG_QUALIFIED_POOL_RE.test(addedCode);
+                PG_QUALIFIED_POOL_RE.test(maskedSurviving) &&
+                PG_QUALIFIED_POOL_RE.test(maskedAdded);
             const hasImportedPgPool =
-                PG_UNQUALIFIED_POOL_RE.test(survivingCode) &&
+                PG_UNQUALIFIED_POOL_RE.test(maskedSurviving) &&
                 PG_DRIVER_IMPORT_RE.test(survivingCode) &&
-                (PG_UNQUALIFIED_POOL_RE.test(addedCode) || PG_DRIVER_IMPORT_RE.test(addedCode));
+                (PG_UNQUALIFIED_POOL_RE.test(maskedAdded) || PG_DRIVER_IMPORT_RE.test(addedCode));
             const hasToolkitPg =
                 PG_TOOLKIT_IMPORT_RE.test(survivingCode) ||
                 (TOOLKIT_JS_ROOT_RE.test(survivingCode) && PG_TOOLKIT_SYMBOLS_RE.test(survivingCode));
@@ -561,15 +780,19 @@ const BOILERPLATE_RULES = [
                 return true;
             }
 
-            const hasRawSqlite =
-                SQLITE_RAW_DB_RE.test(survivingCode) &&
+            const hasRawBetterSqlite =
+                SQLITE_RAW_DB_RE.test(maskedSurviving) &&
                 SQLITE_DRIVER_RE.test(survivingCode) &&
-                (SQLITE_RAW_DB_RE.test(addedCode) || SQLITE_DRIVER_RE.test(addedCode));
+                (SQLITE_RAW_DB_RE.test(maskedAdded) || SQLITE_DRIVER_RE.test(addedCode));
+            const hasRawNodeSqlite =
+                SQLITE_NODE_DB_RE.test(maskedSurviving) &&
+                SQLITE_NODE_DRIVER_RE.test(survivingCode) &&
+                (SQLITE_NODE_DB_RE.test(maskedAdded) || SQLITE_NODE_DRIVER_RE.test(addedCode));
             const hasToolkitSqlite =
                 SQLITE_TOOLKIT_IMPORT_RE.test(survivingCode) ||
                 (TOOLKIT_JS_ROOT_RE.test(survivingCode) && SQLITE_TOOLKIT_SYMBOLS_RE.test(survivingCode));
 
-            return hasRawSqlite && !hasToolkitSqlite;
+            return (hasRawBetterSqlite || hasRawNodeSqlite) && !hasToolkitSqlite;
         }
     },
     {
@@ -605,15 +828,18 @@ const BOILERPLATE_RULES = [
         toolkitAnchor: 'lib/spec.md#INV-LEGO-03 (@krusch/toolkit/react)',
         content:
             'Avoid un-aborted `fetch(` inside React `useEffect`. Use `useApiQuery`, `useSSEStream`, or `fetchApiJson` from `@krusch/toolkit/react` (or wire `AbortController` `signal` teardown).',
-        matches(addedCode, survivingCode) {
-            if (!hasFetchInsideUseEffect(survivingCode)) return false;
+        matches(addedCode, survivingCode, maskedAdded = addedCode, maskedSurviving = survivingCode) {
+            const hasToolkitReact =
+                REACT_TOOLKIT_IMPORT_RE.test(survivingCode) ||
+                (TOOLKIT_JS_ROOT_RE.test(survivingCode) && REACT_TOOLKIT_SYMBOLS_RE.test(survivingCode));
+            if (hasToolkitReact) return false;
 
             const addedTrigger =
-                REACT_USE_EFFECT_RE.test(addedCode) ||
-                REACT_RAW_FETCH_RE.test(addedCode);
+                REACT_USE_EFFECT_RE.test(maskedAdded) ||
+                REACT_RAW_FETCH_RE.test(maskedAdded);
             if (!addedTrigger) return false;
 
-            return !REACT_ABORT_SAFE_RE.test(survivingCode);
+            return hasUnabortedFetchInsideUseEffect(maskedSurviving);
         }
     },
     {
@@ -624,14 +850,14 @@ const BOILERPLATE_RULES = [
         toolkitAnchor: 'lib/spec.md#INV-LEGO-09 (@krusch/toolkit/webhooks)',
         content:
             'Avoid hand-rolled `createHmac` webhook signature checks. Use `verifySlackSignature`, `verifyGithubSignature`, `verifyStripeSignature`, or `verifyBearerToken` from `@krusch/toolkit/webhooks`.',
-        matches(addedCode, survivingCode) {
+        matches(addedCode, survivingCode, maskedAdded = addedCode, maskedSurviving = survivingCode) {
             const hasRawWebhook =
-                WEBHOOK_CREATE_HMAC_RE.test(survivingCode) &&
+                WEBHOOK_CREATE_HMAC_RE.test(maskedSurviving) &&
                 WEBHOOK_PROVIDER_HEADER_RE.test(survivingCode);
             if (!hasRawWebhook) return false;
 
             const addedTrigger =
-                WEBHOOK_CREATE_HMAC_RE.test(addedCode) ||
+                WEBHOOK_CREATE_HMAC_RE.test(maskedAdded) ||
                 WEBHOOK_PROVIDER_HEADER_RE.test(addedCode);
             if (!addedTrigger) return false;
 
@@ -656,7 +882,7 @@ function isSpaceCode(c) {
     return c === 32 || c === 10 || c === 13 || c === 9 || c === 12 || c === 11;
 }
 
-function hasFetchInsideUseEffect(cleaned) {
+function hasUnabortedFetchInsideUseEffect(cleaned) {
     if (!REACT_USE_EFFECT_RE.test(cleaned) || !REACT_RAW_FETCH_RE.test(cleaned)) {
         return false;
     }
@@ -827,7 +1053,10 @@ function hasFetchInsideUseEffect(cleaned) {
 
         // If EOF is reached before depth === 0 (truncated diff hunk), codeSpan contains remaining span
         cursor = i;
-        if (/(?:^|[^.\w$])fetch\s*\(/.test(codeSpan) || /\b(?:window|globalThis|self)\.fetch\s*\(/.test(codeSpan)) {
+        const hasFetch =
+            /(?:^|[^.\w$])fetch\s*\(/.test(codeSpan) ||
+            /\b(?:window|globalThis|self)\.fetch\s*\(/.test(codeSpan);
+        if (hasFetch && !REACT_EFFECT_ABORT_RE.test(codeSpan)) {
             return true;
         }
     }
@@ -854,7 +1083,7 @@ export function detectHandRolledBoilerplate(code = '', filePath = '') {
         return [];
     }
 
-    const boundedCode = code.length > MAX_INSPECT_CHARS ? code.slice(0, MAX_INSPECT_CHARS) : code;
+    const boundedCode = sliceUtf16Safe(code, MAX_INSPECT_CHARS);
     const callerPath = typeof filePath === 'string' ? filePath.trim() : '';
     const parsed = extractAddedCodeLines(boundedCode, callerPath);
     if (!parsed.isDiff && callerPath && LEGO_GUARD_EXEMPT_PATH_RE.test(callerPath)) {
@@ -869,10 +1098,16 @@ export function detectHandRolledBoilerplate(code = '', filePath = '') {
             const cleanSurviving = hunk.survivingCode === hunk.addedCode
                 ? cleanAdded
                 : stripCodeComments(hunk.survivingCode, { isPython });
+            const maskedAdded = maskStringLiterals(cleanAdded, { isPython });
+            const maskedSurviving = hunk.survivingCode === hunk.addedCode
+                ? maskedAdded
+                : maskStringLiterals(cleanSurviving, { isPython });
             return {
                 ...hunk,
                 cleanAdded,
-                cleanSurviving
+                cleanSurviving,
+                maskedAdded,
+                maskedSurviving
             };
         })
         .filter((hunk) => {
@@ -891,7 +1126,7 @@ export function detectHandRolledBoilerplate(code = '', filePath = '') {
     const findings = [];
     for (const rule of BOILERPLATE_RULES) {
         for (const segment of activeSegments) {
-            if (rule.matches(segment.cleanAdded, segment.cleanSurviving)) {
+            if (rule.matches(segment.cleanAdded, segment.cleanSurviving, segment.maskedAdded, segment.maskedSurviving)) {
                 const targetFile = segment.filePath || normalizeFilePath(callerPath) || rule.toolkitFile;
                 const citation = segment.filePath || callerPath
                     ? `${targetFile} [${rule.toolkitAnchor}]`

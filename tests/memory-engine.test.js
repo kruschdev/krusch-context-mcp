@@ -616,6 +616,295 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
     } catch {}
   });
 
+  await t.test('11. Wave 2B Regressions: INV-12 Confinement, Read-Only State/Health, Decay Clock, Per-Category Retention, Budget/Surrogate Safety, Limits & Immutability', async () => {
+    const {
+      resolveAnchoredFilePath,
+      anchorProvenanceToFile,
+      backfillMissingEmbeddings,
+      consolidateMemories,
+      deleteMemory,
+      updateMemory,
+      listMemories
+    } = await import('../src/memory-engine.js');
+    const { resolveProjectPath, getProjectDb, encodeEmbeddingBlob } = await import('../src/sqlite-engine.js');
+    const { checkNearDuplicateMemory, setStorageMode, getStorageMode } = await import('../src/storage-adapter.js');
+    const { nuggetRemember } = await import('../src/nuggets-engine.js');
+
+    const w2Proj = `test_w2b_${uniqueTag}`;
+    const w2Root = resolveProjectPath(w2Proj);
+    fs.mkdirSync(w2Root, { recursive: true });
+    const dummyEmb = new Array(1024).fill(0.05);
+
+    try {
+      // CLOSED_CATEGORIES immutability (S2B-20)
+      assert.equal(CLOSED_CATEGORIES.size, 5);
+      assert.equal(CLOSED_CATEGORIES.has('invariant'), true);
+      assert.throws(() => CLOSED_CATEGORIES.add('custom'), TypeError);
+      assert.throws(() => CLOSED_CATEGORIES.delete('bug'), TypeError);
+      assert.throws(() => CLOSED_CATEGORIES.clear(), TypeError);
+      assert.equal(CLOSED_CATEGORIES.size, 5);
+
+      // C2-01: Strict confinement — never fall back to process.cwd() or sibling projects
+      const missingInW2 = resolveAnchoredFilePath('src/memory-engine.js', w2Proj);
+      assert.ok(missingInW2 && missingInW2.startsWith(fs.realpathSync(w2Root)), 'Must resolve inside w2Root, never process.cwd()');
+      assert.equal(fs.existsSync(missingInW2), false, 'File missing in w2Root must not hijack process.cwd() file');
+      assert.equal(resolveAnchoredFilePath('projects/other-sibling/src/index.js', w2Proj), null, 'Sibling project prefix must be rejected');
+
+      fs.writeFileSync(path.join(w2Root, 'local.js'), 'export const LOCAL_RULE = 42;\n', 'utf8');
+      const strippedPrefix = resolveAnchoredFilePath(`projects/${w2Proj}/local.js`, w2Proj);
+      assert.equal(strippedPrefix, fs.realpathSync(path.join(w2Root, 'local.js')), 'Own projects/<target>/ prefix should resolve inside project root');
+
+      // C2-05: anchorProvenanceToFile rejects traversal/sensitive files and flags missing files drifted
+      assert.throws(() => anchorProvenanceToFile({ file: '../escape.js' }, w2Proj), /path traversal/i);
+      assert.throws(() => anchorProvenanceToFile({ file: '.env' }, w2Proj), /sensitive/i);
+      assert.throws(() => anchorProvenanceToFile({ file: 'id_rsa' }, w2Proj), /sensitive/i);
+
+      const missingAnchor = anchorProvenanceToFile({ file: 'src/nonexistent.js' }, w2Proj);
+      assert.equal(missingAnchor.is_drifted, true);
+      assert.equal(missingAnchor.drift_reason, 'file_missing');
+
+      const cwdHijackAnchor = anchorProvenanceToFile({ file: 'src/memory-engine.js' }, w2Proj);
+      assert.equal(cwdHijackAnchor.is_drifted, true);
+      assert.equal(cwdHijackAnchor.drift_reason, 'file_missing');
+
+      // S2B-28: Explicit _embedding: null honors offline mode
+      const offlineRes = await addMemory({
+        category: 'lesson',
+        content: `Offline explicit null embedding (${uniqueTag})`,
+        project: w2Proj,
+        force: true,
+        _embedding: null
+      });
+      assert.equal(offlineRes.offline, true);
+      assert.ok(offlineRes.content[0].text.includes('[offline lexical mode]'));
+
+      // S2B-13: compileProjectState and getHealthStats are strictly read-only (never UPDATE ide_agent_memory)
+      const driftFile = path.join(w2Root, 'ro_check.js');
+      fs.writeFileSync(driftFile, 'export const RO_VAL = 1;\n', 'utf8');
+      const roMem = await addMemory({
+        category: 'invariant',
+        content: 'Read-only anchor check invariant.',
+        project: w2Proj,
+        provenance: { file: 'ro_check.js', quoted_sentence: 'export const RO_VAL = 1;' },
+        force: true,
+        _embedding: dummyEmb
+      });
+      const db = await getProjectDb(w2Proj);
+      const beforeProv = db.prepare(`SELECT provenance, updated_at FROM ide_agent_memory WHERE id = ?`).get(roMem.id);
+      fs.writeFileSync(driftFile, 'export const RO_VAL = 999;\n', 'utf8');
+
+      const roHealth = await getHealthStats({ project: w2Proj });
+      assert.equal(roHealth.stats.driftedCount, 1);
+      const roState = await compileProjectState({ project: w2Proj });
+      assert.ok(roState.content[0].text.includes('DRIFTED: ro_check.js'));
+
+      const afterProv = db.prepare(`SELECT provenance, updated_at FROM ide_agent_memory WHERE id = ?`).get(roMem.id);
+      assert.equal(afterProv.provenance, beforeProv.provenance, 'read-only health/retrieve must NOT mutate stored provenance');
+      assert.equal(afterProv.updated_at, beforeProv.updated_at, 'read-only health/retrieve must NOT mutate updated_at');
+
+      // S2B-27: 30-day decay clock ignores automated updated_at bumps when last_accessed_at IS NULL
+      db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, created_at, updated_at, last_accessed_at)
+        VALUES ('lesson', 'Old memory bumped by automation', 'ACTIVE', datetime('now', '-45 days'), datetime('now'), NULL)
+      `).run();
+      const staleRes = await getStaleMemories({ project: w2Proj, days: 30 });
+      assert.ok(staleRes.some((r) => r.content === 'Old memory bumped by automation'), 'Decay check must use COALESCE(last_accessed_at, created_at)');
+
+      // S2B-39: embedding_blob-only row is counted as embedded without loading full JSON embedding
+      const beforeBlobHealth = await getHealthStats({ project: w2Proj });
+      const blobOnlyVec = new Float32Array(1024).fill(0.02);
+      db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, embedding, embedding_blob)
+        VALUES ('decision', 'Blob-only embedded decision', 'ACTIVE', NULL, ?)
+      `).run(encodeEmbeddingBlob(blobOnlyVec));
+      const blobHealth = await getHealthStats({ project: w2Proj });
+      assert.equal(
+        blobHealth.stats.unembeddedCount,
+        beforeBlobHealth.stats.unembeddedCount,
+        'Blob-only row (embedding IS NULL, embedding_blob IS NOT NULL) must count as embedded'
+      );
+      assert.equal(blobHealth.stats.dbAvailable, true);
+      assert.ok('worktreeDirty' in blobHealth.stats);
+      assert.ok('staleCodeBudgetExceeded' in blobHealth.stats);
+
+      // S2B-16: Per-category retention prevents >250 newer lessons from starving old invariants
+      const oldInv = db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, created_at)
+        VALUES ('invariant', 'Foundational ancient invariant must survive', 'ACTIVE', datetime('now', '-200 days'))
+      `).run();
+      const insLesson = db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, created_at)
+        VALUES ('lesson', ?, 'ACTIVE', datetime('now'))
+      `);
+      for (let i = 0; i < 260; i++) {
+        insLesson.run(`Bulk newer lesson #${i} to flood global LIMIT 250`);
+      }
+      const retainedState = await compileProjectState({ project: w2Proj });
+      assert.ok(
+        retainedState.content[0].text.includes(`#${oldInv.lastInsertRowid}`),
+        'Old invariant must not be starved by >250 newer lessons'
+      );
+
+      // S2B-11, S2B-12, S2B-38: Small max_tokens respected, packedIds strictly surviving, UTF-16 safe slicing
+      await nuggetRemember({
+        key: 'emoji_nugget',
+        value: 'Rocket 🚀'.repeat(40),
+        project: w2Proj,
+        _embedding: dummyEmb
+      });
+      const tinyState = await compileProjectState({ project: w2Proj, max_tokens: 40 });
+      const tinyText = tinyState.content[0].text;
+      assert.ok(tinyText.length <= 160, `Expected <= 160 chars for max_tokens=40, got ${tinyText.length}`);
+      // No lone UTF-16 surrogates allowed
+      assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(tinyText), false, 'Must not emit lone UTF-16 surrogates');
+      for (const id of tinyState.packedIds) {
+        assert.ok(tinyText.includes(`#${id}`), `packedId #${id} must actually appear in truncated state text`);
+      }
+      for (const key of tinyState.packedNuggetKeys) {
+        assert.ok(tinyText.includes(key), `packedNuggetKey ${key} must actually appear in truncated state text`);
+      }
+
+      // S2B-34: Negative limit clamping
+      const negList = await listMemories({ project: w2Proj, limit: -1 });
+      assert.ok(negList.content[0].text.includes('(1 records)'), 'listMemories limit:-1 must clamp to 1');
+      const negStale = await getStaleMemories({ project: w2Proj, limit: -5 });
+      assert.equal(negStale.length, 1, 'getStaleMemories limit:-5 must clamp to 1');
+      const negSearch = await searchMemory({ project: w2Proj, query: 'Bulk newer lesson', limit: -1, _embedding: null });
+      assert.ok(negSearch.content[0].text.includes('(1 results)'), 'searchMemory limit:-1 must clamp to 1');
+
+      // S2B-04 & S2B-09: backfillMissingEmbeddings accepts Float32Array and respects content guard + limit clamp
+      const bfTarget = db.prepare(`SELECT id FROM ide_agent_memory WHERE embedding IS NULL AND status = 'ACTIVE' LIMIT 1`).get();
+      assert.ok(bfTarget);
+      const bfRes = await backfillMissingEmbeddings({
+        project: w2Proj,
+        limit: -1,
+        _embedFn: async () => new Float32Array(1024).fill(0.03)
+      });
+      assert.equal(bfRes.backfilledCount, 1);
+
+      // S2B-32: deleteMemory and updateMemory report notFound on nonexistent ID without running embedding
+      const updMissing = await updateMemory({
+        id: 987654321,
+        content: 'Should not run embed',
+        project: w2Proj,
+        _embedding: undefined
+      });
+      assert.equal(updMissing?.notFound, true);
+
+      const delMissing = await deleteMemory({ id: 987654321, project: w2Proj });
+      assert.equal(delMissing.notFound, true);
+
+      // S2B-03: consolidateMemories collapses transitive duplicates onto earliest root & sets hydra_synced=0
+      const dupVec = new Array(1024).fill(0);
+      dupVec[0] = 1;
+      const c1 = await addMemory({ category: 'bug', content: 'Dup bug A', project: w2Proj, force: true, _embedding: dupVec });
+      const c2 = await addMemory({ category: 'bug', content: 'Dup bug B', project: w2Proj, force: true, _embedding: dupVec });
+      const c3 = await addMemory({ category: 'bug', content: 'Dup bug C', project: w2Proj, force: true, _embedding: dupVec });
+      db.prepare(`UPDATE ide_agent_memory SET hydra_synced = 1 WHERE id IN (?, ?, ?)`).run(c1.id, c2.id, c3.id);
+
+      const consRes = await consolidateMemories({ category: 'bug', project: w2Proj, threshold: 0.05 });
+      assert.ok(consRes.content[0].text.includes('Consolidated 2 duplicate'), `Expected 2 merged records, got: ${consRes.content[0].text}`);
+      const c2Row = db.prepare(`SELECT status, superseded_by, hydra_synced FROM ide_agent_memory WHERE id = ?`).get(c2.id);
+      const c3Row = db.prepare(`SELECT status, superseded_by, hydra_synced FROM ide_agent_memory WHERE id = ?`).get(c3.id);
+      assert.equal(c2Row.status, 'SUPERSEDED');
+      assert.equal(c2Row.superseded_by, c1.id);
+      assert.equal(c2Row.hydra_synced, 0);
+      assert.equal(c3Row.status, 'SUPERSEDED');
+      assert.equal(c3Row.superseded_by, c1.id, 'Transitive duplicate must point to earliest surviving root, not superseded #c2');
+      assert.equal(c3Row.hydra_synced, 0);
+
+      // S2B-37: Near-duplicate detection respects category (offline lexical & SQLite vector)
+      const lexText = `Category isolation rule for alpha beta gamma delta (${uniqueTag})`;
+      await addMemory({ category: 'invariant', content: lexText, project: w2Proj, force: true, _embedding: null });
+      const diffCatLex = await addMemory({ category: 'decision', content: lexText, project: w2Proj, force: false, _embedding: null });
+      assert.equal(diffCatLex.warning, undefined, 'Offline lexical dedup must not cross category boundaries');
+      const sameCatLex = await addMemory({ category: 'invariant', content: lexText, project: w2Proj, force: false, _embedding: null });
+      assert.equal(sameCatLex.warning, 'near_duplicate', 'Offline lexical dedup must match within same category');
+
+      const vecMatchDiffCat = await checkNearDuplicateMemory({
+        project: w2Proj,
+        category: 'lesson',
+        embedding: dupVec,
+        threshold: 0.85
+      });
+      assert.equal(vecMatchDiffCat, null, 'SQLite checkNearDuplicateMemory must filter by category');
+      const vecMatchSameCat = await checkNearDuplicateMemory({
+        project: w2Proj,
+        category: 'bug',
+        embedding: dupVec,
+        threshold: 0.85
+      });
+      assert.equal(vecMatchSameCat?.id, c1.id);
+
+      // S2A-23 & C2-02: PG checkNearDuplicateMemory maps pg_id -> local SQLite id, enforces project/category filter, and limits clean-miss fallback to pg_id IS NULL
+      const prevMode = getStorageMode();
+      const seenQueries = [];
+      db.prepare(`UPDATE ide_agent_memory SET pg_id = 55001 WHERE id = ?`).run(c1.id);
+      const localOnlyVec = new Array(1024).fill(0);
+      localOnlyVec[1] = 1;
+      const localOnly = await addMemory({
+        category: 'bug',
+        content: 'Unsynced local-only bug duplicate',
+        project: w2Proj,
+        force: true,
+        _embedding: localOnlyVec
+      });
+
+      setStorageMode('postgres');
+      try {
+        // Case A: PG hit mapped to local SQLite row -> returns local c1.id (NOT 55001)
+        const hitPool = {
+          connect: async () => ({
+            async query(sql, params) {
+              seenQueries.push({ sql, params });
+              return { rows: [{ id: 55001, content: 'Dup bug A', category: 'bug', similarity: 0.99 }] };
+            },
+            release() {}
+          })
+        };
+        const mappedHit = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: dupVec, threshold: 0.85, _pool: hitPool });
+        assert.equal(mappedHit?.id, c1.id, 'PG hit must map to local SQLite id');
+        assert.ok(seenQueries[0].sql.includes('project = $2') && !seenQueries[0].sql.includes('OR project IS NULL'));
+        assert.ok(seenQueries[0].sql.includes('category = $3'));
+
+        // Case B: PG hit with unmapped pg_id -> returns null (never raw pg_id!)
+        const unmappedPool = {
+          connect: async () => ({
+            async query() {
+              return { rows: [{ id: 999888, content: 'Ghost remote', category: 'bug', similarity: 0.99 }] };
+            },
+            release() {}
+          })
+        };
+        const unmappedHit = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: dupVec, threshold: 0.85, _pool: unmappedPool });
+        assert.equal(unmappedHit, null, 'Unmapped PG hit must never leak raw pg_id as local target_id');
+
+        // Case C: Clean PG miss -> SQLite scan limited to pg_id IS NULL (finds localOnly, skips synced c1)
+        const missPool = {
+          connect: async () => ({
+            async query() { return { rows: [] }; },
+            release() {}
+          })
+        };
+        const syncedMiss = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: dupVec, threshold: 0.85, _pool: missPool });
+        assert.equal(syncedMiss, null, 'Clean PG miss must not re-match synced local rows with pg_id IS NOT NULL');
+        const unsyncedHit = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: localOnlyVec, threshold: 0.85, _pool: missPool });
+        assert.equal(unsyncedHit?.id, localOnly.id, 'Clean PG miss must still detect unsynced local rows (pg_id IS NULL)');
+
+        // Case D: PG outage (throws) -> full SQLite fallback matches even synced c1
+        const failingPool = {
+          connect: async () => { throw new Error('Simulated PG outage'); }
+        };
+        const fallbackHit = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: dupVec, threshold: 0.85, _pool: failingPool });
+        assert.equal(fallbackHit?.id, c1.id, 'PG outage must fall back to full SQLite scan');
+      } finally {
+        setStorageMode(prevMode);
+      }
+    } finally {
+      try { fs.rmSync(w2Root, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   t.after(async () => {
     closeAllDatabases();
     try {

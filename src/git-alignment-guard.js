@@ -27,6 +27,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { findGitRoot } from './project-helper.js';
 import { resolveProjectPath } from './sqlite-engine.js';
+import { sliceUtf16Safe } from './text-utils.js';
 
 const PROSE_EXTENSIONS = /\.(?:md|mdx|markdown|txt|rst|adoc)$/i;
 const CODE_EXTENSIONS = /\.[a-z][a-z0-9]*$/i;
@@ -55,8 +56,32 @@ const MAX_HUNK_LINES = 200;
 const MAX_SNIPPET_OCCURRENCES = 3;
 const MAX_STALE_FILES_PER_DECISION = 10;
 const MAX_BLAMEABLE_FILE_BYTES = 262_144;
-const UNCOMMITTED_ZERO_SHA_RE = /^0{40}$/;
-const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const UNCOMMITTED_ZERO_SHA_RE = /^0{40}(?:0{24})?$/;
+const HEX_SHA_RE = /^[0-9a-f]{7,64}$/i;
+const MAX_COCHANGE_GLOB_LENGTH = 256;
+const MAX_COCHANGE_WILDCARDS = 8;
+
+const BLAME_CATEGORY_RANK = {
+    blocker: 4,
+    invariant: 3,
+    decision: 2,
+    bug: 1,
+    nugget: 0
+};
+
+function isGitTimeoutError(err) {
+    if (!err) return false;
+    return err.code === 'ETIMEDOUT' || err.killed === true || /timed?\s*out/i.test(String(err.message || ''));
+}
+
+function lookupWeightedRule(ruleWeights, namespace, rawId) {
+    if (!ruleWeights || typeof ruleWeights.has !== 'function') return 1.0;
+    const rawKey = String(rawId);
+    const nsKey = `${namespace}:${rawKey}`;
+    if (ruleWeights.has(nsKey)) return ruleWeights.get(nsKey);
+    if (ruleWeights.has(rawKey)) return ruleWeights.get(rawKey);
+    return 1.0;
+}
 
 /**
  * Fast check skipping prose docs, changelogs, licenses (`LICENSE-MIT`, `LICENSE-APACHE-2.0`),
@@ -107,7 +132,10 @@ function unquoteGitPath(raw) {
                     continue;
                 }
             }
-            const encoded = Buffer.from(ch, 'utf8');
+            const cp = inner.codePointAt(i);
+            const charStr = String.fromCodePoint(cp);
+            if (cp > 0xFFFF) i += 1;
+            const encoded = Buffer.from(charStr, 'utf8');
             for (const b of encoded) bytes.push(b);
         }
         return Buffer.from(bytes).toString('utf8');
@@ -123,15 +151,16 @@ function unquoteGitPath(raw) {
  * returning `null` on `/dev/null`, traversal (`..`), or control characters.
  *
  * @param {string} rawPath
+ * @param {{ stripDiffPrefix?: boolean }} [options]
  * @returns {string|null}
  */
-export function normalizeRepoRelativePath(rawPath) {
+export function normalizeRepoRelativePath(rawPath, { stripDiffPrefix = false } = {}) {
     if (!rawPath || typeof rawPath !== 'string') return null;
     let cleaned = unquoteGitPath(rawPath);
-    if (!cleaned || cleaned === '/dev/null' || cleaned.includes('\0')) return null;
+    if (!cleaned || cleaned === '/dev/null' || /[\x00-\x1f\x7f]/.test(cleaned)) return null;
     cleaned = cleaned.replace(/\\/g, '/');
     if (cleaned === 'a/dev/null' || cleaned === 'b/dev/null' || cleaned === '/dev/null') return null;
-    if (/^[ab]\//.test(cleaned)) {
+    if (stripDiffPrefix && /^[ab]\//.test(cleaned)) {
         cleaned = cleaned.slice(2);
     }
     cleaned = cleaned.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
@@ -201,8 +230,8 @@ export function extractDiffTouchedFiles(diffText) {
         if (line.startsWith('diff --git ')) {
             const pair = parseDiffGitPair(line.slice(11));
             if (pair) {
-                const left = normalizeRepoRelativePath(pair[0]);
-                const right = normalizeRepoRelativePath(pair[1]);
+                const left = normalizeRepoRelativePath(pair[0], { stripDiffPrefix: true });
+                const right = normalizeRepoRelativePath(pair[1], { stripDiffPrefix: true });
                 if (left) seen.add(left);
                 if (right) seen.add(right);
             }
@@ -211,14 +240,14 @@ export function extractDiffTouchedFiles(diffText) {
 
         const renameOrCopy = /^(?:rename|copy) (?:from|to)\s+(.+)$/.exec(line);
         if (renameOrCopy) {
-            const p = normalizeRepoRelativePath(renameOrCopy[1]);
+            const p = normalizeRepoRelativePath(renameOrCopy[1], { stripDiffPrefix: false });
             if (p) seen.add(p);
             continue;
         }
 
         const headerMatch = /^(?:---|\+\+\+)\s+([^\t\r\n]+)/.exec(line);
         if (headerMatch) {
-            const norm = normalizeRepoRelativePath(headerMatch[1]);
+            const norm = normalizeRepoRelativePath(headerMatch[1], { stripDiffPrefix: true });
             if (norm) seen.add(norm);
         }
     }
@@ -238,27 +267,63 @@ export function parseDiffOldHunks(diffText, { maxHunkLines = MAX_HUNK_LINES } = 
     const hunksByFile = new Map();
     if (!diffText || typeof diffText !== 'string') return hunksByFile;
 
+    const lines = diffText.split(/\r?\n/);
     let currentOldFile = null;
-    for (const line of diffText.split(/\r?\n/)) {
+    let inHunk = false;
+    let oldLinesRemaining = 0;
+    let newLinesRemaining = 0;
+
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
         if (line.startsWith('diff --git ')) {
             currentOldFile = null;
+            inHunk = false;
+            oldLinesRemaining = 0;
+            newLinesRemaining = 0;
             continue;
         }
-        const fromMatch = /^---\s+([^\t\r\n]+)/.exec(line);
-        if (fromMatch) {
+
+        const hunkBodyActive = inHunk && (oldLinesRemaining > 0 || newLinesRemaining > 0);
+        const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
+        const isFileHeaderFrom =
+            /^---\s+([^\t\r\n]+)/.test(line) &&
+            (!hunkBodyActive || /^(?:\+\+\+\s+(?:[ab]\/|"?[ab]\/|\/dev\/null))/.test(nextLine));
+
+        if (isFileHeaderFrom) {
+            const fromMatch = /^---\s+([^\t\r\n]+)/.exec(line);
             const rawTarget = fromMatch[1].trim();
-            currentOldFile = rawTarget === '/dev/null' ? null : normalizeRepoRelativePath(rawTarget);
+            currentOldFile = rawTarget === '/dev/null' ? null : normalizeRepoRelativePath(rawTarget, { stripDiffPrefix: true });
+            inHunk = false;
+            oldLinesRemaining = 0;
+            newLinesRemaining = 0;
             continue;
         }
-        const hunkMatch = /^@@\s+-(\d+)(?:,(\d+))?\s+\+\d+(?:,\d+)?\s+@@/.exec(line);
-        if (hunkMatch && currentOldFile) {
+
+        const hunkMatch = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
+        if (hunkMatch) {
+            inHunk = true;
             const start = Number(hunkMatch[1]);
             const count = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
-            if (Number.isInteger(start) && start >= 1 && count > 0) {
+            const newCount = hunkMatch[4] === undefined ? 1 : Number(hunkMatch[4]);
+            oldLinesRemaining = Number.isInteger(count) && count >= 0 ? count : 0;
+            newLinesRemaining = Number.isInteger(newCount) && newCount >= 0 ? newCount : 0;
+            if (currentOldFile && Number.isInteger(start) && start >= 1 && count > 0) {
                 const boundedEnd = start + Math.min(count, maxHunkLines) - 1;
                 const list = hunksByFile.get(currentOldFile) || [];
                 list.push([start, boundedEnd]);
                 hunksByFile.set(currentOldFile, list);
+            }
+            continue;
+        }
+
+        if (hunkBodyActive) {
+            if (line.startsWith('-')) {
+                if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
+            } else if (line.startsWith('+')) {
+                if (newLinesRemaining > 0) newLinesRemaining -= 1;
+            } else if (line.startsWith(' ')) {
+                if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
+                if (newLinesRemaining > 0) newLinesRemaining -= 1;
             }
         }
     }
@@ -267,16 +332,16 @@ export function parseDiffOldHunks(diffText, { maxHunkLines = MAX_HUNK_LINES } = 
 }
 
 /**
- * Resolves 1-indexed old-file line ranges when `nudge` is called on `pre_edit` with a code snippet
- * or full-file replacement + `file_path` (no unified diff header required).
+ * Strict exact-substring range matcher used by `scanSupersededStaleCode` so surviving
+ * wrapper lines of an updated multiline `quoted_sentence` never trigger false positives.
  *
- * @param {string} currentFileText - Current on-disk UTF-8 content of `file_path`.
- * @param {string} snippetText - Proposed edit snippet or full-file content.
+ * @param {string} sourceText
+ * @param {string} snippetText
  * @returns {Array<[number, number]>}
  */
-export function resolvePreEditSnippetRanges(currentFileText, snippetText) {
-    if (!currentFileText || !snippetText) return [];
-    const cur = String(currentFileText).replace(/\r\n/g, '\n');
+function findExactSnippetRanges(sourceText, snippetText) {
+    if (!sourceText || !snippetText) return [];
+    const cur = String(sourceText).replace(/\r\n/g, '\n');
     const snip = String(snippetText).replace(/\r\n/g, '\n').replace(/\n+$/, '');
     const trimmed = snip.trim();
     if (!trimmed) return [];
@@ -289,7 +354,6 @@ export function resolvePreEditSnippetRanges(currentFileText, snippetText) {
         return line;
     };
 
-    // 1. Exact substring occurrence(s) in current file (old_string / context snippet)
     const exactRanges = [];
     for (const needle of [snip, trimmed]) {
         if (!needle) continue;
@@ -302,6 +366,25 @@ export function resolvePreEditSnippetRanges(currentFileText, snippetText) {
         }
         if (exactRanges.length > 0) return exactRanges;
     }
+    return [];
+}
+
+/**
+ * Resolves 1-indexed old-file line ranges when `nudge` is called on `pre_edit` with a code snippet
+ * or full-file replacement + `file_path` (no unified diff header required).
+ *
+ * @param {string} currentFileText - Current on-disk UTF-8 content of `file_path`.
+ * @param {string} snippetText - Proposed edit snippet or full-file content.
+ * @returns {Array<[number, number]>}
+ */
+export function resolvePreEditSnippetRanges(currentFileText, snippetText) {
+    if (!currentFileText || !snippetText) return [];
+    const exactRanges = findExactSnippetRanges(currentFileText, snippetText);
+    if (exactRanges.length > 0) return exactRanges;
+
+    const cur = String(currentFileText).replace(/\r\n/g, '\n');
+    const snip = String(snippetText).replace(/\r\n/g, '\n').replace(/\n+$/, '');
+    if (!snip.trim()) return [];
 
     // 2. Full-file replacement prefix/suffix trim (identifies the exact replaced middle region)
     const curLines = cur.replace(/\n+$/, '').split('\n');
@@ -366,16 +449,38 @@ export function compileSafeCoChangeGlob(pattern) {
             error: `Unsupported glob syntax in "${raw}": only *, **, and ? are allowed.`
         };
     }
-    const normalized = raw.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+    if (raw.length > MAX_COCHANGE_GLOB_LENGTH) {
+        return {
+            valid: false,
+            pattern: raw,
+            regex: null,
+            error: `Glob pattern too long (${raw.length} > ${MAX_COCHANGE_GLOB_LENGTH}).`
+        };
+    }
+    const normalized = raw
+        .replace(/^(?:\.\/)+/, '')
+        .replace(/^\/+/, '')
+        .replace(/\*{3,}/g, '**')
+        .replace(/(?:\*\*\/){2,}/g, '**/');
     if (!normalized || normalized.split('/').includes('..')) {
         return { valid: false, pattern: raw, regex: null, error: `Invalid relative glob "${raw}".` };
     }
 
     let rx = '^';
     let i = 0;
+    let wildcardCount = 0;
     while (i < normalized.length) {
         const ch = normalized[i];
         if (ch === '*' && normalized[i + 1] === '*') {
+            wildcardCount += 1;
+            if (wildcardCount > MAX_COCHANGE_WILDCARDS) {
+                return {
+                    valid: false,
+                    pattern: raw,
+                    regex: null,
+                    error: `Glob pattern "${raw}" exceeds max wildcard limit (${MAX_COCHANGE_WILDCARDS}).`
+                };
+            }
             const prevIsSlashOrStart = i === 0 || normalized[i - 1] === '/';
             const nextIdx = i + 2;
             if (prevIsSlashOrStart && normalized[nextIdx] === '/') {
@@ -388,11 +493,29 @@ export function compileSafeCoChangeGlob(pattern) {
             continue;
         }
         if (ch === '*') {
+            wildcardCount += 1;
+            if (wildcardCount > MAX_COCHANGE_WILDCARDS) {
+                return {
+                    valid: false,
+                    pattern: raw,
+                    regex: null,
+                    error: `Glob pattern "${raw}" exceeds max wildcard limit (${MAX_COCHANGE_WILDCARDS}).`
+                };
+            }
             rx += '[^/]*';
             i += 1;
             continue;
         }
         if (ch === '?') {
+            wildcardCount += 1;
+            if (wildcardCount > MAX_COCHANGE_WILDCARDS) {
+                return {
+                    valid: false,
+                    pattern: raw,
+                    regex: null,
+                    error: `Glob pattern "${raw}" exceeds max wildcard limit (${MAX_COCHANGE_WILDCARDS}).`
+                };
+            }
             rx += '[^/]';
             i += 1;
             continue;
@@ -516,7 +639,7 @@ export function extractProjectCoChangeRules({ projectDb, ruleWeights = new Map()
     try {
         const nugRows = projectDb.prepare(`SELECT key, value FROM ide_agent_nuggets WHERE LOWER(key) LIKE 'cochange:%'`).all();
         for (const n of nugRows) {
-            const weight = ruleWeights.has(String(n.key)) ? ruleWeights.get(String(n.key)) : 1.0;
+            const weight = lookupWeightedRule(ruleWeights, 'nug', n.key);
             if (weight <= 0.2) continue;
             const parsed = parseCoChangeValueSpec(n.key, n.value);
             if (!parsed) {
@@ -546,11 +669,15 @@ export function extractProjectCoChangeRules({ projectDb, ruleWeights = new Map()
 
         for (const m of memRows) {
             const idStr = String(m.id);
-            const weight = ruleWeights.has(idStr) ? ruleWeights.get(idStr) : 1.0;
+            const weight = lookupWeightedRule(ruleWeights, 'mem', idStr);
             if (weight <= 0.2) continue;
 
             const parsed = parseCoChangeMemoryRow(m);
             if (!parsed) continue;
+            if (parsed.malformed) {
+                malformedRules.push({ id: idStr, error: parsed.error });
+                continue;
+            }
             const validation = evaluateCoChangeRules({ rules: [parsed] });
             if (validation.invalidRules.length > 0) {
                 malformedRules.push(...validation.invalidRules);
@@ -631,12 +758,16 @@ function parseCoChangeMemoryRow(row) {
 
     const whenGlobs = [];
     const requireGlobs = [];
+    let sawWhenMarker = false;
+    let sawRequireMarker = false;
     for (const t of tags) {
         if (/^when:/i.test(t)) {
+            sawWhenMarker = true;
             const g = t.slice(5).trim();
             if (g) whenGlobs.push(g);
-        } else if (/^require:/i.test(t)) {
-            const g = t.slice(8).trim();
+        } else if (/^requires?:/i.test(t)) {
+            sawRequireMarker = true;
+            const g = t.replace(/^requires?:/i, '').trim();
             if (g) requireGlobs.push(g);
         }
     }
@@ -644,11 +775,24 @@ function parseCoChangeMemoryRow(row) {
     const content = String(row.content || '');
     if (whenGlobs.length === 0 || requireGlobs.length === 0) {
         const cliFlags = extractCliCoChangeFlags(content);
+        if (cliFlags.whenGlobs.length > 0) sawWhenMarker = true;
+        if (cliFlags.requireGlobs.length > 0) sawRequireMarker = true;
         if (whenGlobs.length === 0) whenGlobs.push(...cliFlags.whenGlobs);
         if (requireGlobs.length === 0) requireGlobs.push(...cliFlags.requireGlobs);
     }
 
-    if (whenGlobs.length === 0 || requireGlobs.length === 0) return null;
+    if (whenGlobs.length === 0 && requireGlobs.length === 0) {
+        if (sawWhenMarker || sawRequireMarker) {
+            return { malformed: true, error: 'Co-change rule has empty `when:` or `require:` globs.' };
+        }
+        return null;
+    }
+    if (whenGlobs.length === 0 || requireGlobs.length === 0) {
+        return {
+            malformed: true,
+            error: 'Both `when:` and `require:` globs must be non-empty in co-change rule.'
+        };
+    }
 
     let provenance = null;
     if (row.provenance) {
@@ -672,19 +816,31 @@ function parseCoChangeMemoryRow(row) {
 function extractCliCoChangeFlags(text) {
     const whenGlobs = [];
     const requireGlobs = [];
-    for (const m of String(text || '').matchAll(/--when\s+['"`]?([^\s'"`,;|]+)['"`]?/gi)) {
-        if (m[1]) whenGlobs.push(m[1]);
-    }
-    for (const m of String(text || '').matchAll(/--require\s+['"`]?([^\s'"`,;|]+)['"`]?/gi)) {
-        if (m[1]) requireGlobs.push(m[1]);
+    const src = String(text || '');
+    const flagRe = /--(when|requires?)\s+(?:"([^"]+)"|'([^']+)'|`([^`]+)`|([^\s'"`,;|]+))/gi;
+    let m;
+    while ((m = flagRe.exec(src)) !== null) {
+        const val = (m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
+        if (!val) continue;
+        if (m[1].toLowerCase() === 'when') {
+            whenGlobs.push(val);
+        } else {
+            requireGlobs.push(val);
+        }
     }
     return { whenGlobs, requireGlobs };
 }
 
 function normalizeGlobArray(input) {
     if (!input) return [];
-    if (Array.isArray(input)) return input.map((s) => String(s).trim()).filter(Boolean);
-    return String(input)
+    if (Array.isArray(input)) {
+        return input
+            .filter((s) => typeof s === 'string')
+            .map((s) => s.trim())
+            .filter(Boolean);
+    }
+    if (typeof input !== 'string') return [];
+    return input
         .split(',')
         .map((s) => s.trim().replace(/^['"`]+|['"`]+$/g, ''))
         .filter(Boolean);
@@ -782,7 +938,7 @@ export function parseGitBlamePorcelain(porcelainOutput) {
     let currentFinalLine = null;
 
     for (const line of porcelainOutput.split('\n')) {
-        const header = /^([0-9a-f]{40})\s+\d+\s+(\d+)(?:\s+\d+)?$/.exec(line);
+        const header = /^([0-9a-f]{40}(?:[0-9a-f]{24})?)\s+\d+\s+(\d+)(?:\s+\d+)?$/i.exec(line);
         if (header) {
             currentSha = header[1].toLowerCase();
             currentFinalLine = Number(header[2]);
@@ -865,11 +1021,30 @@ export function formatLineRangesLabel(filePath, ranges) {
 
 function shaMatchesPrefix(fullSha, candidateRef) {
     if (!fullSha || !candidateRef) return false;
+    const full = String(fullSha).trim().toLowerCase();
     const clean = String(candidateRef).trim().toLowerCase().replace(/^commit[:\s]+/i, '');
-    const m = /([0-9a-f]{7,40})$/i.exec(clean);
+    const m = /\b([0-9a-f]{7,64})$/i.exec(clean);
     const hex = m ? m[1].toLowerCase() : (HEX_SHA_RE.test(clean) ? clean : null);
     if (!hex) return false;
-    return fullSha.startsWith(hex) || hex.startsWith(fullSha);
+    if (hex.length <= full.length) {
+        return full.startsWith(hex);
+    }
+    return false;
+}
+
+function contentMentionsCommitSha(content, fullSha) {
+    if (!content || !fullSha || content.length < 7) return false;
+    const full = String(fullSha).toLowerCase();
+    const shortPrefix = full.slice(0, 7);
+    const rx = new RegExp(`\\b(${shortPrefix}[0-9a-f]*)\\b`, 'gi');
+    let m;
+    while ((m = rx.exec(content)) !== null) {
+        const candidate = m[1].toLowerCase();
+        if (candidate.length <= full.length && full.startsWith(candidate)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function prMatchesRef(prNumbers, rawPr) {
@@ -940,7 +1115,7 @@ function repeatsCommitTitle(sentence, titleWordSet) {
 
 function capAtWordBoundary(sentence, maxChars) {
     if (sentence.length <= maxChars) return sentence;
-    const cut = sentence.slice(0, maxChars - 3);
+    const cut = sliceUtf16Safe(sentence, maxChars - 3);
     const lastSpace = cut.lastIndexOf(' ');
     return (lastSpace > Math.floor(maxChars * 0.5) ? cut.slice(0, lastSpace) : cut).trimEnd() + '...';
 }
@@ -964,7 +1139,7 @@ export function extractCommitCausalRationale(title, body, options = {}) {
         ? Math.floor(options.maxCharsPerSentence)
         : 180;
 
-    let text = body.replace(/\r\n?/g, '\n').slice(0, 6000);
+    let text = sliceUtf16Safe(body.replace(/\r\n?/g, '\n'), 6000);
     if (BUMP_BODY_RE.test(text)) return null;
 
     const dumpMatch = DUMP_HEADING_RE.exec(text);
@@ -1071,8 +1246,9 @@ export function findBlamedDiffMemories(codeOrDiff, {
     const gitCtx = resolveProjectGitContext(targetProject);
     if (!gitCtx) return [];
 
+    const isDiffInput = isUnifiedDiffText(codeOrDiff);
     let hunksByFile = new Map();
-    if (isUnifiedDiffText(codeOrDiff)) {
+    if (isDiffInput) {
         hunksByFile = parseDiffOldHunks(codeOrDiff);
     } else if (filePath) {
         const resolvedSingle = resolveSafeRepoFile(filePath, gitCtx);
@@ -1103,17 +1279,22 @@ export function findBlamedDiffMemories(codeOrDiff, {
         if (remaining <= 25) break;
 
         let fileCommits = new Map();
+        let blameSucceeded = false;
         try {
             const rangeArgs = ranges.flatMap(([start, end]) => ['-L', `${start},${end}`]);
+            const revArgs = isDiffInput ? ['HEAD'] : [];
             const stdout = runGit(
-                ['blame', '-w', '-M', '--porcelain', ...rangeArgs, '--', resolved.gitRelPath],
+                ['blame', '-w', '-M', '--porcelain', ...rangeArgs, ...revArgs, '--', resolved.gitRelPath],
                 gitCtx.gitRoot,
                 remaining
             );
             fileCommits = parseGitBlamePorcelain(stdout).commits;
+            blameSucceeded = true;
         } catch {
             // Fail open if line numbers exceed HEAD file length or file is untracked
         }
+
+        if (!blameSucceeded || fileCommits.size === 0) continue;
 
         blamedFileEntries.push({
             gitRelPath: resolved.gitRelPath,
@@ -1151,24 +1332,28 @@ export function findBlamedDiffMemories(codeOrDiff, {
         }
         if (!isRowInProjectScope(row, prov, targetProject)) continue;
 
-        const rowCommitSha = extractCommitShaFromRecord(prov, row.content);
-        if (rowCommitSha) {
-            for (const entry of blamedFileEntries) {
-                for (const sha of entry.commits.keys()) {
-                    if (shaMatchesPrefix(sha, rowCommitSha)) {
-                        trackedCommitShas.add(sha);
-                    }
+        const content = String(row.content || '');
+        const rowCommitSha = extractCommitShaFromRecord(prov, content);
+        for (const entry of blamedFileEntries) {
+            for (const [sha, commitInfo] of entry.commits.entries()) {
+                const shaTracked =
+                    (rowCommitSha && shaMatchesPrefix(sha, rowCommitSha)) ||
+                    contentMentionsCommitSha(content, sha);
+                const prTracked = !commitInfo.isMechanical && (
+                    (prov?.pr && prMatchesRef(commitInfo.prNumbers, prov.pr)) ||
+                    commitInfo.prNumbers.some((prNum) => new RegExp(`(?:\\bPR\\s*#|/pull/)${prNum}\\b`, 'i').test(content))
+                );
+                if (shaTracked || prTracked) {
+                    trackedCommitShas.add(sha);
                 }
             }
         }
 
         if (String(row.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') continue;
 
-        const idKey = String(row.id);
-        const weight = ruleWeights.has(idKey) ? ruleWeights.get(idKey) : 1.0;
+        const weight = lookupWeightedRule(ruleWeights, 'mem', row.id);
         if (weight <= 0.2) continue;
 
-        const content = String(row.content || '');
         let matchedCitation = null;
 
         for (const entry of blamedFileEntries) {
@@ -1177,7 +1362,7 @@ export function findBlamedDiffMemories(codeOrDiff, {
                 const shortSha = sha.slice(0, 7);
                 const commitHit =
                     (prov?.commit && shaMatchesPrefix(sha, prov.commit)) ||
-                    (content.length >= 7 && new RegExp(`\\b${shortSha}[0-9a-f]*\\b`, 'i').test(content));
+                    contentMentionsCommitSha(content, sha);
 
                 // Never match bare `#12` in free-text memory content (collides with `Memory #12` / `Rule #12`)
                 const prHit = !commitInfo.isMechanical && (
@@ -1194,8 +1379,8 @@ export function findBlamedDiffMemories(codeOrDiff, {
             }
             if (matchedCitation) break;
 
-            // 2. Provenance file + overlapping line-span match on rewritten old hunk
-            if (prov?.file && Number.isInteger(prov.start_line)) {
+            // 2. Provenance file + overlapping line-span match on blamed old hunk (only when blame succeeded)
+            if (entry.commits.size > 0 && prov?.file && Number.isInteger(prov.start_line)) {
                 const provNorm = normalizeRepoRelativePath(prov.file);
                 const fileMatches = provNorm && (
                     provNorm === entry.gitRelPath ||
@@ -1217,11 +1402,12 @@ export function findBlamedDiffMemories(codeOrDiff, {
         if (matchedCitation) {
             matches.push({
                 id: row.id,
+                ruleKey: `mem:${row.id}`,
                 category: row.category,
                 content,
                 weight,
                 blameMatched: true,
-                is_drifted: false,
+                is_drifted: Boolean(prov?.is_drifted),
                 provenance: {
                     ...(prov || {}),
                     citation: `Blame ${matchedCitation}`
@@ -1259,13 +1445,14 @@ export function findBlamedDiffMemories(codeOrDiff, {
                         remaining
                     );
                     const splitIdx = showOut.indexOf('\n\n');
-                    const subject = (splitIdx === -1 ? showOut : showOut.slice(0, splitIdx)).trim();
+                    const subject = sliceUtf16Safe((splitIdx === -1 ? showOut : showOut.slice(0, splitIdx)).trim(), 200);
                     const body = splitIdx === -1 ? '' : showOut.slice(splitIdx + 2);
                     const rationale = extractCommitCausalRationale(subject, body);
                     if (rationale) {
                         const ranges = coalesceLineRanges(commitInfo.lines);
                         matches.push({
                             id: ruleKey,
+                            ruleKey,
                             category: 'decision',
                             content: `${subject} (${rationale})`,
                             weight,
@@ -1284,16 +1471,29 @@ export function findBlamedDiffMemories(codeOrDiff, {
         }
     }
 
+    matches.sort((a, b) => {
+        const catDiff = (BLAME_CATEGORY_RANK[b.category] ?? 0) - (BLAME_CATEGORY_RANK[a.category] ?? 0);
+        if (catDiff !== 0) return catDiff;
+        const driftDiff = (a.is_drifted ? 1 : 0) - (b.is_drifted ? 1 : 0);
+        if (driftDiff !== 0) return driftDiff;
+        const weightDiff = (b.weight ?? 1.0) - (a.weight ?? 1.0);
+        if (weightDiff !== 0) return weightDiff;
+        const numA = Number(a.id);
+        const numB = Number(b.id);
+        if (Number.isFinite(numA) && Number.isFinite(numB)) return numB - numA;
+        return String(b.id).localeCompare(String(a.id));
+    });
+
     return matches;
 }
 
 function extractCommitShaFromRecord(prov, content) {
     if (prov?.commit) {
         const clean = String(prov.commit).trim();
-        const m = /([0-9a-f]{7,40})$/i.exec(clean);
+        const m = /\b([0-9a-f]{7,64})$/i.exec(clean);
         if (m) return m[1].toLowerCase();
     }
-    const contentMatch = /\bcommit\s+`?([0-9a-f]{7,40})`?\b/i.exec(String(content || ''));
+    const contentMatch = /\bcommit\s+`?([0-9a-f]{7,64})`?\b/i.exec(String(content || ''));
     if (contentMatch) return contentMatch[1].toLowerCase();
     return null;
 }
@@ -1301,13 +1501,11 @@ function extractCommitShaFromRecord(prov, content) {
 function resolveTerminalReplacement(rowId, byIdMap) {
     let cur = byIdMap.get(rowId);
     const visited = new Set([rowId]);
-    let hops = 0;
-    while (cur && cur.superseded_by && !visited.has(cur.superseded_by) && hops < 8) {
+    while (cur && cur.superseded_by && !visited.has(cur.superseded_by)) {
         visited.add(cur.superseded_by);
         const next = byIdMap.get(cur.superseded_by);
         if (!next) break;
         cur = next;
-        hops += 1;
     }
     return cur && String(cur.status || '').toUpperCase() === 'ACTIVE' ? cur : null;
 }
@@ -1377,8 +1575,9 @@ export function scanSupersededStaleCode({
 
     const deadline = Date.now() + Math.max(100, budgetMs);
     const blameCache = new Map();
+    const headFileCache = new Map();
+    const globalStaleLinesByFile = new Map();
     const findings = [];
-    let totalStaleLines = 0;
     let budgetExceeded = false;
 
     for (const row of rows) {
@@ -1426,17 +1625,32 @@ export function scanSupersededStaleCode({
             if (safe) {
                 let scopedRanges = null;
                 if (prov.quoted_sentence && typeof prov.quoted_sentence === 'string') {
-                    try {
-                        const diskText = fs.readFileSync(safe.absPath, 'utf8');
-                        const quoteRanges = resolvePreEditSnippetRanges(diskText, prov.quoted_sentence);
-                        if (quoteRanges.length === 0) {
-                            // Quoted sentence was already removed/replaced in HEAD -> no longer stale!
+                    const remaining = deadline - Date.now();
+                    if (remaining <= 25) {
+                        budgetExceeded = true;
+                        break;
+                    }
+                    let headText;
+                    if (headFileCache.has(safe.gitRelPath)) {
+                        headText = headFileCache.get(safe.gitRelPath);
+                    } else {
+                        try {
+                            headText = runGit(['show', `HEAD:${safe.gitRelPath}`], gitCtx.gitRoot, remaining);
+                            headFileCache.set(safe.gitRelPath, headText);
+                        } catch (err) {
+                            if (isGitTimeoutError(err) || Date.now() >= deadline) {
+                                budgetExceeded = true;
+                                break;
+                            }
                             continue;
                         }
-                        scopedRanges = quoteRanges;
-                    } catch {
+                    }
+                    const quoteRanges = findExactSnippetRanges(headText, prov.quoted_sentence);
+                    if (quoteRanges.length === 0) {
+                        // Quoted sentence was already removed/replaced in HEAD -> no longer stale!
                         continue;
                     }
+                    scopedRanges = quoteRanges;
                 } else if (Number.isInteger(prov.start_line) && prov.start_line >= 1) {
                     const endLine = Number.isInteger(prov.end_line) && prov.end_line >= prov.start_line
                         ? prov.end_line
@@ -1457,7 +1671,7 @@ export function scanSupersededStaleCode({
             }
             try {
                 const treeOut = runGit(
-                    ['diff-tree', '--no-commit-id', '--name-only', '-r', oldSha],
+                    ['diff-tree', '--root', '--no-commit-id', '--name-only', '-r', oldSha],
                     gitCtx.gitRoot,
                     remaining
                 );
@@ -1472,7 +1686,11 @@ export function scanSupersededStaleCode({
                         });
                     }
                 }
-            } catch {
+            } catch (err) {
+                if (isGitTimeoutError(err) || Date.now() >= deadline) {
+                    budgetExceeded = true;
+                    break;
+                }
                 continue;
             }
         }
@@ -1506,7 +1724,11 @@ export function scanSupersededStaleCode({
                     );
                     parsedBlame = parseGitBlamePorcelain(blameOut);
                     blameCache.set(cacheKey, parsedBlame);
-                } catch {
+                } catch (err) {
+                    if (isGitTimeoutError(err) || Date.now() >= deadline) {
+                        budgetExceeded = true;
+                        break;
+                    }
                     continue;
                 }
             }
@@ -1522,6 +1744,9 @@ export function scanSupersededStaleCode({
                 const ranges = coalesceLineRanges(matchingLines);
                 const uniqueCount = ranges.reduce((acc, [s, e]) => acc + (e - s + 1), 0);
                 memoryStaleLines += uniqueCount;
+                const prevLines = globalStaleLinesByFile.get(target.gitRelPath) || [];
+                prevLines.push(...matchingLines);
+                globalStaleLinesByFile.set(target.gitRelPath, prevLines);
                 fileHits.push({
                     file: target.gitRelPath,
                     lines: uniqueCount,
@@ -1532,7 +1757,6 @@ export function scanSupersededStaleCode({
         }
 
         if (fileHits.length > 0) {
-            totalStaleLines += memoryStaleLines;
             findings.push({
                 supersededId: row.id,
                 supersededContent: String(row.content || ''),
@@ -1543,6 +1767,13 @@ export function scanSupersededStaleCode({
                 files: fileHits
             });
         }
+        if (budgetExceeded) break;
+    }
+
+    let totalStaleLines = 0;
+    for (const lines of globalStaleLinesByFile.values()) {
+        const unioned = coalesceLineRanges(lines);
+        totalStaleLines += unioned.reduce((acc, [s, e]) => acc + (e - s + 1), 0);
     }
 
     return { findings, totalStaleLines, budgetExceeded };
