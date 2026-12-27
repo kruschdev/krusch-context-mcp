@@ -10,6 +10,7 @@ import {
 } from '../src/sqlite-engine.js';
 import { unifiedRetrieve, estimateTokens, packTokenBudget } from '../src/unified-retrieval.js';
 import { ensureEpisodeRollups } from '../src/episode-rollup.js';
+import { calibrateMultiArmFusion } from '../src/retrieval-calibration.js';
 import { getHealthStats, consolidateMemories } from '../src/memory-engine.js';
 import { VERSION, CORE_TOOLS } from '../src/index.js';
 import { CLOSED_CATEGORIES } from '../src/memory-engine.js';
@@ -151,10 +152,7 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
             );
         });
 
-        // unifiedRetrieve runs readOnly: true, so explicitly materialize episode rollups after raw SQL bulk seed
-        const builtRollups = ensureEpisodeRollups(db, { project: rollupBridgeProj });
-        assert.equal(builtRollups.active, true, 'ensureEpisodeRollups must build rollups for >=240-row store');
-
+        // Normal writable unifiedRetrieve must materialize episode rollups automatically on >=240-row store
         // 1a. Broad summarization query triggers Stage 1B Hierarchical Episode Panorama & respects token budget
         const broadQueryVec = makeDenseVec([[20, 0.95], [21, 0.30]], 201);
         const macroRes = await unifiedRetrieve({
@@ -170,6 +168,33 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
             macroText.includes('#### 🗂️ Hierarchical Episode Panorama'),
             'Broad summarization on >=240-row store must render Hierarchical Episode Panorama'
         );
+
+        // Verify inserting another row refreshes rollups on subsequent normal retrieval
+        const extraVec = makeDenseVec([[20, 0.90], [22, 0.42]], 999);
+        db.prepare(`
+            INSERT INTO ide_agent_memory (category, content, tags, status, embedding, embedding_blob, project)
+            VALUES ('decision', ?, '["session-8"]', 'ACTIVE', ?, ?, ?)
+        `).run(
+            '[Session 8 | Date: Mar 29, 2026 | Turn #431/431] USER: Added zephyr incremental rollup verification note. | ASSISTANT: Verified.',
+            JSON.stringify(extraVec),
+            encodeEmbeddingBlob(extraVec),
+            rollupBridgeProj
+        );
+        const refreshedRes = await unifiedRetrieve({
+            query: 'Summarize our architecture progress across all sessions',
+            project: rollupBridgeProj,
+            limit_tokens: 3200,
+            _embedding: broadQueryVec
+        });
+        assert.ok(
+            refreshedRes.content[0].text.includes('#### 🗂️ Hierarchical Episode Panorama'),
+            'Normal retrieval must refresh rollups and preserve panorama after a subsequent write'
+        );
+        const refreshedTurnSum = db.prepare(`SELECT COALESCE(SUM(turn_count), 0) AS tsum FROM ide_episode_rollups`).get().tsum;
+        const activeCountNow = db.prepare(`SELECT COUNT(*) AS cnt FROM ide_agent_memory WHERE status = 'ACTIVE'`).get().cnt;
+        assert.equal(refreshedTurnSum, activeCountNow, 'Refreshed rollup turn_count sum must match ACTIVE row count');
+        // Delete row #431 so subsequent consolidateMemories assertions keep original fixture counts
+        db.prepare(`DELETE FROM ide_agent_memory WHERE id = (SELECT MAX(id) FROM ide_agent_memory)`).run();
 
         // INV-V2-02: Verify panorama block contains zero `| Turn #X/Y]` citation headers
         const panoSplit = macroText.split('### [MEMORY]')[0];
@@ -675,6 +700,54 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
         });
         assert.equal(prfRes.epistemic_status, 'SUPPORTED');
         assert.ok(Array.isArray(prfRes.retrieval_diagnostics?.ranked_pool));
+
+        // Directly verify rawScore immutability across a demonstrated non-zero calibrated score adjustment
+        const calCandidates = [
+            {
+                id: 1,
+                category: 'decision',
+                status: 'ACTIVE',
+                content: 'cobalt proxy circuit breaker thresholds with retry jitter',
+                rawSemanticScore: 0.91,
+                semanticScore: 0.91,
+                userOverlap: 0.95,
+                idfOverlap: 0.95,
+                rawScore: 0.72,
+                score: 0.72
+            },
+            {
+                id: 2,
+                category: 'decision',
+                status: 'ACTIVE',
+                content: 'routine unrelated maintenance log',
+                rawSemanticScore: 0.25,
+                semanticScore: 0.25,
+                userOverlap: 0.0,
+                idfOverlap: 0.0,
+                rawScore: 0.50,
+                score: 0.50
+            }
+        ];
+        const preRawById = new Map(calCandidates.map(c => [c.id, c.rawScore]));
+        const preScoreById = new Map(calCandidates.map(c => [c.id, c.score]));
+        const calOut = calibrateMultiArmFusion(calCandidates, {
+            evalStems: ['cobalt', 'circuit', 'breaker'],
+            distinctiveStems: ['cobalt', 'circuit', 'breaker'],
+            hasRealQueryEmbedding: true
+        });
+        assert.ok(calOut.calibratedCount >= 1);
+        assert.notEqual(
+            calCandidates[0].score,
+            preScoreById.get(1),
+            'Candidate score must undergo a non-zero calibration adjustment'
+        );
+        for (const c of calCandidates) {
+            assert.equal(
+                c.rawScore,
+                preRawById.get(c.id),
+                `Candidate #${c.id} rawScore must remain strictly immutable after calibration`
+            );
+        }
     });
 });
 

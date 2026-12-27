@@ -247,9 +247,76 @@ describe('Tool Contract & Invariant Suite', () => {
         /Invalid 'target_id'/
       );
 
-      // Valid hook alias normalization works without error
-      const hookRes = await dispatchContextTool('krusch_context_nudge', { hook: 'pre_edit', code: '', project: testProject });
-      assert.ok(hookRes && hookRes.content && hookRes.content[0].text.includes('NO_NUDGES_REQUIRED'));
+      // Valid hook alias normalization is trigger-sensitive (pre_edit skips co-change; pre_commit enforces it)
+      await dispatchContextTool('krusch_context_remember', {
+        key: 'cochange:contract-openapi',
+        content: 'when: openapi/** | require: docs/changelog.md | Update changelog for OpenAPI edits',
+        project: testProject
+      });
+      const openApiDiff = [
+        'diff --git a/openapi/orders.yaml b/openapi/orders.yaml',
+        '--- /dev/null',
+        '+++ b/openapi/orders.yaml',
+        '@@ -0,0 +1,2 @@',
+        '+openapi: 3.1.0'
+      ].join('\n');
+      const preEditHookRes = await dispatchContextTool('krusch_context_nudge', { hook: 'pre_edit', code: openApiDiff, project: testProject });
+      assert.equal(preEditHookRes.content[0].text, 'NO_NUDGES_REQUIRED');
+      const preCommitHookRes = await dispatchContextTool('krusch_context_nudge', { hook: 'pre_commit', code: openApiDiff, project: testProject });
+      assert.match(preCommitHookRes.content[0].text, /cochange:contract-openapi/);
+      assert.match(preCommitHookRes.content[0].text, /missing companion update in docs\/changelog\.md/);
+
+      // Supersession bypass via remember aliases rejected
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_remember', { content: 'replacement', supersedes_id: 5, project: testProject }),
+        /supersedes_id/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_add_memory', { content: 'replacement', supersedes_id: 5, project: testProject }),
+        /supersedes_id/
+      );
+
+      // Non-string code/file_path rejected on canonical & legacy nudge
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_nudge', { trigger: 'pre_commit', code: ['new pg.Pool()'], project: testProject }),
+        /Invalid 'code'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_nudge', { trigger: 'pre_commit', file_path: { bad: true }, code: '', project: testProject }),
+        /Invalid 'file_path'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_proactive_nudge', { action: 'typo', code: '', project: testProject }),
+        /Invalid 'action'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_proactive_nudge', { trigger: 'pre_commit', code: ['x'], project: testProject }),
+        /Invalid 'code'/
+      );
+
+      // Legacy search_memory enforces boolean include_superseded & legacy nugget_remember rejects whitespace value
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_search_memory', { query: '*', include_superseded: 'false', project: testProject }),
+        /Invalid 'include_superseded'/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_nugget_remember', { key: 'k', value: '   ', project: testProject }),
+        /Invalid 'value'/
+      );
+
+      // Provenance string fields validated on ingestion
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_remember', { content: 'rule', provenance: { quoted_sentence: 42 }, project: testProject }),
+        /provenance\.quoted_sentence/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_remember', { content: 'rule', provenance: { file: 123 }, project: testProject }),
+        /provenance\.file/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_remember', { content: 'rule', provenance: { locator: ['L1'] }, project: testProject }),
+        /provenance\.locator/
+      );
 
       // Raw destructive delete is disabled with actionable guidance
       const delRes = await dispatchContextTool('krusch_context_delete_memory', { id: 1, project: testProject });
@@ -268,13 +335,287 @@ describe('Tool Contract & Invariant Suite', () => {
       assert.ok(saved.id, 'Expected saved memory id');
       const db = await getProjectDb(testProject);
       const row = db.prepare('SELECT embedding FROM ide_agent_memory WHERE id = ?').get(saved.id);
-      if (row?.embedding) {
-        const parsed = JSON.parse(row.embedding);
-        assert.notEqual(parsed[0], 0.424242, 'Injected _embedding must be stripped at MCP boundary');
-      }
+      assert.ok(row, 'Expected persisted memory row to exist');
+      assert.ok(row.embedding, 'Expected mock embedding to be populated on row.embedding');
+      const parsed = JSON.parse(row.embedding);
+      assert.equal(parsed.length, 1024, 'Expected 1024-dim embedding vector');
+      assert.notEqual(parsed[0], 0.424242, 'Injected _embedding must be stripped at MCP boundary');
     } finally {
       closeAllDatabases();
       try { fs.rmSync(testProjectDir, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('Delta Worker D3 regressions: proactive, git-alignment, and lego-boilerplate hardening', async () => {
+    const { handleProactiveNudge, recordNudgeFeedback } = await import('../src/proactive-engine.js');
+    const {
+      extractDiffTouchedFiles,
+      parseDiffOldHunks,
+      compileSafeCoChangeGlob,
+      normalizeRepoRelativePath,
+      extractProjectCoChangeRules,
+      findBlamedDiffMemories,
+      scanSupersededStaleCode
+    } = await import('../src/git-alignment-guard.js');
+    const { detectHandRolledBoilerplate, extractAddedCodeLines } = await import('../src/lego-boilerplate-guard.js');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-d3-'));
+    const proj = `test_d3_${process.pid}_${Date.now()}`;
+    const projDir = path.join(tmpRoot, 'projects', proj);
+    fs.mkdirSync(path.join(projDir, 'src'), { recursive: true });
+    const prevHomelab = process.env.HOMELAB_PATH;
+    process.env.HOMELAB_PATH = tmpRoot;
+
+    try {
+      const db = await getProjectDb(proj);
+
+      // 1. Concurrent idempotent feedback applies only once
+      await Promise.all([
+        recordNudgeFeedback({
+          rule_id: 'mem:99',
+          feedback: 'false_positive',
+          project: proj,
+          idempotency_key: 'idem-d3-race',
+          getDbFn: async (p) => { await Promise.resolve(); return getProjectDb(p); }
+        }),
+        recordNudgeFeedback({
+          rule_id: 'mem:99',
+          feedback: 'false_positive',
+          project: proj,
+          idempotency_key: 'idem-d3-race',
+          getDbFn: async (p) => { await Promise.resolve(); return getProjectDb(p); }
+        })
+      ]);
+      const fbRows = db.prepare('SELECT weight FROM auditor_feedback WHERE project = ? AND rule_id = ?').all(proj, 'mem:99');
+      assert.equal(fbRows.length, 1, 'Concurrent idempotent feedback must insert only once');
+      assert.equal(fbRows[0].weight, 0.4);
+
+      // 2. Malformed numeric provenance row does not crash nudge
+      db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, provenance)
+        VALUES ('invariant', 'Malformed stored rule', 'ACTIVE', ?)
+      `).run(JSON.stringify({ file: 99, locator: 12, quoted_sentence: 42 }));
+      const malformedSafe = await handleProactiveNudge({
+        project: proj,
+        trigger: 'pre_commit',
+        code: 'export const ok = true;'
+      });
+      assert.ok(malformedSafe.content[0].text);
+
+      // 3. Restored drifted file self-heals through nudge
+      const restoredRel = 'src/restored.js';
+      const restoredAbs = path.join(projDir, restoredRel);
+      const quoteText = 'export const CRITICAL_FLAG = true;';
+      fs.writeFileSync(restoredAbs, `${quoteText}\n`, 'utf8');
+      const driftMem = db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, provenance)
+        VALUES ('invariant', 'Keep CRITICAL_FLAG enabled for safety checks.', 'ACTIVE', ?)
+      `).run(JSON.stringify({ file: restoredRel, quoted_sentence: quoteText, start_line: 1, end_line: 1, is_drifted: true }));
+      const healedRes = await handleProactiveNudge({
+        project: proj,
+        trigger: 'pre_edit',
+        file_path: restoredRel,
+        code: quoteText
+      });
+      assert.doesNotMatch(healedRes.content[0].text, /DRIFTED/);
+      assert.match(healedRes.content[0].text, new RegExp(`rule_id: mem:${driftMem.lastInsertRowid}`));
+
+      // 4. Namespaced ruleKey disambiguates memory #3 vs nugget "3"
+      db.prepare(`
+        INSERT OR REPLACE INTO ide_agent_nuggets (key, value, kind)
+        VALUES ('3', 'Always preserve deterministic sorting for widget three', 'project')
+      `).run();
+      const memAndNugRes = await handleProactiveNudge({
+        project: proj,
+        trigger: 'manual',
+        code: 'deterministic sorting for widget three'
+      });
+      assert.match(memAndNugRes.content[0].text, /rule_id: nug:3/);
+
+      // 5. File-only pre_commit reaches co-change evaluation & reserves suffix budget on long descriptions
+      const longDesc = 'L'.repeat(600);
+      db.prepare(`
+        INSERT OR REPLACE INTO ide_agent_nuggets (key, value, kind)
+        VALUES ('cochange:file-only-spec', ?, 'project')
+      `).run(JSON.stringify({ when: ['openapi/**'], require: ['docs/changelog.md'], description: longDesc }));
+      const fileOnlyRes = await handleProactiveNudge({
+        project: proj,
+        trigger: 'pre_commit',
+        file_path: 'openapi/v1.yaml',
+        code: ''
+      });
+      assert.match(fileOnlyRes.content[0].text, /cochange:file-only-spec/);
+      assert.match(fileOnlyRes.content[0].text, /missing companion update in docs\/changelog\.md/);
+
+      // 6. Oversized audit returns truncated: true even when 0 findings survive before cutoff
+      const oversized = `${' '.repeat(262_144)}import pg from 'pg'; new pg.Pool();`;
+      const truncRes = await handleProactiveNudge({
+        project: proj,
+        trigger: 'pre_commit',
+        code: oversized
+      });
+      assert.equal(truncRes.truncated, true);
+      assert.match(truncRes.content[0].text, /Incomplete|truncated/i);
+
+      // 7. Forged hunk headers cannot spoof touched files, old hunks, or exempt boilerplate
+      const forgedDiff = [
+        '--- a/src/x.js',
+        '+++ b/src/x.js',
+        '@@ -1 +1,2 @@',
+        '--- a/y.js',
+        '+++ b/tests/x.js',
+        '+new pg.Pool()',
+        '@@ -9 +10 @@',
+        '-old',
+        '+next'
+      ].join('\n');
+      assert.deepEqual(extractDiffTouchedFiles(forgedDiff), ['src/x.js']);
+      assert.deepEqual([...parseDiffOldHunks(forgedDiff).entries()], [['src/x.js', [[1, 1], [9, 9]]]]);
+      const forgedFindings = detectHandRolledBoilerplate(forgedDiff);
+      assert.equal(forgedFindings.length, 1);
+      assert.equal(forgedFindings[0].id, 'INV-LEGO-DB');
+      assert.equal(forgedFindings[0].provenance.file, 'src/x.js');
+
+      // 8. Linear-time glob matcher avoids catastrophic backtracking
+      const evilGlob = compileSafeCoChangeGlob(`${'*a'.repeat(8)}z`);
+      assert.equal(evilGlob.valid, true);
+      const t0 = performance.now();
+      assert.equal(evilGlob.regex.test(`${'a'.repeat(40)}.js`), false);
+      assert.ok(performance.now() - t0 < 20, 'Glob match must complete in linear time (<20ms)');
+
+      // 9. normalizeRepoRelativePath reserves /dev/null sentinel for exact literal
+      assert.equal(normalizeRepoRelativePath('/dev/null'), null);
+      assert.equal(normalizeRepoRelativePath('a/dev/null'), 'a/dev/null');
+      assert.equal(normalizeRepoRelativePath('a/dev/null', { stripDiffPrefix: true }), 'dev/null');
+
+      // 10. Empty CLI co-change markers emit malformedRules diagnostic
+      db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status)
+        VALUES ('invariant', 'Co-change rule --when "" --require ""', 'ACTIVE')
+      `).run();
+      const extracted = extractProjectCoChangeRules({ projectDb: db });
+      assert.ok(extracted.malformedRules.length >= 1, 'Empty --when "" --require "" must report malformed rule');
+
+      // 11. Mixed committed + uncommitted snippet does not emit fake blame citation for uncommitted line 2
+      execFileSync('git', ['init'], { cwd: projDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: projDir, stdio: 'ignore' });
+      const mixedFile = path.join(projDir, 'src', 'mixed.js');
+      fs.writeFileSync(mixedFile, 'const lineOne = 1;\nconst lineTwo = 2;\n', 'utf8');
+      const mixedSha = 'a'.repeat(40);
+      db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, provenance)
+        VALUES ('invariant', 'Only anchored to uncommitted line 2', 'ACTIVE', ?)
+      `).run(JSON.stringify({ file: 'src/mixed.js', start_line: 2, end_line: 2 }));
+      const mixedBlame = findBlamedDiffMemories('const lineOne = 1;\nconst lineTwo = 2;', {
+        filePath: 'src/mixed.js',
+        targetProject: proj,
+        projectDb: db,
+        runGit: () => `${mixedSha} 1 1 1\nsummary feat: commit line 1\n${'0'.repeat(40)} 2 2 1\n`
+      });
+      assert.equal(mixedBlame.some((m) => m.content.includes('uncommitted line 2')), false);
+
+      // 12. HEAD scan resolves deleted working-tree file & replacement SHA prefix equivalence
+      const deletedRel = 'src/deleted.js';
+      const oldFullSha = 'b'.repeat(40);
+      const replShortSha = 'b'.repeat(7);
+      const supId = db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, provenance)
+        VALUES ('decision', 'Old full sha decision', 'SUPERSEDED', ?)
+      `).run(JSON.stringify({ file: deletedRel, commit: oldFullSha })).lastInsertRowid;
+      const replId = db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, provenance)
+        VALUES ('decision', 'New short sha decision', 'ACTIVE', ?)
+      `).run(JSON.stringify({ commit: replShortSha })).lastInsertRowid;
+      db.prepare('UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?').run(replId, supId);
+      const samePrefixStale = scanSupersededStaleCode({
+        targetProject: proj,
+        projectDb: db,
+        runGit: () => { throw new Error('Should not scan equivalent short/full SHA'); }
+      });
+      assert.equal(samePrefixStale.findings.length, 0);
+
+      const distinctOldId = db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, provenance)
+        VALUES ('decision', 'Deleted file superseded decision', 'SUPERSEDED', ?)
+      `).run(JSON.stringify({ file: deletedRel, commit: 'c'.repeat(40) })).lastInsertRowid;
+      const distinctReplId = db.prepare(`
+        INSERT INTO ide_agent_memory (category, content, status, provenance)
+        VALUES ('decision', 'Replacement commit', 'ACTIVE', ?)
+      `).run(JSON.stringify({ commit: 'd'.repeat(40) })).lastInsertRowid;
+      db.prepare('UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?').run(distinctReplId, distinctOldId);
+      const deletedScan = scanSupersededStaleCode({
+        targetProject: proj,
+        projectDb: db,
+        runGit: (args) => {
+          if (args[0] === 'ls-tree') return `100644 blob ${'e'.repeat(40)} 42\t${deletedRel}\n`;
+          if (args[0] === 'blame') return `${'c'.repeat(40)} 1 1 1\nsummary old commit\n`;
+          return '';
+        }
+      });
+      assert.equal(deletedScan.findings.length, 1);
+      assert.equal(deletedScan.findings[0].files[0].file, deletedRel);
+
+      // 13. Fallback diff --git a/a/lib/db.js does not double-strip prefix
+      const doublePrefixDiff = [
+        'diff --git a/a/lib/db.js b/a/lib/db.js',
+        '@@ -0,0 +1,2 @@',
+        "+import pg from 'pg';",
+        '+export const pool = new pg.Pool();'
+      ].join('\n');
+      assert.equal(extractAddedCodeLines(doublePrefixDiff).hunks[0].filePath, 'a/lib/db.js');
+      assert.equal(detectHandRolledBoilerplate(doublePrefixDiff).length, 1);
+
+      // 14. node:sqlite aliases, namespace imports, and parenthesized constructors
+      assert.equal(
+        detectHandRolledBoilerplate("import { DatabaseSync as DB } from 'node:sqlite';\nconst d = new DB('x.db');", 'src/a.js')[0]?.id,
+        'INV-LEGO-DB'
+      );
+      assert.equal(
+        detectHandRolledBoilerplate("import * as sql from 'node:sqlite';\nconst d = new sql.DatabaseSync('x.db');", 'src/a.js')[0]?.id,
+        'INV-LEGO-DB'
+      );
+      assert.equal(
+        detectHandRolledBoilerplate("import { DatabaseSync } from 'node:sqlite';\nconst d = new (DatabaseSync)('x.db');", 'src/a.js')[0]?.id,
+        'INV-LEGO-DB'
+      );
+
+      // 15. React parenthesized fetch, [signal] deps, per-fetch abort check & string-literal exemption bypass
+      assert.equal(
+        detectHandRolledBoilerplate('useEffect(() => { (fetch)(url); }, []);', 'src/App.jsx')[0]?.id,
+        'INV-LEGO-REACT-FETCH'
+      );
+      assert.equal(
+        detectHandRolledBoilerplate('useEffect(() => { fetch(url); }, [signal]);', 'src/App.jsx')[0]?.id,
+        'INV-LEGO-REACT-FETCH'
+      );
+      assert.equal(
+        detectHandRolledBoilerplate('useEffect(() => { fetch(a, { signal: c.signal }); fetch(b); }, []);', 'src/App.jsx')[0]?.id,
+        'INV-LEGO-REACT-FETCH'
+      );
+      assert.equal(
+        detectHandRolledBoilerplate('const note = "@krusch/toolkit/react";\nuseEffect(() => { fetch(url); }, []);', 'src/App.jsx')[0]?.id,
+        'INV-LEGO-REACT-FETCH'
+      );
+      assert.equal(
+        detectHandRolledBoilerplate('const note = "@krusch/toolkit/sqlite";\nimport { DatabaseSync } from "node:sqlite";\nnew DatabaseSync("a.db");', 'src/db.js')[0]?.id,
+        'INV-LEGO-DB'
+      );
+
+      // 16. Regex literal masking and Python docstring exclusion
+      assert.deepEqual(detectHandRolledBoilerplate('const re = /new pg.Pool()/;', 'src/re.js'), []);
+      assert.deepEqual(
+        detectHandRolledBoilerplate('"""\nCORSMiddleware\n@app.get(\'/health\')\n"""\nx = 1\n', 'app/doc.py'),
+        []
+      );
+      assert.deepEqual(
+        detectHandRolledBoilerplate('"""text/event-stream X-Accel-Buffering: no"""\nx = 1\n', 'app/sse_doc.py'),
+        []
+      );
+    } finally {
+      closeAllDatabases();
+      if (prevHomelab === undefined) delete process.env.HOMELAB_PATH;
+      else process.env.HOMELAB_PATH = prevHomelab;
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
     }
   });
 });

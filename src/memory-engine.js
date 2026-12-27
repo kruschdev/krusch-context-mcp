@@ -26,21 +26,56 @@ import { scanSupersededStaleCode } from './git-alignment-guard.js';
 import { sliceUtf16Safe } from './text-utils.js';
 
 function createReadOnlySet(values) {
-    const s = new Set(values);
-    const immutableErr = () => {
-        throw new TypeError('CLOSED_CATEGORIES is immutable');
-    };
-    Object.defineProperties(s, {
-        add: { value: immutableErr, writable: false, enumerable: false, configurable: false },
-        delete: { value: immutableErr, writable: false, enumerable: false, configurable: false },
-        clear: { value: immutableErr, writable: false, enumerable: false, configurable: false }
+    const backing = new Set(values);
+    return Object.freeze({
+        get size() {
+            return backing.size;
+        },
+        has(value) {
+            return backing.has(value);
+        },
+        values() {
+            return backing.values();
+        },
+        keys() {
+            return backing.keys();
+        },
+        entries() {
+            return backing.entries();
+        },
+        forEach(callback, thisArg) {
+            return backing.forEach(callback, thisArg);
+        },
+        [Symbol.iterator]() {
+            return backing[Symbol.iterator]();
+        }
     });
-    return Object.freeze(s);
 }
 
 export const CLOSED_CATEGORIES = createReadOnlySet(['decision', 'bug', 'invariant', 'lesson', 'blocker']);
 const DECAY_RATE = 0.01;
 const AUTO_TAG = true;
+
+function isValidExplicitProjectName(project) {
+    if (project === undefined || project === null || project === '') return true;
+    if (typeof project !== 'string') return false;
+    const trimmed = project.trim();
+    if (!trimmed) return false;
+    if (trimmed.includes('\0') || trimmed.includes('/') || trimmed.includes('\\')) return false;
+    if (trimmed === '.' || trimmed === '..') return false;
+    const sanitized = trimmed.replace(/[^a-zA-Z0-9_\-\.]/g, '');
+    if (!sanitized || sanitized === '.' || sanitized === '..') return false;
+    return true;
+}
+
+function assertValidExplicitProject(project) {
+    if (project !== undefined && project !== null && !isValidExplicitProjectName(project)) {
+        throw new McpError(
+            ErrorCode.InvalidParams,
+            `Invalid project identifier '${String(project)}'. Project names must not be '.', '..', empty whitespace, or contain path separators.`
+        );
+    }
+}
 
 function clampLimit(limit, defaultVal, min = 1, max = 500) {
     if (limit === undefined || limit === null || limit === '') return defaultVal;
@@ -49,7 +84,7 @@ function clampLimit(limit, defaultVal, min = 1, max = 500) {
     return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
-function normalizeQuoteSpan(text) {
+export function normalizeQuoteSpan(text) {
     return String(text || '').replace(/\r\n?/g, '\n').trim();
 }
 
@@ -259,6 +294,7 @@ export async function readAnchoredFileCachedAsync(absPath, options = {}) {
  */
 export function resolveAnchoredFilePath(fileRef, targetProject) {
     if (!fileRef || typeof fileRef !== 'string') return null;
+    if (targetProject !== undefined && targetProject !== null && !isValidExplicitProjectName(targetProject)) return null;
     const cleaned = fileRef.trim();
     if (!cleaned || cleaned.includes('\0') || cleaned.includes('..')) return null;
     if (isSensitiveAnchorFile(cleaned)) return null;
@@ -398,6 +434,7 @@ function sanitizeProvenanceToken(val, pattern = /^[a-zA-Z0-9._:@/-]+$/, maxLen =
  * SHA-256 anchor_hash, and multi-agent fleet attribution (host_node, client, model).
  */
 export function anchorProvenanceToFile(provenance, targetProject) {
+    assertValidExplicitProject(targetProject);
     const base = {
         file: provenance?.file || null,
         commit: provenance?.commit || null,
@@ -570,6 +607,7 @@ function countSharedDirSegments(dirPartsA, dirPartsB) {
  */
 export function findRelocatedSpanCandidate(quotedSentence, originalFile, targetProject) {
     if (!quotedSentence || typeof quotedSentence !== 'string') return null;
+    if (targetProject !== undefined && targetProject !== null && !isValidExplicitProjectName(targetProject)) return null;
     const normalizedQuote = normalizeQuoteSpan(quotedSentence);
     if (normalizedQuote.replace(/\s+/g, '').length < 10) return null;
 
@@ -860,9 +898,16 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null, options =
     const normalizedQuote = hasQuoted ? normalizeQuoteSpan(prov.quoted_sentence) : '';
 
     if (prov.anchor_hash && currentHash === prov.anchor_hash && !prov.is_drifted) {
-        // S2B-14: Detect BOF blank-line shifts even when trimmed file hash is unchanged
-        let spanStillAtRecordedOffset = true;
-        if (hasQuoted && prov.char_start != null && prov.char_end != null) {
+        // S2B-14: Detect BOF blank-line shifts and missing/invalid coordinates even when file hash matches
+        let spanStillAtRecordedOffset = !hasQuoted;
+        if (
+            hasQuoted &&
+            Number.isInteger(prov.char_start) &&
+            Number.isInteger(prov.char_end) &&
+            prov.char_start >= 0 &&
+            prov.char_end >= prov.char_start &&
+            prov.char_end <= normalizedFileText.length
+        ) {
             spanStillAtRecordedOffset = normalizedFileText.slice(prov.char_start, prov.char_end) === normalizedQuote;
         }
         if (spanStillAtRecordedOffset) {
@@ -1048,6 +1093,7 @@ export async function addMemory({
         );
     }
 
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
 
@@ -1114,9 +1160,9 @@ export async function addMemory({
     if (db) {
         const newId = withTransaction(db, () => {
             const info = db.prepare(`
-                INSERT INTO ide_agent_memory (category, content, tags, embedding, embedding_blob, status, supersedes_id, provenance, pg_synced)
-                VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, 0)
-            `).run(normCat, content, finalTags, embeddingStr, embeddingBlob, supersedes_id || null, provPayload);
+                INSERT INTO ide_agent_memory (project, category, content, tags, embedding, embedding_blob, status, supersedes_id, provenance, sync_uuid, pg_synced)
+                VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, 0)
+            `).run(targetProject, normCat, content, finalTags, embeddingStr, embeddingBlob, supersedes_id || null, provPayload, crypto.randomUUID());
 
             const insertedId = info.lastInsertRowid;
             if (supersedes_id) {
@@ -1210,15 +1256,18 @@ function checkOfflineLexicalDuplicate(db, content, threshold = 0.82, category = 
  * Lazily backfills NULL embeddings for active memories saved while in Zero-GPU offline mode.
  */
 export async function backfillMissingEmbeddings({ project, active_project, limit = 25, _embedFn = getEmbedding } = {}) {
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (!db) return { backfilledCount: 0, remainingNullCount: 0 };
 
     const safeLimit = clampLimit(limit, 25, 1, 500);
+    const hasEmbBlob = hasMemoryColumn(db, 'embedding_blob');
+    const nullEmbPred = hasEmbBlob ? `embedding IS NULL AND embedding_blob IS NULL` : `embedding IS NULL`;
     const nullRows = db.prepare(`
         SELECT id, content
         FROM ide_agent_memory
-        WHERE status = 'ACTIVE' AND embedding IS NULL
+        WHERE status = 'ACTIVE' AND ${nullEmbPred}
         ORDER BY id DESC
         LIMIT ?
     `).all(safeLimit);
@@ -1227,7 +1276,7 @@ export async function backfillMissingEmbeddings({ project, active_project, limit
     const updStmt = db.prepare(`
         UPDATE ide_agent_memory
         SET embedding = ?, embedding_blob = ?, pg_synced = 0
-        WHERE id = ? AND status = 'ACTIVE' AND embedding IS NULL AND content = ?
+        WHERE id = ? AND status = 'ACTIVE' AND ${nullEmbPred} AND content = ?
     `);
 
     for (const row of nullRows) {
@@ -1252,7 +1301,7 @@ export async function backfillMissingEmbeddings({ project, active_project, limit
     const remRow = db.prepare(`
         SELECT count(*) as count
         FROM ide_agent_memory
-        WHERE status = 'ACTIVE' AND embedding IS NULL
+        WHERE status = 'ACTIVE' AND ${nullEmbPred}
     `).get();
 
     const remCount = remRow ? remRow.count : 0;
@@ -1273,6 +1322,7 @@ export async function supersedeMemory({ id, target_id, category, content, projec
     if (!resolvedTargetId) throw new McpError(ErrorCode.InvalidParams, "Missing parameter 'id'");
     if (!content) throw new McpError(ErrorCode.InvalidParams, "Missing parameter 'content'");
 
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (!db) throw new McpError(ErrorCode.InternalError, "Failed to access local database");
@@ -1325,6 +1375,7 @@ export async function invalidateMemory({ id, target_id, reason, project, active_
         );
     }
 
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (db) {
@@ -1383,7 +1434,10 @@ export async function searchMemory({
     include_superseded = false,
     _embedding
 }) {
-    if (!query) throw new McpError(ErrorCode.InvalidParams, "Missing parameter 'query'");
+    if (typeof query !== 'string' || !query.trim()) {
+        throw new McpError(ErrorCode.InvalidParams, "Missing or empty parameter 'query'");
+    }
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const normCat = category ? normalizeCategory(category) : null;
 
@@ -1529,6 +1583,7 @@ export async function touchMemory({ id, target_id, project, active_project } = {
     if (!resolvedId) {
         throw new McpError(ErrorCode.InvalidParams, "Missing parameter 'id' or 'target_id'");
     }
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (!db) throw new McpError(ErrorCode.InternalError, "Database unavailable");
@@ -1558,6 +1613,7 @@ export async function touchMemory({ id, target_id, project, active_project } = {
  * Returns memories unreferenced or older than 30 days for decay review, prioritizing non-invariant records.
  */
 export async function getStaleMemories({ project, days = 30, limit = 10 } = {}) {
+    assertValidExplicitProject(project);
     const targetProject = project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (!db) return [];
@@ -1599,12 +1655,14 @@ export async function getStaleMemories({ project, days = 30, limit = 10 } = {}) 
  * Compiles a consolidated project state briefing with KruschNexus INV-12 span drift verification
  * and bounded token-budget compaction.
  */
-export async function compileProjectState({ project, active_project, max_tokens } = {}) {
+export async function compileProjectState({ project, active_project, max_tokens, reserve_chars = 0 } = {}) {
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     const rawMaxTokens = Number(max_tokens) || Number(process.env.KRUSCH_STATE_MAX_TOKENS) || 2400;
     const maxStateTokens = Math.max(1, Math.floor(rawMaxTokens));
-    const maxCharsBudget = maxStateTokens * 4;
+    const safeReserve = Number.isFinite(Number(reserve_chars)) ? Math.max(0, Math.floor(Number(reserve_chars))) : 0;
+    const maxCharsBudget = Math.max(1, (maxStateTokens * 4) - safeReserve);
 
     let decisions = [];
     let invariants = [];
@@ -1710,7 +1768,9 @@ export async function compileProjectState({ project, active_project, max_tokens 
         bugs = sortByProjectAffinity(bugs, targetProject);
         lessons = sortByProjectAffinity(lessons, targetProject);
 
-        const nugRows = db.prepare(`SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at ASC`).all();
+        const nugRows = db.prepare(
+            `SELECT key, value, kind FROM ide_agent_nuggets WHERE (project = ? OR project IS NULL) ORDER BY updated_at ASC`
+        ).all(targetProject);
         const nugMap = new Map();
         for (const n of nugRows) nugMap.set(n.key, n);
         for (const n of nugMap.values()) {
@@ -1900,14 +1960,22 @@ export async function compileProjectState({ project, active_project, max_tokens 
             invalidatedChars: 100,
             maxStale: 3
         });
+        let retainedLen = rendered.out.length;
         if (rendered.out.length > maxCharsBudget) {
             const cutBudget = Math.max(0, maxCharsBudget - (maxCharsBudget > 1 ? 1 : 0));
             const trimmed = sliceUtf16Safe(rendered.out, cutBudget).trimEnd();
-            rendered.out = maxCharsBudget > 1 ? `${trimmed}\n` : sliceUtf16Safe(rendered.out, maxCharsBudget);
+            if (maxCharsBudget > 1) {
+                retainedLen = trimmed.length;
+                rendered.out = `${trimmed}\n`;
+            } else {
+                rendered.out = sliceUtf16Safe(rendered.out, maxCharsBudget);
+                retainedLen = rendered.out.length;
+            }
         }
+        rendered._retainedLen = retainedLen;
     }
 
-    const finalLen = rendered.out.length;
+    const finalLen = rendered._retainedLen ?? rendered.out.length;
     const packedIds = rendered.renderedMemoryEntries
         .filter((e) => e.end <= finalLen)
         .map((e) => e.id);
@@ -1926,9 +1994,17 @@ export async function compileProjectState({ project, active_project, max_tokens 
  * Returns health diagnostic statistics including KruschNexus INV-12 span drift metrics.
  */
 export async function getHealthStats({ project } = {}) {
+    assertValidExplicitProject(project);
     const targetProject = project || detectCurrentProject();
     const mode = getStorageMode();
-    const db = await getProjectDb(targetProject);
+    let db = null;
+    let dbOpenError = null;
+    try {
+        db = await getProjectDb(targetProject);
+    } catch (err) {
+        dbOpenError = err?.message || String(err);
+        console.warn(`[memory-engine] getHealthStats database unavailable for '${targetProject}': ${dbOpenError}`);
+    }
 
     let activeCount = 0;
     let supersededCount = 0;
@@ -1989,7 +2065,12 @@ export async function getHealthStats({ project } = {}) {
         staleCount = staleRow ? staleRow.count : 0;
     }
 
-    const worktree = getWorktreeStatus();
+    let worktree;
+    try {
+        worktree = getWorktreeStatus(resolveProjectPath(targetProject));
+    } catch {
+        worktree = { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
+    }
     const staleCodeScan = db
         ? scanSupersededStaleCode({ targetProject, projectDb: db })
         : { findings: [], totalStaleLines: 0, budgetExceeded: false };
@@ -2008,7 +2089,9 @@ export async function getHealthStats({ project } = {}) {
     output += `* **Active Project**: \`${targetProject}\`\n`;
     output += `* **Worktree Dirty**: ${worktreeLabel}\n`;
     if (!db) {
-        output += `* **Database Status**: ⚠️ Unavailable (local SQLite database could not be opened)\n`;
+        output += dbOpenError
+            ? `* **Database Status**: ⚠️ Unavailable (${dbOpenError})\n`
+            : `* **Database Status**: ⚠️ Unavailable (local SQLite database could not be opened)\n`;
     } else {
         output += `* **Active Memories**: ${activeCount}\n`;
         for (const cat of CLOSED_CATEGORIES) {
@@ -2049,6 +2132,7 @@ export async function getHealthStats({ project } = {}) {
             storageMode: mode,
             project: targetProject,
             dbAvailable: Boolean(db),
+            ...(dbOpenError ? { dbError: dbOpenError } : {}),
             worktreeDirty: worktree.isDirty,
             activeCount,
             anchoredCount,
@@ -2070,6 +2154,7 @@ export async function getHealthStats({ project } = {}) {
  * Lists memories chronologically (Admin tool for extended profile).
  */
 export async function listMemories({ category, project, active_project, limit = 10 } = {}) {
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (!db) return { content: [{ type: "text", text: "Database not available." }] };
@@ -2101,6 +2186,7 @@ export async function listMemories({ category, project, active_project, limit = 
  */
 export async function deleteMemory({ id, project, active_project } = {}) {
     if (!id) throw new McpError(ErrorCode.InvalidParams, "Missing parameter 'id'");
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (db) {
@@ -2130,6 +2216,7 @@ export async function updateMemory({ id, content, tags, project, active_project,
             `Secret refusal: update rejected because payload appears to contain a raw credential (${leakedSecretType}). Redact secrets as [REDACTED] before updating.`
         );
     }
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (db) {
@@ -2162,6 +2249,7 @@ export async function updateMemory({ id, content, tags, project, active_project,
  */
 export async function consolidateMemories({ category, project, active_project, threshold = 0.15, dry_run = false } = {}) {
     if (!category) throw new McpError(ErrorCode.InvalidParams, "Missing category");
+    assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
     const normCat = normalizeCategory(category);
     const db = await getProjectDb(targetProject);

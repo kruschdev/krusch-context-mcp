@@ -17,7 +17,8 @@ import {
     stemToken,
     expandCompositeTokenStems,
     isSequenceOrderQuery,
-    isSyntheticConstantVector
+    isSyntheticConstantVector,
+    extractDialogueTurns
 } from './retrieval-lexical.js';
 
 const CONVERSATIONAL_FILLER_WORDS = new Set([
@@ -116,16 +117,25 @@ function resolveBridgeVector1024(rawVec) {
     return vec;
 }
 
+function parseStrictFiniteScore(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed === '') return 0;
+        const n = Number(trimmed);
+        return Number.isFinite(n) ? n : 0;
+    }
+    return 0;
+}
+
 function getRankScore(item) {
     const raw = item?._unclampedScore ?? item?.rawScore ?? item?.score;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : 0;
+    return parseStrictFiniteScore(raw);
 }
 
 function getBaseScore(item) {
     const raw = item?.rawScore ?? item?.score;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : 0;
+    return parseStrictFiniteScore(raw);
 }
 
 /**
@@ -170,15 +180,16 @@ function resolveSessionId(item) {
  */
 function extractUserClause(item) {
     if (!item || typeof item !== 'object') return '';
-    if (typeof item._userRaw === 'string' && item._userRaw.length > 0) {
+    if (typeof item._userRaw === 'string' && (item._userRaw.length > 0 || item._hasDialogueTurn === true)) {
         const raw = item._userRaw.toLowerCase();
-        const m = raw.match(/\buser:\s*([\s\S]*?)(?:(?:\||\r?\n)\s*assistant:|$)/i);
-        return (m ? m[1] : raw.replace(/^\[[^\]]*\]\s*/, '')).trim();
+        const parsed = extractDialogueTurns(raw);
+        if (parsed.hasDialogue) return parsed.userText.trim();
+        return raw.replace(/^\[[^\]]*\][ \t]*/, '').trim();
     }
     const lower = String(item.content || '').toLowerCase();
-    const userMatch = lower.match(/\buser:\s*([\s\S]*?)(?:(?:\||\r?\n)\s*assistant:|$)/i);
-    if (userMatch) return userMatch[1].trim();
-    return lower.replace(/^\[[^\]]*\]\s*/, '').trim();
+    const parsed = extractDialogueTurns(lower);
+    if (parsed.hasDialogue) return parsed.userText.trim();
+    return lower.replace(/^\[[^\]]*\][ \t]*/, '').trim();
 }
 
 /**
@@ -271,13 +282,13 @@ function rowMatchesTerm(feat, rawTerm, stem) {
     if (stem && feat.allStems.has(stem)) return true;
     if (rawTerm && feat.allStems.has(rawTerm)) return true;
     if (rawTerm && /[-.]/.test(rawTerm)) {
-        if (feat.lowerCombined.includes(rawTerm)) return true;
+        if (getWordBoundaryRegex(rawTerm).test(feat.lowerCombined)) return true;
         const parts = expandCompositeTokenStems([rawTerm]).filter(s => s !== rawTerm && s !== stem);
         if (parts.length > 0 && parts.every(s => feat.allStems.has(s))) return true;
         return false;
     }
     if (stem && /[-.]/.test(stem)) {
-        if (feat.lowerCombined.includes(stem)) return true;
+        if (getWordBoundaryRegex(stem).test(feat.lowerCombined)) return true;
         const parts = expandCompositeTokenStems([stem]).filter(s => s !== stem);
         if (parts.length > 0 && parts.every(s => feat.allStems.has(s))) return true;
         return false;
@@ -448,7 +459,8 @@ export function extractBridgeCandidates({
         if (coveredStems.has(stem) || (normTerm && coveredStems.has(normTerm))) return true;
         const probe = (normTerm && /[-.]/.test(normTerm)) ? normTerm : ((stem && /[-.]/.test(stem)) ? stem : null);
         if (probe) {
-            if (seedFeatures.some(({ feat }) => feat.lowerCombined.includes(probe))) return true;
+            const probeRe = getWordBoundaryRegex(probe);
+            if (seedFeatures.some(({ feat }) => probeRe.test(feat.lowerCombined))) return true;
             const subStems = expandCompositeTokenStems([probe]).filter(s => s !== probe && s !== stem);
             if (subStems.length > 0 && subStems.every(s => coveredStems.has(s))) return true;
         }

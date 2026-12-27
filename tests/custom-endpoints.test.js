@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import {
     getEmbedding,
     getOllamaEmbedding,
+    getChunkedCentroidEmbedding,
     getEmbeddingProvider,
     getConfiguredEmbeddingDim,
     validateVectorDimension,
@@ -34,7 +35,9 @@ const ISOLATED_ENV_KEYS = [
     'OLLAMA_FLEET_URLS',
     'OLLAMA_NODES',
     'LLM_TIMEOUT_MS',
-    'OLLAMA_EMBED_TIMEOUT_MS'
+    'OLLAMA_EMBED_TIMEOUT_MS',
+    'CI',
+    'NODE_ENV'
 ];
 
 let envSnapshot = {};
@@ -356,12 +359,16 @@ test('MOCK_EMBEDDINGS=1 bypasses OPENROUTER_API_KEY and EMBEDDING_URL unconditio
     process.env.MOCK_EMBEDDINGS = '1';
     process.env.OPENROUTER_API_KEY = 'sk-or-mock-key';
     process.env.EMBEDDING_URL = 'http://should-not-be-called:8080/v1/embeddings';
+    process.env.OLLAMA_URL = 'http://should-not-be-called:11434';
     process.env.COMPLETION_URL = 'http://should-not-be-called:8080/v1/chat/completions';
 
     try {
         const vec = await getEmbedding('mock bypass check');
         assert.strictEqual(Array.isArray(vec), true);
         assert.strictEqual(vec.length, 1024);
+        const ollamaVec = await getOllamaEmbedding('direct ollama mock bypass check');
+        assert.strictEqual(Array.isArray(ollamaVec), true);
+        assert.strictEqual(ollamaVec.length, 1024);
         const tags = await generateTagsFromLLM('Refactored authMiddleware with JWT validation');
         assert.ok(Array.isArray(tags) && tags.length > 0);
         assert.strictEqual(fetchCalls, 0);
@@ -551,20 +558,235 @@ test('EMBED_DIMS validation, Float32/zero-norm checks, deterministic vector non-
 
 test('extractHeuristicTags(text, 0) returns [] and generateTagsFromLLM records fallback telemetry on malformed response (S3B-29, S3B-30, C3-04)', async () => {
     assert.deepStrictEqual(extractHeuristicTags('authMiddleware verifyJwtToken PostgreSQL', 0), []);
+    assert.deepStrictEqual(extractHeuristicTags('authMiddleware verifyJwtToken PostgreSQL', 0.5), []);
+    assert.strictEqual(await generateTagsFromLLM('authMiddleware verifyJwtToken', { maxTags: 0.5 }), null);
 
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = async () => ({
-        ok: true,
-        json: async () => ({ /* missing response field */ })
-    });
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+        fetchCalls++;
+        return {
+            ok: true,
+            json: async () => ({ /* missing response field */ })
+        };
+    };
     process.env.OLLAMA_URL = 'http://mock-tag-malformed:11434';
     const before = getTagFallbackStats().heuristicFallback;
 
     try {
         const tags = await generateTagsFromLLM('Refactored authMiddleware with JWT verification', { maxTags: 2 });
         assert.ok(Array.isArray(tags) && tags.length <= 2);
+        assert.strictEqual(fetchCalls, 1, 'Malformed-response test must invoke mocked fetch even in CI');
         const after = getTagFallbackStats().heuristicFallback;
-        assert.ok(after > before, 'Malformed Ollama tag response must increment fallback telemetry');
+        assert.strictEqual(after, before + 1, 'Malformed Ollama tag response must increment fallback telemetry exactly once');
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test('getChunkedCentroidEmbedding rejects partial failures and cancelling zero-norm centroids', async () => {
+    const originalFetch = globalThis.fetch;
+    let callIdx = 0;
+    let mode = 'partial';
+    globalThis.fetch = async () => {
+        const n = ++callIdx;
+        if (mode === 'partial') {
+            if (n === 2) return { ok: false, status: 500, text: async () => 'chunk 2 fail' };
+            return { ok: true, json: async () => ({ embedding: [1, 0] }) };
+        }
+        return { ok: true, json: async () => ({ embedding: n % 2 === 1 ? [1, 0] : [-1, 0] }) };
+    };
+    process.env.EMBEDDING_URL = 'http://mock-centroid:8080/embedding';
+    process.env.EMBED_DIMS = '2';
+    const longText = 'W'.repeat(2400);
+    try {
+        const partial = await getChunkedCentroidEmbedding(longText);
+        assert.strictEqual(partial, null, 'Partial window failure must return null');
+
+        clearEmbeddingCache();
+        callIdx = 0;
+        mode = 'cancel';
+        const cancelledChunked = await getChunkedCentroidEmbedding(longText);
+        assert.strictEqual(cancelledChunked, null, 'Zero-norm cancelling centroid must return null');
+
+        delete process.env.EMBEDDING_URL;
+        process.env.OLLAMA_URL = 'http://mock-cancel-ollama:11434';
+        ollamaQueue.stats.clear();
+        ollamaQueue.ensureStats?.();
+        callIdx = 0;
+        globalThis.fetch = async () => {
+            const n = ++callIdx;
+            return { ok: true, json: async () => ({ embeddings: [n % 2 === 1 ? [1, 0] : [-1, 0]] }) };
+        };
+        const cancelledOllama = await getOllamaEmbedding(longText);
+        assert.strictEqual(cancelledOllama, null, 'Ollama zero-norm cancelling centroid must return null');
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test('D1 regression: key serialization, fallback cache isolation, generic /embeddings, Float32 underflow, prefix budgeting, model override, fleet scope, generation clear', async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+        // 1. Float32 underflow rejected as zero-norm
+        process.env.EMBED_DIMS = '2';
+        assert.throws(() => validateVectorDimension([1e-50, 0], 'Underflow'), /Zero-norm/);
+
+        // 2. Cache/singleflight key collision avoided across (a:b, c) vs (a, b:c)
+        let fetchCount = 0;
+        globalThis.fetch = async () => {
+            fetchCount++;
+            return {
+                ok: true,
+                json: async () => ({ data: [{ embedding: [fetchCount, 1] }] })
+            };
+        };
+        process.env.EMBEDDING_URL = 'http://key-collision:8080/v1/embeddings';
+        process.env.EMBED_MODEL = 'qwen3-embedding';
+        const vA = await getEmbedding('c', { mode: 'query', instruction: 'a:b' });
+        const vB = await getEmbedding('b:c', { mode: 'query', instruction: 'a' });
+        assert.strictEqual(fetchCount, 2);
+        assert.notDeepStrictEqual(vA, vB);
+
+        // 3. Generic plural /embeddings accepts { embedding: [...] }
+        clearEmbeddingCache();
+        process.env.EMBEDDING_URL = 'https://example.test/embeddings';
+        globalThis.fetch = async () => ({
+            ok: true,
+            json: async () => ({ embedding: [1, 0] })
+        });
+        assert.deepStrictEqual(await getEmbedding('plural envelope'), [1, 0]);
+
+        // 4. Custom 503 fallback to Ollama does NOT poison custom endpoint cache
+        clearEmbeddingCache();
+        process.env.EMBEDDING_URL = 'http://flaky-custom:8080/v1/embeddings';
+        process.env.OLLAMA_URL = 'http://fallback-ollama:11434';
+        ollamaQueue.stats.clear();
+        ollamaQueue.ensureStats?.();
+        let customDown = true;
+        let customHits = 0;
+        globalThis.fetch = async (url) => {
+            if (String(url).includes('flaky-custom')) {
+                customHits++;
+                if (customDown) return { ok: false, status: 503, text: async () => 'down' };
+                return { ok: true, json: async () => ({ data: [{ embedding: [0.9, 0.1] }] }) };
+            }
+            return { ok: true, json: async () => ({ embeddings: [[0.1, 0.9]] }) };
+        };
+        assert.deepStrictEqual(await getEmbedding('recover test'), [0.1, 0.9]);
+        customDown = false;
+        assert.deepStrictEqual(await getEmbedding('recover test'), [0.9, 0.1]);
+        assert.strictEqual(customHits, 2);
+
+        // 5. Query-prefix budgeting + model override reaches Ollama payload
+        clearEmbeddingCache();
+        delete process.env.EMBEDDING_URL;
+        process.env.OLLAMA_URL = 'http://prefix-node:11434';
+        ollamaQueue.stats.clear();
+        ollamaQueue.ensureStats?.();
+        const seenBodies = [];
+        globalThis.fetch = async (_url, opts) => {
+            seenBodies.push(JSON.parse(opts.body));
+            return { ok: true, json: async () => ({ embeddings: [[0.6, 0.8]] }) };
+        };
+        await getOllamaEmbedding('q'.repeat(2100), undefined, {
+            mode: 'query',
+            model: 'qwen3-embedding',
+            instruction: 'i'.repeat(300)
+        });
+        assert.ok(seenBodies.length >= 2);
+        assert.ok(seenBodies[0].input.length <= 2000, `Window 0 must be <= 2000 chars, got ${seenBodies[0].input.length}`);
+
+        seenBodies.length = 0;
+        await getOllamaEmbedding('override check', undefined, { mode: 'query', model: 'bge-large' });
+        assert.strictEqual(seenBodies[0].model, 'bge-large');
+        assert.ok(seenBodies[0].input.startsWith('Represent this sentence for searching relevant passages: '));
+
+        // 6. Cache scope prioritizes OLLAMA_FLEET_URLS over OLLAMA_URL
+        clearEmbeddingCache();
+        process.env.OLLAMA_URL = 'http://fixed-ollama:11434';
+        process.env.OLLAMA_FLEET_URLS = 'http://fleet-a:11434';
+        ollamaQueue.stats.clear();
+        ollamaQueue.ensureStats?.();
+        globalThis.fetch = async (url) => ({
+            ok: true,
+            json: async () => ({ embeddings: [[String(url).includes('fleet-a') ? 1 : 0, String(url).includes('fleet-b') ? 1 : 0]] })
+        });
+        assert.deepStrictEqual(await getEmbedding('fleet scope text'), [1, 0]);
+        process.env.OLLAMA_FLEET_URLS = 'http://fleet-b:11434';
+        assert.deepStrictEqual(await getEmbedding('fleet scope text'), [0, 1]);
+
+        // 7. clearEmbeddingCache() prevents stale in-flight request from repopulating cache
+        clearEmbeddingCache();
+        delete process.env.OLLAMA_FLEET_URLS;
+        delete process.env.OLLAMA_URL;
+        process.env.EMBEDDING_URL = 'http://gen-clear:8080/v1/embeddings';
+        let resolveFirst;
+        let reqNum = 0;
+        globalThis.fetch = () => new Promise((resolve) => {
+            reqNum++;
+            if (reqNum === 1) {
+                resolveFirst = () => resolve({ ok: true, json: async () => ({ data: [{ embedding: [0.1, 0.2] }] }) });
+            } else {
+                resolve({ ok: true, json: async () => ({ data: [{ embedding: [0.8, 0.9] }] }) });
+            }
+        });
+        const p1 = getEmbedding('inflight text');
+        clearEmbeddingCache();
+        const p2 = getEmbedding('inflight text');
+        resolveFirst();
+        const [r1, r2] = await Promise.all([p1, p2]);
+        assert.deepStrictEqual(r1, [0.1, 0.2]);
+        assert.deepStrictEqual(r2, [0.8, 0.9]);
+        // Subsequent call must serve fresh r2 from cache
+        assert.deepStrictEqual(await getEmbedding('inflight text'), [0.8, 0.9]);
+        assert.strictEqual(reqNum, 2);
+
+        // 8. Credential-bearing URL rejected before fetch in chat() and getEmbedding()
+        clearEmbeddingCache();
+        let credFetchCalls = 0;
+        globalThis.fetch = async () => { credFetchCalls++; throw new Error('must not fetch'); };
+        process.env.EMBEDDING_URL = 'https://demo:example@host.invalid/v1/embeddings?token=secret';
+        assert.strictEqual(await getEmbedding('cred check'), null);
+        process.env.COMPLETION_URL = 'https://demo:example@host.invalid/v1/chat/completions?token=secret';
+        await assert.rejects(() => chat('sys', 'user'), /embedded credentials/);
+        assert.strictEqual(credFetchCalls, 0);
+
+        // 9. Explicit OpenRouter COMPLETION_URL picks OpenRouter default model in chat() and generateTagsFromLLM()
+        const seenModels = [];
+        globalThis.fetch = async (_url, opts) => {
+            const b = JSON.parse(opts.body);
+            seenModels.push(b.model);
+            return { ok: true, json: async () => ({ choices: [{ message: { content: 'tagA, tagB' } }] }) };
+        };
+        process.env.COMPLETION_URL = 'https://openrouter.ai/api/v1/chat/completions';
+        process.env.OPENROUTER_API_KEY = ['sk', 'or', 'explicit', 'url'].join('-');
+        await chat('sys', 'user');
+        await generateTagsFromLLM('some text');
+        assert.deepStrictEqual(seenModels, ['meta-llama/llama-3.2-3b-instruct', 'meta-llama/llama-3.2-3b-instruct']);
+
+        // 10. Tag fallback telemetry records only when heuristic executes
+        delete process.env.OPENROUTER_API_KEY;
+        process.env.COMPLETION_URL = 'http://custom-tag-fail:8080/v1/chat/completions';
+        process.env.OLLAMA_URL = 'http://ollama-tag-ok:11434';
+        ollamaQueue.stats.clear();
+        ollamaQueue.ensureStats?.();
+        const beforeOk = getTagFallbackStats().heuristicFallback;
+        globalThis.fetch = async (url) => {
+            if (String(url).includes('custom-tag-fail')) {
+                return { ok: false, status: 503, text: async () => 'custom down' };
+            }
+            return { ok: true, json: async () => ({ response: 'recovered, tag' }) };
+        };
+        assert.deepStrictEqual(await generateTagsFromLLM('fallback stats test'), ['recovered', 'tag']);
+        assert.strictEqual(getTagFallbackStats().heuristicFallback, beforeOk);
+
+        // Both providers fail -> increment heuristicFallback exactly once
+        ollamaQueue.stats.clear();
+        ollamaQueue.ensureStats?.();
+        globalThis.fetch = async () => ({ ok: false, status: 503, text: async () => 'all down' });
+        await generateTagsFromLLM('Refactored authMiddleware with JWT verification');
+        assert.strictEqual(getTagFallbackStats().heuristicFallback, beforeOk + 1);
     } finally {
         globalThis.fetch = originalFetch;
     }

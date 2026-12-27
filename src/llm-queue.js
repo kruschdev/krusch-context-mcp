@@ -67,6 +67,14 @@ export function isOpenRouterUrl(raw) {
 }
 
 /**
+ * True when the parsed URL includes embedded username or password credentials.
+ */
+export function hasUrlCredentials(raw) {
+    const parsed = parseUrlSafe(raw);
+    return Boolean(parsed && (parsed.username || parsed.password));
+}
+
+/**
  * Strip userinfo, query strings, and fragments before emitting URLs in logs/errors/health.
  */
 export function sanitizeUrlForLog(raw) {
@@ -88,6 +96,19 @@ export function sanitizeUrlForLog(raw) {
 }
 
 /**
+ * Sanitize any embedded URLs inside an error or log message string.
+ */
+export function sanitizeErrorUrls(raw) {
+    if (typeof raw !== 'string' || !raw) return '';
+    return raw.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)\]]+/gi, (match) => {
+        const trailingMatch = match.match(/[.,;:!?]+$/);
+        const trailing = trailingMatch ? trailingMatch[0] : '';
+        const cleanUrl = trailing ? match.slice(0, -trailing.length) : match;
+        return `${sanitizeUrlForLog(cleanUrl)}${trailing}`;
+    });
+}
+
+/**
  * Normalize an endpoint URL string by trimming and stripping trailing slashes.
  */
 export function normalizeEndpointUrl(raw) {
@@ -95,13 +116,14 @@ export function normalizeEndpointUrl(raw) {
 }
 
 /**
- * Format an arbitrary thrown value safely (guards null/undefined rejections) and truncate.
+ * Format an arbitrary thrown value safely (guards null/undefined rejections),
+ * sanitizes embedded URLs, and truncates.
  */
 export function formatErrorMessage(err, maxChars = 300) {
     const raw = (err && typeof err === 'object' && 'message' in err && err.message != null)
         ? String(err.message)
         : String(err);
-    return sliceUtf16Safe(raw, maxChars);
+    return sliceUtf16Safe(sanitizeErrorUrls(raw), maxChars);
 }
 
 /**
@@ -137,7 +159,8 @@ export async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES
         } finally {
             try { reader.releaseLock?.(); } catch {}
         }
-        return Buffer.concat(chunks, totalBytes).toString('utf8');
+        const combined = Buffer.concat(chunks, totalBytes);
+        return new TextDecoder('utf-8').decode(combined);
     }
 
     if (typeof res?.text === 'function') {
@@ -145,7 +168,7 @@ export async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES
         if (Buffer.byteLength(text, 'utf8') > maxBytes) {
             throw new Error(`Response body exceeded ${maxBytes} byte limit`);
         }
-        return text;
+        return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
     }
 
     return '';
@@ -156,9 +179,10 @@ export async function readBoundedResponseText(res, maxBytes = MAX_RESPONSE_BYTES
  * Compatible with test mocks that only define `res.json()`.
  */
 export async function readBoundedResponseJson(res, maxBytes = MAX_RESPONSE_BYTES) {
-    if (res?.body && typeof res.body.getReader === 'function') {
+    if ((res?.body && typeof res.body.getReader === 'function') || typeof res?.text === 'function') {
         const text = await readBoundedResponseText(res, maxBytes);
-        return JSON.parse(text);
+        const cleanText = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+        return JSON.parse(cleanText);
     }
     if (typeof res?.json === 'function') {
         const clHeader = typeof res?.headers?.get === 'function' ? res.headers.get('content-length') : null;
@@ -168,10 +192,16 @@ export async function readBoundedResponseJson(res, maxBytes = MAX_RESPONSE_BYTES
                 throw new Error(`Response body too large (${cl} bytes > ${maxBytes} byte limit)`);
             }
         }
-        return await res.json();
+        const parsed = await res.json();
+        const serialized = parsed === undefined ? '' : JSON.stringify(parsed);
+        if (Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+            throw new Error(`Response body exceeded ${maxBytes} byte limit`);
+        }
+        return parsed;
     }
     const text = await readBoundedResponseText(res, maxBytes);
-    return JSON.parse(text);
+    const cleanText = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+    return JSON.parse(cleanText);
 }
 
 function getOllamaEnvSignature(env = process.env) {
@@ -191,8 +221,11 @@ export function validateOllamaConfig(env = process.env) {
         if (parsed.length > 0) return parsed;
     }
     const confUrl = env.OLLAMA_URL || env.OLLAMA_BASE_URL;
-    if (confUrl && String(confUrl).trim()) {
-        return [normalizeEndpointUrl(confUrl)];
+    if (confUrl !== undefined && confUrl !== null) {
+        const normalized = normalizeEndpointUrl(confUrl);
+        if (normalized) {
+            return [normalized];
+        }
     }
     throw new Error(
         '[OllamaQueue] Missing Ollama endpoint configuration: set OLLAMA_URL, OLLAMA_BASE_URL, OLLAMA_FLEET_URLS, or OLLAMA_NODES.'
@@ -235,7 +268,21 @@ export class PriorityQueue {
     }
 
     ensureStats() {
-        for (const ep of this.endpoints) {
+        const activeEndpoints = new Set(this.endpoints);
+        for (const key of Array.from(this.stats.keys())) {
+            if (activeEndpoints.has(key)) continue;
+            let belongsToActive = false;
+            for (const ep of activeEndpoints) {
+                if (key.startsWith(`${ep}::`)) {
+                    belongsToActive = true;
+                    break;
+                }
+            }
+            if (!belongsToActive) {
+                this.stats.delete(key);
+            }
+        }
+        for (const ep of activeEndpoints) {
             if (!this.stats.has(ep)) {
                 this.stats.set(ep, { successes: 0, failures: 0, lastFailAt: 0 });
             }
@@ -386,24 +433,36 @@ export class PriorityQueue {
             let attempts = 0;
             let success = false;
             let lastErr = null;
+            let hasAttemptError = false;
 
             while (attempts < maxAttempts && !success) {
                 const endpoint = this.getNextEndpoint(attemptedEndpoints, { capability: item.capability });
                 if (!endpoint) {
-                    if (!lastErr) {
+                    if (!hasAttemptError && !lastErr) {
                         lastErr = new Error('All configured endpoints are currently in cooldown');
                     }
                     break;
                 }
                 attemptedEndpoints.add(endpoint);
                 try {
+                    if (hasUrlCredentials(endpoint)) {
+                        throw new Error(`Refusing endpoint URL with embedded credentials: ${sanitizeUrlForLog(endpoint)}`);
+                    }
                     const result = await item.taskFn(endpoint);
                     this.recordSuccess(endpoint, item.capability);
                     item.resolve(result);
                     success = true;
                 } catch (err) {
                     const errMsg = formatErrorMessage(err);
-                    const shouldTrip = item.shouldTripCircuitBreaker ? item.shouldTripCircuitBreaker(err) : true;
+                    let shouldTrip = true;
+                    if (item.shouldTripCircuitBreaker) {
+                        try {
+                            shouldTrip = Boolean(await item.shouldTripCircuitBreaker(err));
+                        } catch (predErr) {
+                            console.warn(`[OllamaQueue] shouldTripCircuitBreaker predicate failed: ${formatErrorMessage(predErr)}`);
+                            shouldTrip = true;
+                        }
+                    }
                     if (shouldTrip) {
                         this.recordFailure(endpoint, item.capability);
                     }
@@ -412,12 +471,15 @@ export class PriorityQueue {
                         console.warn(`[OllamaQueue] Endpoint ${sanitizeUrlForLog(endpoint)} failed: ${errMsg}. Retrying...`);
                     }
                     lastErr = err;
+                    hasAttemptError = true;
                     attempts++;
                 }
             }
 
             if (!success) {
-                const lastMsg = lastErr !== null && lastErr !== undefined ? formatErrorMessage(lastErr) : 'no healthy endpoints';
+                const lastMsg = hasAttemptError || (lastErr !== null && lastErr !== undefined)
+                    ? formatErrorMessage(lastErr)
+                    : 'no healthy endpoints';
                 item.reject(new Error(`[OllamaQueue] All fleet nodes failed. Last error: ${lastMsg}`));
             }
 

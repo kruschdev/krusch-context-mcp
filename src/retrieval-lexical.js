@@ -166,6 +166,98 @@ export function isSyntheticConstantVector(vec) {
     return true;
 }
 
+const TWO_CHAR_FILE_EXTENSIONS = new Set([
+    'js', 'ts', 'py', 'rs', 'go', 'rb', 'sh', 'md', 'cc'
+]);
+
+const DIALOGUE_ROLE_MARKER_RE = /(?:(?:^|[\r\n|])[ \t]*(?:\[[^\]]*\][ \t]*)*|\[[^\]]*\b(?:session|turn)\b[^\]]*\][ \t]*)(USER|ASSISTANT):[ \t]*/gi;
+
+/**
+ * Role-aware dialogue parser shared across rollups, feature extraction, bridging,
+ * clue retry, and attribute grounding. Anchors role labels to segment boundaries
+ * (`^`, newline, pipe, or metadata bracket) and consumes horizontal whitespace only
+ * after the role colon so `USER:\nASSISTANT: ...` and `ASSISTANT: Example USER: ...`
+ * never promote assistant text into user testimony.
+ *
+ * @param {unknown} raw
+ * @returns {{
+ *   hasDialogue: boolean,
+ *   hasUserTurn: boolean,
+ *   isAssistantOnly: boolean,
+ *   userText: string,
+ *   assistantText: string,
+ *   userSegments: string[],
+ *   assistantSegments: string[]
+ * }}
+ */
+export function extractDialogueTurns(raw = '') {
+    const str = typeof raw === 'string' ? raw : (raw == null ? '' : String(raw));
+    if (!str) {
+        return {
+            hasDialogue: false,
+            hasUserTurn: false,
+            isAssistantOnly: false,
+            userText: '',
+            assistantText: '',
+            userSegments: [],
+            assistantSegments: []
+        };
+    }
+
+    const matches = [];
+    DIALOGUE_ROLE_MARKER_RE.lastIndex = 0;
+    let m;
+    while ((m = DIALOGUE_ROLE_MARKER_RE.exec(str)) !== null) {
+        matches.push({
+            role: m[1].toUpperCase(),
+            start: m.index,
+            bodyStart: m.index + m[0].length
+        });
+    }
+
+    if (matches.length === 0) {
+        return {
+            hasDialogue: false,
+            hasUserTurn: false,
+            isAssistantOnly: false,
+            userText: '',
+            assistantText: '',
+            userSegments: [],
+            assistantSegments: []
+        };
+    }
+
+    const userSegments = [];
+    const assistantSegments = [];
+    for (let i = 0; i < matches.length; i++) {
+        const cur = matches[i];
+        const nextStart = i + 1 < matches.length ? matches[i + 1].start : str.length;
+        let seg = str.slice(cur.bodyStart, nextStart);
+        // Trim any trailing role-delimiter pipe right before the next marker
+        if (i + 1 < matches.length) {
+            seg = seg.replace(/[ \t]*\|[ \t]*$/, '');
+        }
+        seg = seg.trim();
+        if (cur.role === 'USER') {
+            userSegments.push(seg);
+        } else {
+            assistantSegments.push(seg);
+        }
+    }
+
+    const hasUserTurn = userSegments.length > 0;
+    const isAssistantOnly = !hasUserTurn && assistantSegments.length > 0;
+    return {
+        hasDialogue: true,
+        hasUserTurn,
+        isAssistantOnly,
+        userText: userSegments.filter(Boolean).join(' '),
+        assistantText: assistantSegments.filter(Boolean).join(' '),
+        userSegments,
+        assistantSegments
+    };
+}
+
 /**
  * Expands composite dotted or hyphenated tokens (e.g. `sqlite-engine.js`, `inv-v2-09`)
  * into their original token stem plus `/[^a-z0-9_]+/` component stems so filenames and
@@ -191,6 +283,11 @@ export function expandCompositeTokenStems(tokens) {
         if (!tok) continue;
         pushStem(stemToken(tok));
         if (/[.-]/.test(tok)) {
+            const dottedExts = new Set();
+            for (const extMatch of tok.matchAll(/\.([a-z0-9]{2})(?=$|[^a-z0-9_])/gi)) {
+                const ext = extMatch[1].toLowerCase();
+                if (TWO_CHAR_FILE_EXTENSIONS.has(ext)) dottedExts.add(ext);
+            }
             const parts = tok.split(/[^a-z0-9_]+/);
             for (const part of parts) {
                 if (!part) continue;
@@ -198,7 +295,8 @@ export function expandCompositeTokenStems(tokens) {
                     part.length > 2 ||
                     /^\d+$/.test(part) ||
                     /^[a-z]\d+|\d+[a-z]$/i.test(part) ||
-                    TECH_TWO_CHAR_TOKENS.has(part)
+                    TECH_TWO_CHAR_TOKENS.has(part) ||
+                    dottedExts.has(part)
                 ) {
                     pushStem(stemToken(part));
                 }

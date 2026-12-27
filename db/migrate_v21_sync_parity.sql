@@ -9,6 +9,8 @@
 -- Safe to run repeatedly on live or freshly initialized databases.
 -- ==============================================================================
 
+\set ON_ERROR_STOP on
+
 BEGIN;
 
 -- 1. Episodic memory sync_uuid column + partial unique index + cursor index

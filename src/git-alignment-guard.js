@@ -159,7 +159,6 @@ export function normalizeRepoRelativePath(rawPath, { stripDiffPrefix = false } =
     let cleaned = unquoteGitPath(rawPath);
     if (!cleaned || cleaned === '/dev/null' || /[\x00-\x1f\x7f]/.test(cleaned)) return null;
     cleaned = cleaned.replace(/\\/g, '/');
-    if (cleaned === 'a/dev/null' || cleaned === 'b/dev/null' || cleaned === '/dev/null') return null;
     if (stripDiffPrefix && /^[ab]\//.test(cleaned)) {
         cleaned = cleaned.slice(2);
     }
@@ -225,9 +224,44 @@ export function extractDiffTouchedFiles(diffText) {
     if (!diffText || typeof diffText !== 'string') return [];
     const seen = new Set();
     const lines = diffText.split(/\r?\n/);
+    let inHunk = false;
+    let oldLinesRemaining = 0;
+    let newLinesRemaining = 0;
 
     for (const line of lines) {
+        if (inHunk && (oldLinesRemaining > 0 || newLinesRemaining > 0)) {
+            if (line.startsWith('-')) {
+                if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
+                continue;
+            }
+            if (line.startsWith('+')) {
+                if (newLinesRemaining > 0) newLinesRemaining -= 1;
+                continue;
+            }
+            if (line.startsWith(' ')) {
+                if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
+                if (newLinesRemaining > 0) newLinesRemaining -= 1;
+                continue;
+            }
+            if (!line.startsWith('diff --git ')) {
+                continue;
+            }
+        }
+
+        const hunkMatch = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
+        if (hunkMatch) {
+            inHunk = true;
+            const oldCount = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
+            const newCount = hunkMatch[4] === undefined ? 1 : Number(hunkMatch[4]);
+            oldLinesRemaining = Number.isInteger(oldCount) && oldCount >= 0 ? oldCount : 0;
+            newLinesRemaining = Number.isInteger(newCount) && newCount >= 0 ? newCount : 0;
+            continue;
+        }
+
         if (line.startsWith('diff --git ')) {
+            inHunk = false;
+            oldLinesRemaining = 0;
+            newLinesRemaining = 0;
             const pair = parseDiffGitPair(line.slice(11));
             if (pair) {
                 const left = normalizeRepoRelativePath(pair[0], { stripDiffPrefix: true });
@@ -275,6 +309,26 @@ export function parseDiffOldHunks(diffText, { maxHunkLines = MAX_HUNK_LINES } = 
 
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
+        const hunkBodyActive = inHunk && (oldLinesRemaining > 0 || newLinesRemaining > 0);
+        if (hunkBodyActive) {
+            if (line.startsWith('-')) {
+                if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
+                continue;
+            }
+            if (line.startsWith('+')) {
+                if (newLinesRemaining > 0) newLinesRemaining -= 1;
+                continue;
+            }
+            if (line.startsWith(' ')) {
+                if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
+                if (newLinesRemaining > 0) newLinesRemaining -= 1;
+                continue;
+            }
+            if (!line.startsWith('diff --git ')) {
+                continue;
+            }
+        }
+
         if (line.startsWith('diff --git ')) {
             currentOldFile = null;
             inHunk = false;
@@ -283,14 +337,8 @@ export function parseDiffOldHunks(diffText, { maxHunkLines = MAX_HUNK_LINES } = 
             continue;
         }
 
-        const hunkBodyActive = inHunk && (oldLinesRemaining > 0 || newLinesRemaining > 0);
-        const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
-        const isFileHeaderFrom =
-            /^---\s+([^\t\r\n]+)/.test(line) &&
-            (!hunkBodyActive || /^(?:\+\+\+\s+(?:[ab]\/|"?[ab]\/|\/dev\/null))/.test(nextLine));
-
-        if (isFileHeaderFrom) {
-            const fromMatch = /^---\s+([^\t\r\n]+)/.exec(line);
+        const fromMatch = /^---\s+([^\t\r\n]+)/.exec(line);
+        if (fromMatch) {
             const rawTarget = fromMatch[1].trim();
             currentOldFile = rawTarget === '/dev/null' ? null : normalizeRepoRelativePath(rawTarget, { stripDiffPrefix: true });
             inHunk = false;
@@ -314,17 +362,6 @@ export function parseDiffOldHunks(diffText, { maxHunkLines = MAX_HUNK_LINES } = 
                 hunksByFile.set(currentOldFile, list);
             }
             continue;
-        }
-
-        if (hunkBodyActive) {
-            if (line.startsWith('-')) {
-                if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
-            } else if (line.startsWith('+')) {
-                if (newLinesRemaining > 0) newLinesRemaining -= 1;
-            } else if (line.startsWith(' ')) {
-                if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
-                if (newLinesRemaining > 0) newLinesRemaining -= 1;
-            }
         }
     }
 
@@ -466,7 +503,7 @@ export function compileSafeCoChangeGlob(pattern) {
         return { valid: false, pattern: raw, regex: null, error: `Invalid relative glob "${raw}".` };
     }
 
-    let rx = '^';
+    const tokens = [];
     let i = 0;
     let wildcardCount = 0;
     while (i < normalized.length) {
@@ -484,11 +521,11 @@ export function compileSafeCoChangeGlob(pattern) {
             const prevIsSlashOrStart = i === 0 || normalized[i - 1] === '/';
             const nextIdx = i + 2;
             if (prevIsSlashOrStart && normalized[nextIdx] === '/') {
-                rx += '(?:[^/]+/)*';
+                tokens.push({ type: 'globstar_slash' });
                 i += 3;
                 continue;
             }
-            rx += '.*';
+            tokens.push({ type: 'globstar' });
             i += 2;
             continue;
         }
@@ -502,7 +539,7 @@ export function compileSafeCoChangeGlob(pattern) {
                     error: `Glob pattern "${raw}" exceeds max wildcard limit (${MAX_COCHANGE_WILDCARDS}).`
                 };
             }
-            rx += '[^/]*';
+            tokens.push({ type: 'star' });
             i += 1;
             continue;
         }
@@ -516,15 +553,61 @@ export function compileSafeCoChangeGlob(pattern) {
                     error: `Glob pattern "${raw}" exceeds max wildcard limit (${MAX_COCHANGE_WILDCARDS}).`
                 };
             }
-            rx += '[^/]';
+            tokens.push({ type: 'qmark' });
             i += 1;
             continue;
         }
-        rx += /[.+^$()|]/.test(ch) ? `\\${ch}` : ch;
+        tokens.push({ type: 'lit', char: ch });
         i += 1;
     }
-    rx += '$';
-    return { valid: true, pattern: normalized, regex: new RegExp(rx), error: null };
+
+    // Polynomial O(tokens * len) dynamic-programming matcher — immune to catastrophic backtracking
+    const matchGlob = (input) => {
+        const s = typeof input === 'string' ? input : String(input ?? '');
+        const sLen = s.length;
+        if (sLen > 4096) return false;
+        let dp = new Uint8Array(sLen + 1);
+        dp[0] = 1;
+        for (let t = 0; t < tokens.length; t++) {
+            const tok = tokens[t];
+            const next = new Uint8Array(sLen + 1);
+            if (tok.type === 'globstar') {
+                let matched = false;
+                for (let j = 0; j <= sLen; j++) {
+                    if (dp[j]) matched = true;
+                    if (matched) next[j] = 1;
+                }
+            } else if (tok.type === 'star') {
+                let matched = false;
+                for (let j = 0; j <= sLen; j++) {
+                    if (dp[j]) matched = true;
+                    if (matched) next[j] = 1;
+                    if (j < sLen && s[j] === '/') matched = false;
+                }
+            } else if (tok.type === 'globstar_slash') {
+                for (let j = 0; j <= sLen; j++) {
+                    if (dp[j]) next[j] = 1;
+                    if (next[j] && j < sLen && s[j] !== '/') {
+                        const slashIdx = s.indexOf('/', j);
+                        if (slashIdx !== -1) next[slashIdx + 1] = 1;
+                    }
+                }
+            } else if (tok.type === 'qmark') {
+                for (let j = 0; j < sLen; j++) {
+                    if (dp[j] && s[j] !== '/') next[j + 1] = 1;
+                }
+            } else {
+                const target = tok.char;
+                for (let j = 0; j < sLen; j++) {
+                    if (dp[j] && s[j] === target) next[j + 1] = 1;
+                }
+            }
+            dp = next;
+        }
+        return dp[sLen] === 1;
+    };
+
+    return { valid: true, pattern: normalized, regex: { test: matchGlob }, match: matchGlob, error: null };
 }
 
 /**
@@ -775,8 +858,8 @@ function parseCoChangeMemoryRow(row) {
     const content = String(row.content || '');
     if (whenGlobs.length === 0 || requireGlobs.length === 0) {
         const cliFlags = extractCliCoChangeFlags(content);
-        if (cliFlags.whenGlobs.length > 0) sawWhenMarker = true;
-        if (cliFlags.requireGlobs.length > 0) sawRequireMarker = true;
+        if (cliFlags.sawWhenMarker) sawWhenMarker = true;
+        if (cliFlags.sawRequireMarker) sawRequireMarker = true;
         if (whenGlobs.length === 0) whenGlobs.push(...cliFlags.whenGlobs);
         if (requireGlobs.length === 0) requireGlobs.push(...cliFlags.requireGlobs);
     }
@@ -816,19 +899,24 @@ function parseCoChangeMemoryRow(row) {
 function extractCliCoChangeFlags(text) {
     const whenGlobs = [];
     const requireGlobs = [];
+    let sawWhenMarker = false;
+    let sawRequireMarker = false;
     const src = String(text || '');
-    const flagRe = /--(when|requires?)\s+(?:"([^"]+)"|'([^']+)'|`([^`]+)`|([^\s'"`,;|]+))/gi;
+    const flagRe = /--(when|requires?)\s+(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s'"`,;|]+))/gi;
     let m;
     while ((m = flagRe.exec(src)) !== null) {
+        const isWhen = m[1].toLowerCase() === 'when';
+        if (isWhen) sawWhenMarker = true;
+        else sawRequireMarker = true;
         const val = (m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
         if (!val) continue;
-        if (m[1].toLowerCase() === 'when') {
+        if (isWhen) {
             whenGlobs.push(val);
         } else {
             requireGlobs.push(val);
         }
     }
-    return { whenGlobs, requireGlobs };
+    return { whenGlobs, requireGlobs, sawWhenMarker, sawRequireMarker };
 }
 
 function normalizeGlobArray(input) {
@@ -890,6 +978,44 @@ function resolveSafeRepoFile(relCandidate, { gitRoot, projectRoot }) {
             if (!st.isFile() || st.size === 0 || st.size > MAX_BLAMEABLE_FILE_BYTES) continue;
             return { absPath: realAbs, gitRelPath: gitRel };
         } catch {
+            continue;
+        }
+    }
+    return null;
+}
+
+function resolveSafeHeadRepoFile(relCandidate, { gitRoot, projectRoot }, { runGit, remainingMs }) {
+    const norm = normalizeRepoRelativePath(relCandidate);
+    if (!norm || isProseOrGeneratedFile(norm)) return null;
+
+    const candidates = [];
+    for (const base of [projectRoot, gitRoot]) {
+        const candidateAbs = path.resolve(base, norm);
+        const gitRel = path.relative(gitRoot, candidateAbs).replace(/\\/g, '/');
+        if (!gitRel || gitRel.startsWith('..') || path.isAbsolute(gitRel)) continue;
+        try {
+            if (fs.lstatSync(candidateAbs).isSymbolicLink()) continue;
+        } catch {
+            // File absent from working tree (e.g., deleted or renamed locally) — verify via HEAD tree
+        }
+        if (!candidates.includes(gitRel)) candidates.push(gitRel);
+    }
+
+    for (const gitRel of candidates) {
+        if (remainingMs <= 25) return { gitRelPath: null, budgetExceeded: true };
+        try {
+            const lsOut = String(runGit(['ls-tree', '-l', 'HEAD', '--', gitRel], gitRoot, remainingMs) || '').trim();
+            const m = /^(\d{6})\s+(blob)\s+[0-9a-f]+\s+(\d+)\t/i.exec(lsOut);
+            if (!m) continue;
+            const mode = m[1];
+            if (mode !== '100644' && mode !== '100755') continue;
+            const size = Number(m[3]);
+            if (!Number.isFinite(size) || size <= 0 || size > MAX_BLAMEABLE_FILE_BYTES) continue;
+            return { absPath: null, gitRelPath: gitRel, fromHead: true };
+        } catch (err) {
+            if (isGitTimeoutError(err)) {
+                return { gitRelPath: null, budgetExceeded: true };
+            }
             continue;
         }
     }
@@ -1272,13 +1398,22 @@ export function findBlamedDiffMemories(codeOrDiff, {
 
     for (const [rawFile, ranges] of hunksByFile.entries()) {
         if (blamedFileEntries.length >= maxFiles) break;
-        const resolved = resolveSafeRepoFile(rawFile, gitCtx);
-        if (!resolved || ranges.length === 0) continue;
-
         const remaining = deadline - Date.now();
         if (remaining <= 25) break;
 
+        let resolved = resolveSafeRepoFile(rawFile, gitCtx);
+        if (!resolved && isDiffInput) {
+            const headResolved = resolveSafeHeadRepoFile(rawFile, gitCtx, { runGit, remainingMs: remaining });
+            if (headResolved?.budgetExceeded) break;
+            resolved = headResolved;
+        }
+        if (!resolved || ranges.length === 0) continue;
+
+        const blameRemaining = deadline - Date.now();
+        if (blameRemaining <= 25) break;
+
         let fileCommits = new Map();
+        let blamedLines = [];
         let blameSucceeded = false;
         try {
             const rangeArgs = ranges.flatMap(([start, end]) => ['-L', `${start},${end}`]);
@@ -1286,9 +1421,11 @@ export function findBlamedDiffMemories(codeOrDiff, {
             const stdout = runGit(
                 ['blame', '-w', '-M', '--porcelain', ...rangeArgs, ...revArgs, '--', resolved.gitRelPath],
                 gitCtx.gitRoot,
-                remaining
+                blameRemaining
             );
-            fileCommits = parseGitBlamePorcelain(stdout).commits;
+            const parsedBlame = parseGitBlamePorcelain(stdout);
+            fileCommits = parsedBlame.commits;
+            blamedLines = parsedBlame.lineCommits.map((lc) => lc.line);
             blameSucceeded = true;
         } catch {
             // Fail open if line numbers exceed HEAD file length or file is untracked
@@ -1299,6 +1436,7 @@ export function findBlamedDiffMemories(codeOrDiff, {
         blamedFileEntries.push({
             gitRelPath: resolved.gitRelPath,
             hunkRanges: ranges,
+            blamedLines,
             commits: fileCommits
         });
     }
@@ -1390,7 +1528,8 @@ export function findBlamedDiffMemories(codeOrDiff, {
                 if (fileMatches) {
                     const pStart = prov.start_line;
                     const pEnd = Number.isInteger(prov.end_line) ? prov.end_line : pStart;
-                    const overlapped = entry.hunkRanges.find(([hStart, hEnd]) => pStart <= hEnd && pEnd >= hStart);
+                    const overlapped = Array.isArray(entry.blamedLines)
+                        && entry.blamedLines.some((ln) => ln >= pStart && ln <= pEnd);
                     if (overlapped) {
                         matchedCitation = `${entry.gitRelPath}#L${pStart}${pEnd !== pStart ? `-L${pEnd}` : ''}`;
                         break;
@@ -1615,13 +1754,27 @@ export function scanSupersededStaleCode({
         if (isCodeReRatifiedByReplacement(prov, replProv)) continue;
 
         const replSha = extractCommitShaFromRecord(replProv, replacement.content);
-        if (replSha && shaMatchesPrefix(replSha, oldSha)) continue;
+        if (
+            replSha &&
+            (replSha.length >= oldSha.length
+                ? shaMatchesPrefix(replSha, oldSha)
+                : shaMatchesPrefix(oldSha, replSha))
+        ) continue;
 
-        /** @type {Array<{ gitRelPath: string, absPath: string, scopedRanges: Array<[number, number]>|null }>} */
+        /** @type {Array<{ gitRelPath: string, absPath: string|null, scopedRanges: Array<[number, number]>|null }>} */
         const candidateTargets = [];
 
         if (prov?.file) {
-            const safe = resolveSafeRepoFile(prov.file, gitCtx);
+            let safe = resolveSafeRepoFile(prov.file, gitCtx);
+            if (!safe) {
+                const headResolveRemaining = deadline - Date.now();
+                const headSafe = resolveSafeHeadRepoFile(prov.file, gitCtx, { runGit, remainingMs: headResolveRemaining });
+                if (headSafe?.budgetExceeded || (Date.now() >= deadline && !headSafe)) {
+                    budgetExceeded = true;
+                    break;
+                }
+                safe = headSafe;
+            }
             if (safe) {
                 let scopedRanges = null;
                 if (prov.quoted_sentence && typeof prov.quoted_sentence === 'string') {
@@ -1677,7 +1830,16 @@ export function scanSupersededStaleCode({
                 );
                 for (const rawLine of treeOut.split(/\r?\n/)) {
                     if (candidateTargets.length >= maxFilesPerDecision) break;
-                    const safe = resolveSafeRepoFile(rawLine, gitCtx);
+                    let safe = resolveSafeRepoFile(rawLine, gitCtx);
+                    if (!safe) {
+                        const headResolveRemaining = deadline - Date.now();
+                        const headSafe = resolveSafeHeadRepoFile(rawLine, gitCtx, { runGit, remainingMs: headResolveRemaining });
+                        if (headSafe?.budgetExceeded || (Date.now() >= deadline && !headSafe)) {
+                            budgetExceeded = true;
+                            break;
+                        }
+                        safe = headSafe;
+                    }
                     if (safe) {
                         candidateTargets.push({
                             gitRelPath: safe.gitRelPath,
@@ -1695,6 +1857,7 @@ export function scanSupersededStaleCode({
             }
         }
 
+        if (budgetExceeded) break;
         if (candidateTargets.length === 0) continue;
 
         const fileHits = [];

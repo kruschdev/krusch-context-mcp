@@ -868,7 +868,9 @@ test('Pillar 1 — Two-Level Hierarchical Episode Rollups (src/episode-rollup.js
         let userDirectiveId = null;
         withTransaction(db, () => {
             for (let i = 0; i < 10; i++) {
-                const header = i < 4 ? `[Session 0 | Date: 2026-11-01]` : (i < 7 ? `[Session1]` : `[Session: 1]`);
+                const header = i < 4
+                    ? `[Session 0 | Date: ${'OversizedEp1Meta_' + 'X'.repeat(500)}]`
+                    : (i < 7 ? `[Session1]` : `[Session: 1]`);
                 const content = i === 1
                     ? `${header}\nUSER: What retry backoff should I pick for webhooks?\nASSISTANT: Always enforce exponential jitter backoff on retries.`
                     : (i === 5
@@ -933,7 +935,7 @@ test('Pillar 1 — Two-Level Hierarchical Episode Rollups (src/episode-rollup.js
 
             // 11e. Oversized metaSuffix in Episode #1 must not blank all subsequent panorama episodes
             const macro = searchEpisodeRollups(coldDb, {
-                queryEmbedding: makeUnitVector(3, 1),
+                queryEmbedding: makeUnitVector(1, 0),
                 evalTerms: ['module', 'pipeline'],
                 isBroadQuery: true,
                 maxPanoramaTokens: 120,
@@ -941,6 +943,10 @@ test('Pillar 1 — Two-Level Hierarchical Episode Rollups (src/episode-rollup.js
             });
             assert.equal(macro.ok, true);
             assert.ok(macro.panoramaMarkdown.length > 0, 'Oversized metaSuffix in Episode #1 must not blank the entire panorama');
+            assert.ok(
+                /Ep\s*#?2\b|Session\s*[1-9]/i.test(macro.panoramaMarkdown),
+                `Expected a later episode after skipping oversized Episode #1, got: ${macro.panoramaMarkdown}`
+            );
             assert.ok(estimateTokens(macro.panoramaMarkdown) <= 120);
         } finally {
             coldDb.close();
@@ -966,8 +972,8 @@ test('Pillar 1 — Two-Level Hierarchical Episode Rollups (src/episode-rollup.js
         const tinyTurn = prunePreSynthesis('[Session 1] USER: Check rocket 🚀 deployment pipeline status | ASSISTANT: Deployed ok.', { maxChars: 32 });
         assert.ok(tinyTurn.length <= 32, `maxChars: 32 must not overshoot (got ${tinyTurn.length})`);
         const emojiText = 'Prefix 🚀🔥✨🌟🎉 end';
-        const slicedEmoji = prunePreSynthesis(emojiText, { maxChars: 9 });
-        assert.ok(slicedEmoji.length <= 9);
+        const slicedEmoji = prunePreSynthesis(emojiText, { maxChars: 8 });
+        assert.equal(slicedEmoji, 'Prefix ', 'maxChars: 8 must drop the split high surrogate cleanly');
         assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(slicedEmoji), false, 'Must not emit lone UTF-16 surrogates');
 
         const dedupVersions = prunePostRetrieval([
@@ -981,6 +987,18 @@ test('Pillar 1 — Two-Level Hierarchical Episode Rollups (src/episode-rollup.js
             { id: 2, content: 'USER: Which database engine should this service use in production?\nASSISTANT: Use SQLite in embedded WAL mode.' }
         ], { similarityThreshold: 0.88 });
         assert.equal(dedupDivergentAsst.length, 2, 'Identical USER prompts with divergent ASSISTANT answers must not collapse');
+
+        const dedupSameAsstCrossDelim = prunePostRetrieval([
+            { id: 1, content: 'USER: Which database engine should this service use in production? | ASSISTANT: Use PostgreSQL with replication.' },
+            { id: 2, content: 'USER: Which database engine should this service use in production?\nASSISTANT: Use PostgreSQL with replication.' }
+        ], { similarityThreshold: 0.88 });
+        assert.equal(dedupSameAsstCrossDelim.length, 1, 'Identical USER prompts and ASSISTANT answers across pipe/newline delimiters must collapse to 1');
+
+        const dedupReversedDirection = prunePostRetrieval([
+            { id: 1, content: 'USER: Which transfer instruction should execute first? | ASSISTANT: Transfer from Alice to Bob' },
+            { id: 2, content: 'USER: Which transfer instruction should execute first? | ASSISTANT: Transfer from Bob to Alice' }
+        ], { similarityThreshold: 0.88 });
+        assert.equal(dedupReversedDirection.length, 2, 'Opposite assistant instructions with identical word sets must not collapse');
     });
 });
 

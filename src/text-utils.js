@@ -61,7 +61,7 @@ export function sliceUtf16Safe(text, maxUnits, fromEnd = false) {
  */
 export function parseSessionId(text, rawMeta = null) {
     if (rawMeta !== null && rawMeta !== undefined) {
-        if (typeof rawMeta === 'number' && Number.isInteger(rawMeta) && rawMeta >= 0) {
+        if (typeof rawMeta === 'number' && Number.isSafeInteger(rawMeta) && rawMeta >= 0) {
             return rawMeta;
         }
         if (typeof rawMeta === 'string' && /^\d+$/.test(rawMeta.trim())) {
@@ -73,14 +73,16 @@ export function parseSessionId(text, rawMeta = null) {
     if (typeof text !== 'string' || !text) return null;
 
     // Prefer bracketed session headers first to avoid false matches in body prose.
-    const bracketMatch = text.match(/\[[^\]]*\bsession[\s_:-]*(\d+)\b[^\]]*\]/i);
+    // Accept single separators (' ', '_', ':', '-') while rejecting negative ('Session: -7', 'Session -7')
+    // and decimal ('[Session 2.5]') forms.
+    const bracketMatch = text.match(/\[[^\]]*\bsession(?:[ \t]+|[ \t]*[_:][ \t]*|-)?(\d+)\b(?!\.\d)[^\]]*\]/i);
     if (bracketMatch) {
         const n = Number(bracketMatch[1]);
         if (Number.isSafeInteger(n) && n >= 0) return n;
     }
 
     // Fallback for standalone Session headers at start of line.
-    const lineMatch = text.match(/^\s*session[\s_:-]*(\d+)\b/im);
+    const lineMatch = text.match(/^[ \t]*session(?:[ \t]+|[ \t]*[_:][ \t]*|-)?(\d+)\b(?!\.\d)/im);
     if (lineMatch) {
         const n = Number(lineMatch[1]);
         if (Number.isSafeInteger(n) && n >= 0) return n;

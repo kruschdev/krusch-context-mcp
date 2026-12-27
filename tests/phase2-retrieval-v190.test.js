@@ -343,7 +343,7 @@ test('Phase 2 (v1.9.0) Retrieval, FTS5 Scale, Binary Embeddings & Epistemic Suit
         encodeEmbeddingBlob(snapVec),
         govW3cProj
       );
-      for (let i = 2; i <= 275; i++) {
+      for (let i = 2; i <= 405; i++) {
         ins.run(
           i,
           `Routine operational heartbeat row #${i} without snapshot approval.`,
@@ -377,16 +377,23 @@ test('Phase 2 (v1.9.0) Retrieval, FTS5 Scale, Binary Embeddings & Epistemic Suit
     assert.equal(wildSnap.epistemic_status, 'SUPPORTED');
     assert.deepEqual(wildSnap.citations.map(c => Number(c.id)), [1]);
 
-    // Non-wildcard governed retrieval with snapshot_ids: [1] must find #1 pre-LIMIT
-    const qSnap = await unifiedRetrieve({
-      query: 'What is the ledger settlement cap?',
-      project: govW3cProj,
-      limit_tokens: 1200,
-      governance: { snapshot_ids: [1] },
-      _embedding: snapVec
-    });
-    assert.equal(qSnap.epistemic_status, 'SUPPORTED');
-    assert.ok(qSnap.citations.some(c => Number(c.id) === 1));
+    // Non-wildcard governed retrieval with snapshot_ids: [1] must find #1 pre-LIMIT even past KRUSCH_MAX_ACTIVE_SCAN=400 and purely via semantic matching
+    const prevMaxScan = process.env.KRUSCH_MAX_ACTIVE_SCAN;
+    process.env.KRUSCH_MAX_ACTIVE_SCAN = '400';
+    try {
+      const qSnap = await unifiedRetrieve({
+        query: 'quantum orchard breeze',
+        project: govW3cProj,
+        limit_tokens: 1200,
+        governance: { snapshot_ids: [1] },
+        _embedding: snapVec
+      });
+      assert.equal(qSnap.epistemic_status, 'SUPPORTED');
+      assert.ok(qSnap.citations.some(c => Number(c.id) === 1));
+    } finally {
+      if (prevMaxScan === undefined) delete process.env.KRUSCH_MAX_ACTIVE_SCAN;
+      else process.env.KRUSCH_MAX_ACTIVE_SCAN = prevMaxScan;
+    }
 
     // Governed mode: 'state' compiles approved memories & records filtered_out_of_scope_ids
     const govState = await unifiedRetrieve({
@@ -399,7 +406,7 @@ test('Phase 2 (v1.9.0) Retrieval, FTS5 Scale, Binary Embeddings & Epistemic Suit
     assert.equal(govState.epistemic_status, 'SUPPORTED');
     assert.ok(govState.content[0].text.includes('Ledger settlement cap is locked at 42 units'));
     assert.ok(govState.content[0].text.includes('Always verify ledger cap'));
-    assert.equal(govState.governance?.filtered_out_of_scope_ids?.length, 274);
+    assert.equal(govState.governance?.filtered_out_of_scope_ids?.length, 404);
 
     // Tampering verify_live_file_hashes: false against strict manifest hash must fail closed
     const mismatchRes = await unifiedRetrieve({
@@ -424,7 +431,9 @@ test('Phase 2 (v1.9.0) Retrieval, FTS5 Scale, Binary Embeddings & Epistemic Suit
              (2, 'decision', 'Locally superseded legacy note', 'SUPERSEDED', ?)
     `).run(hydraW3cProj, hydraW3cProj);
 
+    let mockQueryHits = 0;
     const mockServer = http.createServer((req, res) => {
+      mockQueryHits += 1;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         success: true,
@@ -458,6 +467,12 @@ test('Phase 2 (v1.9.0) Retrieval, FTS5 Scale, Binary Embeddings & Epistemic Suit
               source_id: `${hydraW3cProj}-mem-5`,
               text: 'Remote unscored active decision chunk',
               tenant_metadata: { local_id: 5, status: 'ACTIVE', category: 'decision' }
+            },
+            {
+              source_id: `${hydraW3cProj}-mem-99`,
+              text: 'Remote eligible verified decision note',
+              tenant_metadata: { local_id: 99, status: 'ACTIVE', category: 'decision' },
+              score: 0.86
             }
           ]
         }
@@ -479,12 +494,13 @@ test('Phase 2 (v1.9.0) Retrieval, FTS5 Scale, Binary Embeddings & Epistemic Suit
         limit_tokens: 1200,
         _embedding: makeUnitVec(0.9, 33)
       });
+      assert.ok(mockQueryHits >= 1, 'Mock HydraDB server must actually receive a retrieval request');
       assert.ok(!hydraRes.content[0].text.includes('Locally invalidated secret note'), 'Tombstoned local INVALIDATED row must not resurrect');
       assert.ok(!hydraRes.content[0].text.includes('Locally superseded legacy note'), 'Tombstoned local SUPERSEDED row must not resurrect');
       assert.ok(!hydraRes.content[0].text.includes('Remote invalidated chunk'), 'Remote INVALIDATED chunk must be filtered');
       assert.ok(!hydraRes.content[0].text.includes('Remote wrong category chunk'), 'Remote wrong-category chunk must be filtered');
-      assert.equal(hydraRes.epistemic_status, 'NO_KNOWN_SUPPORT', 'Missing remote score must not fabricate 0.72 to defeat abstention');
-      assert.equal(hydraRes.attribute_grounding?.max_raw_cosine, 0, 'Missing remote score must not fabricate max_raw_cosine=1.0');
+      assert.ok(hydraRes.content[0].text.includes('Remote eligible verified decision note'), 'Independently eligible remote chunk must survive filtering');
+      assert.equal(hydraRes.attribute_grounding?.max_raw_cosine, 0, 'Non-cosine hybrid score must not fabricate max_raw_cosine');
     } finally {
       if (prevHydraUrl === undefined) delete process.env.HYDRADB_BASE_URL;
       else process.env.HYDRADB_BASE_URL = prevHydraUrl;

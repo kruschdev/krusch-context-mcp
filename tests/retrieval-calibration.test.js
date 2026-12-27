@@ -792,6 +792,62 @@ test('Pillar 4 (INV-V2-09): Zero-LLM Calibrated Feature Fusion (FERN) & Relation
             assert.ok(!scoped.content[0].text.includes('64 GB'), 'Unapproved superseded lineage #1 must not leak');
             assert.ok(!scoped.content[0].text.includes('7777 GB'), 'Unapproved steering nugget must not leak');
 
+            // 3b. Direct governed Bathys Round-2 clue-retry test: packed anchor (#2), unpacked approved rescue (#5), disallowed (#4)
+            const approvedRescue = {
+                type: 'memory',
+                id: 5,
+                category: 'decision',
+                status: 'ACTIVE',
+                title: 'Memory #5 (decision)',
+                content: '[Session 1 | Turn #2] USER: Atlas-Cluster retention window confirmed at 30 days.',
+                rawScore: 0.56,
+                score: 0.56
+            };
+            const disallowedCandidate = {
+                type: 'memory',
+                id: 4,
+                category: 'decision',
+                status: 'ACTIVE',
+                title: 'Memory #4 (decision)',
+                content: '[Session 3 | Turn #1] USER: Atlas-Cluster retention window unapproved override 9999 days.',
+                rawScore: 0.85,
+                score: 0.85
+            };
+            const anchorPackedItem = {
+                type: 'memory',
+                id: 2,
+                category: 'decision',
+                status: 'ACTIVE',
+                title: 'Memory #2 (decision)',
+                content: '[Session 1 | Turn #1] USER: Atlas-Cluster storage quota approved at 512 GB.',
+                rawScore: 0.88,
+                score: 0.88
+            };
+            const retryPacked = {
+                packedItems: [anchorPackedItem],
+                packedEntries: ['### [MEMORY] Memory #2 (decision) (Score: 88.0%)\n[Session 1 | Turn #1] USER: Atlas-Cluster storage quota approved at 512 GB.\n\n---\n'],
+                citations: [{ type: 'memory', id: 2, category: 'decision', title: 'Memory #2 (decision)', score: 0.88, status: 'ACTIVE' }],
+                packedCount: 1,
+                totalTokens: 40,
+                contextText: '### [MEMORY] Memory #2 (decision) (Score: 88.0%)\n[Session 1 | Turn #1] USER: Atlas-Cluster storage quota approved at 512 GB.\n\n---\n',
+                conflicts: []
+            };
+            const govRetryRes = executeBathysConditionalClueRetry({
+                db,
+                packed: retryPacked,
+                items: [anchorPackedItem, approvedRescue, disallowedCandidate],
+                allCandidateRows: [anchorPackedItem, approvedRescue, disallowedCandidate],
+                distinctiveTerms: ['atlas-cluster', 'storage', 'quota', 'retention', 'window'],
+                distinctiveStems: ['atlas-cluster', 'storag', 'quota', 'retent', 'window'],
+                epistemicStatus: 'SUPPORTED',
+                availableTokens: 800,
+                limitTokens: 1200,
+                snapshotIds: [2, 5]
+            });
+            assert.equal(govRetryRes.triggered, true, 'Governed clue retry must trigger when retention/window clue is unpacked');
+            assert.deepEqual(govRetryRes.rescued_ids, [5], 'Clue retry must rescue only approved snapshot candidate #5');
+            assert.ok(!govRetryRes.rescued_ids.includes(4), 'Disallowed out-of-scope candidate #4 must never be rescued');
+
             // 4. Empty snapshot allowlist (`snapshot_ids: []`) blocks all chunks cleanly (`0` citations)
             const emptyScope = await unifiedRetrieve({
                 query: 'What is the Atlas-Cluster storage quota?',
@@ -1165,7 +1221,7 @@ test('Pillar 4 (INV-V2-09): Zero-LLM Calibrated Feature Fusion (FERN) & Relation
             { id: 2, category: 'invariant', status: 'ACTIVE', content: 'Reverse ref citing Memory #1 with positive vector.', embedding: JSON.stringify(posVec) },
             { id: 3, category: 'invariant', status: 'ACTIVE', content: 'Reverse ref citing Memory #1 with negative vector.', embedding: JSON.stringify(negVec) },
             { id: 4, category: 'invariant', status: 'SUPERSEDED', content: 'Superseded reverse ref citing Memory #1.', embedding: JSON.stringify(posVec) },
-            { id: 5, category: 'lesson', status: 'ACTIVE', content: 'Wrong category reverse ref citing Memory #1.', embedding: JSON.stringify(posVec) },
+            { id: 5, category: 'bug', status: 'ACTIVE', content: 'Wrong category reverse ref citing Memory #1.', embedding: JSON.stringify(posVec) },
             { id: 6, category: 'invariant', status: 'ACTIVE', content: 'Isotropic neighbor citing Memory #1.', _isEntityOnlyIsotropicNeighbor: true, embedding: JSON.stringify(posVec) }
         ];
         const mockDb = {
@@ -1187,6 +1243,7 @@ test('Pillar 4 (INV-V2-09): Zero-LLM Calibrated Feature Fusion (FERN) & Relation
         });
         assert.equal(probeOut.ok, true);
         assert.ok(probeOut.relationalBoostById.has(2), 'REVERSE_ID_REF must trigger even when seed has no outgoing links');
+        assert.ok(probeOut.relationalBoostById.has(5), 'Authoritative bug row #5 must be included without normCategory filter');
         assert.ok(!probeOut.relationalBoostById.has(4), 'SUPERSEDED row must be filtered out of evalPool');
         assert.ok(!probeOut.relationalBoostById.has(6), 'Entity-only isotropic neighbor must be excluded without uncovered stem');
         if (probeOut.relationalBoostById.has(3)) {

@@ -18,6 +18,7 @@ import {
     ensureCanonicalSqliteSchema,
     resolveSqlitePathOverride,
     resolveFallbackAgentDir,
+    assertSymlinkSafeDbPath,
     isHydraEnabled,
     getHydraClient,
     pushHydraProjectMemory,
@@ -104,6 +105,7 @@ export function getSqliteDb(workspaceDir = process.cwd()) {
     const overridePath = resolveSqlitePathOverride();
     let dbPath = overridePath;
 
+    let targetRoot = resolvedWorkspace;
     if (!dbPath) {
         // Search upwards for .git or .agent; fall back to workspaceDir itself (not process.cwd()).
         let current = resolvedWorkspace;
@@ -111,6 +113,7 @@ export function getSqliteDb(workspaceDir = process.cwd()) {
 
         while (current !== path.dirname(current)) {
             if (fs.existsSync(path.join(current, '.git')) || fs.existsSync(path.join(current, '.agent'))) {
+                targetRoot = current;
                 targetAgentDir = path.join(current, '.agent');
                 break;
             }
@@ -121,19 +124,34 @@ export function getSqliteDb(workspaceDir = process.cwd()) {
             targetAgentDir = path.join(resolvedWorkspace, '.agent');
         }
         dbPath = path.join(targetAgentDir, 'context.db');
+        assertSymlinkSafeDbPath(dbPath, targetRoot);
     }
 
     if (sqliteInstances.has(dbPath)) {
         return sqliteInstances.get(dbPath);
     }
 
-    let agentDir = path.dirname(dbPath);
+    const openAndInitAdapter = (candidatePath, allowedRoot) => {
+        const candidateAgentDir = path.dirname(candidatePath);
+        if (!fs.existsSync(candidateAgentDir)) {
+            fs.mkdirSync(candidateAgentDir, { recursive: true });
+        }
+        if (allowedRoot) {
+            assertSymlinkSafeDbPath(candidatePath, allowedRoot);
+        }
+        const handle = openAdapterSqlite(candidatePath);
+        try {
+            ensureCanonicalSqliteSchema(handle);
+            return handle;
+        } catch (schemaErr) {
+            try { handle.close(); } catch {}
+            throw schemaErr;
+        }
+    };
+
     let db = null;
     try {
-        if (!fs.existsSync(agentDir)) {
-            fs.mkdirSync(agentDir, { recursive: true });
-        }
-        db = openAdapterSqlite(dbPath);
+        db = openAndInitAdapter(dbPath, overridePath ? null : targetRoot);
     } catch (openErr) {
         if (overridePath || !isAdapterReadOnlyOrPermError(openErr)) {
             throw openErr;
@@ -147,22 +165,11 @@ export function getSqliteDb(workspaceDir = process.cwd()) {
             return sqliteInstances.get(fallbackDbPath);
         }
         try {
-            if (!fs.existsSync(fallbackAgentDir)) {
-                fs.mkdirSync(fallbackAgentDir, { recursive: true });
-            }
-            db = openAdapterSqlite(fallbackDbPath);
-            agentDir = fallbackAgentDir;
+            db = openAndInitAdapter(fallbackDbPath, path.dirname(fallbackAgentDir));
             dbPath = fallbackDbPath;
         } catch {
             throw openErr;
         }
-    }
-
-    try {
-        ensureCanonicalSqliteSchema(db);
-    } catch (schemaErr) {
-        try { db.close(); } catch {}
-        throw schemaErr;
     }
 
     sqliteInstances.set(dbPath, db);
@@ -222,12 +229,16 @@ export async function checkNearDuplicateMemory({ project, category, embedding, t
                     const localDb = await getProjectDb(project);
                     if (localDb) {
                         const localRow = localDb.prepare(`
-                            SELECT id, content, category
+                            SELECT id, content, category, status
                             FROM ide_agent_memory
                             WHERE pg_id = ?
                             LIMIT 1
                         `).get(pgHit.id);
-                        if (localRow) {
+                        const isUsableLocal =
+                            localRow &&
+                            String(localRow.status || 'ACTIVE').toUpperCase() === 'ACTIVE' &&
+                            (!category || localRow.category === category);
+                        if (isUsableLocal) {
                             return {
                                 id: localRow.id,
                                 pg_id: pgHit.id,
@@ -237,8 +248,7 @@ export async function checkNearDuplicateMemory({ project, category, embedding, t
                             };
                         }
                     }
-                    // Do not emit an unmapped global pg_id as a local SQLite target_id (C2-02)
-                    return null;
+                    // Fall through to local SQLite scan when PG hit has no usable active matching local row
                 }
             } finally {
                 client.release();
@@ -250,14 +260,14 @@ export async function checkNearDuplicateMemory({ project, category, embedding, t
     }
 
     // SQLite in-memory cosine comparison with zero-parse Float32Array blobs / cached vectors.
-    // On a clean PG miss (pgSucceeded === true), restrict to unsynced local rows (pg_id IS NULL).
+    // On a clean PG miss (pgSucceeded === true), restrict to unsynced or dirty local rows.
     const db = await getProjectDb(project);
     if (!db) return null;
 
     const sqlClauses = [`status = 'ACTIVE'`];
     const sqlParams = [];
     if (pgSucceeded) {
-        sqlClauses.push(`pg_id IS NULL`);
+        sqlClauses.push(`(pg_id IS NULL OR COALESCE(pg_synced, 0) = 0)`);
     }
     if (category) {
         sqlClauses.push(`category = ?`);

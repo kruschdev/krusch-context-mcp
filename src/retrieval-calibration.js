@@ -105,6 +105,36 @@ function projectBoundedSimplex(rawWeights, mins, maxs) {
             for (let i = 0; i < n; i++) {
                 if (!fixed[i]) w[i] *= scale;
             }
+        } else if (targetFree > 0) {
+            // Distribute remaining mass evenly across free components with available headroom
+            let remaining = targetFree;
+            const activeFree = [];
+            for (let i = 0; i < n; i++) {
+                if (!fixed[i] && w[i] < maxs[i] - 1e-12) activeFree.push(i);
+            }
+            while (remaining > 1e-12 && activeFree.length > 0) {
+                const share = remaining / activeFree.length;
+                let capped = false;
+                for (let k = activeFree.length - 1; k >= 0; k--) {
+                    const idx = activeFree[k];
+                    const headroom = maxs[idx] - w[idx];
+                    if (headroom <= share + 1e-12) {
+                        w[idx] = maxs[idx];
+                        remaining -= Math.max(0, headroom);
+                        fixed[idx] = true;
+                        activeFree.splice(k, 1);
+                        capped = true;
+                    }
+                }
+                if (!capped) {
+                    for (const idx of activeFree) {
+                        w[idx] += share;
+                    }
+                    remaining = 0;
+                }
+            }
+            clampedAny = false;
+            break;
         }
         for (let i = 0; i < n; i++) {
             if (fixed[i]) continue;
@@ -255,6 +285,23 @@ function sanitizeSelectCols(rawCols, dbHasProv = true) {
 function expandSpanQueryStems(queryStems) {
     const out = new Set();
     for (const raw of Array.isArray(queryStems) ? queryStems : []) {
+        const clean = String(raw || '').toLowerCase().trim();
+        if (!clean) continue;
+        if (/[.-]/.test(clean)) {
+            for (const part of clean.split(/[^a-z0-9_]+/)) {
+                if (part.length >= 2) out.add(stemToken(part));
+            }
+        } else if (clean.length >= 2) {
+            // Preserve already-stemmed non-compound tokens without double-stemming (e.g. 'clos' stays 'clos')
+            out.add(clean);
+        }
+    }
+    return [...out];
+}
+
+function expandRawTermsToStems(rawTerms) {
+    const out = new Set();
+    for (const raw of Array.isArray(rawTerms) ? rawTerms : []) {
         const clean = String(raw || '').toLowerCase().trim();
         if (!clean) continue;
         if (/[.-]/.test(clean)) {
@@ -862,21 +909,23 @@ export function probeRelationalMemoryGraph(db, options = {}) {
     const dbHasProv = hasProvenanceColumn(db);
     const safeSelectCols = sanitizeSelectCols(selectCols, dbHasProv);
 
-    const sortedHop1 = [...hop1Items].sort((a, b) => {
-        const uDiff = parseFiniteNum(b?._unclampedScore ?? b?.score, 0) - parseFiniteNum(a?._unclampedScore ?? a?.score, 0);
-        if (Math.abs(uDiff) > 1e-9) return uDiff;
-        return parseFiniteNum(b?.id, 0) - parseFiniteNum(a?.id, 0);
-    });
+    const sortedHop1 = [...hop1Items]
+        .filter(it => it && !it._isEntityOnlyIsotropicNeighbor)
+        .sort((a, b) => {
+            const uDiff = parseFiniteNum(b?._unclampedScore ?? b?.score, 0) - parseFiniteNum(a?._unclampedScore ?? a?.score, 0);
+            if (Math.abs(uDiff) > 1e-9) return uDiff;
+            return parseFiniteNum(b?.id, 0) - parseFiniteNum(a?.id, 0);
+        });
 
     const top1 = sortedHop1[0];
     const top1Base = parseFiniteNum(top1?.rawScore ?? top1?.score, 0);
-    // Epistemic Abstention Gate: never probe graph edges if Hop-1 itself lacks grounded support
+    // Epistemic Abstention Gate: never probe graph edges if eligible Hop-1 lacks grounded support
     if (!top1 || top1Base < 0.52) {
         return emptyResult();
     }
 
     const topSeeds = sortedHop1
-        .filter(it => !it?._isEntityOnlyIsotropicNeighbor && parseFiniteNum(it?.rawScore ?? it?.score, 0) >= 0.50)
+        .filter(it => parseFiniteNum(it?.rawScore ?? it?.score, 0) >= 0.50)
         .slice(0, 5);
     if (topSeeds.length === 0) {
         return emptyResult();
@@ -893,7 +942,9 @@ export function probeRelationalMemoryGraph(db, options = {}) {
     }
 
     const rawTargetStems = distinctiveStems.length > 0 ? distinctiveStems : evalStems;
-    const targetStems = expandSpanQueryStems(rawTargetStems);
+    const targetStems = distinctiveStems.length > 0 || evalStems.length > 0
+        ? expandSpanQueryStems(rawTargetStems)
+        : expandRawTermsToStems(distinctiveTerms);
     const uncoveredStems = targetStems.filter(st => st && !coveredByTopSeeds.has(st));
     const uncoveredRatio = targetStems.length > 0 ? uncoveredStems.length / targetStems.length : 0;
 
@@ -1051,7 +1102,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
     const ftsProbeTerms = [
         ...invariantEdgeWeights.keys(),
         ...[...fileEdgeWeights.keys()].map(f => f.split('/').pop()),
-        ...distinctiveTerms.filter(t => expandSpanQueryStems([t]).some(st => uncoveredSet.has(st)))
+        ...distinctiveTerms.filter(t => expandRawTermsToStems([t]).some(st => uncoveredSet.has(st)))
     ].filter(Boolean).slice(0, 8);
 
     if (ftsProbeTerms.length > 0 && allCandidateRows.length >= 25) {
@@ -1071,6 +1122,8 @@ export function probeRelationalMemoryGraph(db, options = {}) {
                         rescuedRows.push(row);
                     }
                 }
+            } else if (ftsRows === null) {
+                hadSqlError = true;
             }
         } catch {
             hadSqlError = true;
@@ -1557,21 +1610,25 @@ export function diagnoseRetrievalFailureTrace(trace = {}) {
     }
 
     let bestPoolRank = null;
-    let bestGoldEntry = null;
+    let bestPoolEntry = null;
+    let bestPackedGoldEntry = null;
     for (let i = 0; i < rankedPool.length; i++) {
         const entry = rankedPool[i];
         const k = normKey(entry?.id);
         if (goldSet.has(k)) {
             if (bestPoolRank === null) {
                 bestPoolRank = i + 1;
-                bestGoldEntry = entry;
+                bestPoolEntry = entry;
             }
-            if (bestPackedId === null || k === bestPackedId) {
-                bestGoldEntry = entry;
-                break;
+            if (bestPackedId !== null && k === bestPackedId) {
+                bestPackedGoldEntry = entry;
             }
         }
+        if (bestPoolRank !== null && (bestPackedId === null || bestPackedGoldEntry !== null)) {
+            break;
+        }
     }
+    const bestGoldEntry = bestPackedId !== null ? bestPackedGoldEntry : bestPoolEntry;
 
     if (bestPackedRank === 1 && packedRecall >= 1) {
         return {

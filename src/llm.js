@@ -2,6 +2,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
     clampTimeoutMs,
+    formatErrorMessage,
+    hasUrlCredentials,
     isOpenRouterUrl,
     normalizeEndpointUrl,
     readBoundedResponseJson,
@@ -25,9 +27,6 @@ export async function chat(systemPrompt, userPrompt, config = {}) {
     const rawCompletionUrl = (typeof process.env.COMPLETION_URL === 'string' && process.env.COMPLETION_URL.trim())
         ? process.env.COMPLETION_URL.trim()
         : null;
-    const model = config.model
-        || process.env.COMPLETION_MODEL
-        || (openrouterKey && !rawCompletionUrl ? 'meta-llama/llama-3.2-3b-instruct' : 'qwen2.5-coder:7b');
     const temperature = config.temperature ?? 0.1;
     const maxTokens = config.maxTokens ?? 1000;
     const timeoutMs = clampTimeoutMs(config.timeoutMs ?? process.env.LLM_TIMEOUT_MS, 10_000, 100, 120_000);
@@ -38,6 +37,9 @@ export async function chat(systemPrompt, userPrompt, config = {}) {
             ? `${normalizeEndpointUrl(process.env.OLLAMA_URL)}/v1/chat/completions`
             : 'http://localhost:11434/v1/chat/completions');
     const targetIsOpenRouter = isOpenRouterUrl(apiUrl);
+    const model = config.model
+        || process.env.COMPLETION_MODEL
+        || (targetIsOpenRouter ? 'meta-llama/llama-3.2-3b-instruct' : 'qwen2.5-coder:7b');
     const explicitKey = config.apiKey
         || ((typeof process.env.COMPLETION_API_KEY === 'string' && process.env.COMPLETION_API_KEY.trim())
             ? process.env.COMPLETION_API_KEY.trim()
@@ -67,6 +69,10 @@ export async function chat(systemPrompt, userPrompt, config = {}) {
         headers['X-Title'] = 'Krusch Context MCP';
     }
 
+    if (hasUrlCredentials(apiUrl)) {
+        throw new Error(`Refusing completion endpoint URL with embedded credentials: ${sanitizeUrlForLog(apiUrl)}`);
+    }
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -88,6 +94,12 @@ export async function chat(systemPrompt, userPrompt, config = {}) {
             return content;
         }
         throw new Error('Invalid response format from completion endpoint.');
+    } catch (err) {
+        const sanitized = new Error(formatErrorMessage(err));
+        if (err && typeof err === 'object' && typeof err.name === 'string') {
+            sanitized.name = err.name;
+        }
+        throw sanitized;
     } finally {
         clearTimeout(timeoutId);
     }

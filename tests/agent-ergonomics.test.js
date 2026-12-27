@@ -25,7 +25,15 @@ describe('Agent Ergonomics & Streamlining Suite', () => {
 
   it('getWorktreeStatus should report worktree status without throwing', () => {
     const status = getWorktreeStatus();
-    assert.equal(typeof status.isDirty, 'boolean');
+    if (status.isDirty === null) {
+      assert.equal(
+        status.unknown === true || status.unavailable === true,
+        true,
+        'isDirty: null is only valid when unknown or unavailable is explicitly set'
+      );
+    } else {
+      assert.equal(typeof status.isDirty, 'boolean');
+    }
     assert.equal(typeof status.modifiedCount, 'number');
     if (status.isDirty) {
       assert.ok(status.message && status.message.includes('uncommitted or modified file(s)'));
@@ -157,6 +165,99 @@ describe('Agent Ergonomics & Streamlining Suite', () => {
       fs.rmSync(tmpNoGit, { recursive: true, force: true });
       fs.rmSync(tmpV4, { recursive: true, force: true });
       fs.rmSync(tmpSha256, { recursive: true, force: true });
+    }
+  });
+
+  it('D1 regressions: DIRC trailer truncation, commented/quoted sha256 config, and v3 SKIP_WORKTREE', () => {
+    const tmpTrunc = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-trunc-'));
+    const tmpValidEmpty = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-empty-idx-'));
+    const tmpShaComment = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-sha-comment-'));
+    const tmpSparse = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-sparse-'));
+    try {
+      // Truncated 12-byte DIRC v2 header (missing 20-byte SHA-1 trailer)
+      fs.mkdirSync(path.join(tmpTrunc, '.git'), { recursive: true });
+      const truncBuf = Buffer.alloc(12);
+      truncBuf.write('DIRC', 0, 'ascii');
+      truncBuf.writeUInt32BE(2, 4);
+      truncBuf.writeUInt32BE(0, 8);
+      fs.writeFileSync(path.join(tmpTrunc, '.git', 'index'), truncBuf);
+      const truncStatus = getWorktreeStatus(tmpTrunc);
+      assert.equal(truncStatus.isDirty, null);
+      assert.equal(truncStatus.unavailable, true);
+
+      // Valid empty 32-byte DIRC v2 index (12 header + 20 trailer)
+      fs.mkdirSync(path.join(tmpValidEmpty, '.git'), { recursive: true });
+      const validBuf = Buffer.alloc(32);
+      validBuf.write('DIRC', 0, 'ascii');
+      validBuf.writeUInt32BE(2, 4);
+      validBuf.writeUInt32BE(0, 8);
+      fs.writeFileSync(path.join(tmpValidEmpty, '.git', 'index'), validBuf);
+      assert.equal(getWorktreeStatus(tmpValidEmpty).isDirty, false);
+
+      // Commented [extensions] header and quoted sha256 objectFormat
+      fs.mkdirSync(path.join(tmpShaComment, '.git'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpShaComment, '.git', 'config'),
+        '[extensions] # hash algorithm\n\tobjectFormat = "sha256" ; v2\n'
+      );
+      fs.writeFileSync(path.join(tmpShaComment, '.git', 'index'), validBuf);
+      const shaCommentStatus = getWorktreeStatus(tmpShaComment);
+      assert.equal(shaCommentStatus.isDirty, null);
+      assert.equal(shaCommentStatus.unknown, true);
+
+      // v3 entry with extended flag 0x4000 and SKIP_WORKTREE bit 0x4000 absent on disk
+      fs.mkdirSync(path.join(tmpSparse, '.git'), { recursive: true });
+      const entryName = Buffer.from('sparse.txt\0', 'utf8');
+      const rawEntryLen = 64 + entryName.length;
+      const paddedEntryLen = (rawEntryLen + 7) & ~7;
+      const sparseBuf = Buffer.alloc(12 + paddedEntryLen + 20);
+      sparseBuf.write('DIRC', 0, 'ascii');
+      sparseBuf.writeUInt32BE(3, 4);
+      sparseBuf.writeUInt32BE(1, 8);
+      sparseBuf.writeUInt32BE(0o100644, 12 + 24);
+      sparseBuf.writeUInt16BE(0x4000 | (entryName.length - 1), 12 + 60);
+      sparseBuf.writeUInt16BE(0x4000, 12 + 62); // SKIP_WORKTREE
+      entryName.copy(sparseBuf, 12 + 64);
+      fs.writeFileSync(path.join(tmpSparse, '.git', 'index'), sparseBuf);
+      assert.equal(getWorktreeStatus(tmpSparse).isDirty, false);
+    } finally {
+      fs.rmSync(tmpTrunc, { recursive: true, force: true });
+      fs.rmSync(tmpValidEmpty, { recursive: true, force: true });
+      fs.rmSync(tmpShaComment, { recursive: true, force: true });
+      fs.rmSync(tmpSparse, { recursive: true, force: true });
+    }
+  });
+
+  it('D1 regressions: CLI init from subdirectory resolves gitRoot, preserves export .env, ignores legacy memory.db*', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-cli-init-'));
+    try {
+      fs.mkdirSync(path.join(tmpRepo, '.git'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRepo, '.agent'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'package.json'), JSON.stringify({ name: 'test_cli_init_repo' }));
+      fs.writeFileSync(path.join(tmpRepo, '.env'), 'export EMBED_DIMS=768\n');
+      const legacyDb = path.join(tmpRepo, '.agent', 'memory.db');
+      fs.writeFileSync(legacyDb, 'legacy marker');
+
+      const res = spawnSync(process.execPath, [CLI_PATH, 'init'], {
+        cwd: path.join(tmpRepo, 'src'),
+        env: { ...process.env, MOCK_EMBEDDINGS: '1', STORAGE_MODE: 'sqlite', SQLITE_PATH: '' },
+        encoding: 'utf8',
+        timeout: 15000
+      });
+      assert.equal(res.status, 0, `CLI init failed: ${res.stderr}\n${res.stdout}`);
+      assert.equal(fs.existsSync(path.join(tmpRepo, '.agent', 'context.db')), true, 'Must initialize repo root context.db');
+      assert.equal(fs.existsSync(path.join(tmpRepo, 'src', '.agent', 'context.db')), false, 'Must not initialize subdir context.db');
+
+      const gitignore = fs.readFileSync(path.join(tmpRepo, '.gitignore'), 'utf8');
+      assert.ok(gitignore.includes('.agent/context.db*'));
+      assert.ok(gitignore.includes('.agent/memory.db*'));
+
+      const envContent = fs.readFileSync(path.join(tmpRepo, '.env'), 'utf8');
+      assert.equal((envContent.match(/EMBED_DIMS/g) || []).length, 1, 'export EMBED_DIMS=768 must not be overwritten');
+      assert.ok(envContent.includes('export EMBED_DIMS=768'));
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
   });
 

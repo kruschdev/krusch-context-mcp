@@ -5,6 +5,7 @@ import {
     PRIORITY,
     ollamaQueue,
     clampTimeoutMs,
+    hasUrlCredentials,
     parseUrlSafe,
     isOpenRouterUrl,
     sanitizeUrlForLog,
@@ -22,13 +23,16 @@ export { PRIORITY, ollamaQueue };
 
 const embeddingCache = new Map();
 const inFlightEmbeddings = new Map();
+let cacheGeneration = 0;
 const MAX_EMBED_CACHE = 256;
 const MAX_EMBED_DIM = 8192;
 const MAX_FLOAT32 = 3.4028235e38;
 const MAX_ERROR_EXCERPT_CHARS = 300;
 
 export function clearEmbeddingCache() {
+    cacheGeneration += 1;
     embeddingCache.clear();
+    inFlightEmbeddings.clear();
 }
 
 function getCachedEmbedding(key) {
@@ -40,13 +44,27 @@ function getCachedEmbedding(key) {
     return val.slice();
 }
 
-function setCachedEmbedding(key, vec) {
+function setCachedEmbedding(key, vec, expectedGen = cacheGeneration) {
+    if (expectedGen !== cacheGeneration) return;
     if (!vec || !Array.isArray(vec)) return;
     if (embeddingCache.size >= MAX_EMBED_CACHE) {
         const oldestKey = embeddingCache.keys().next().value;
         embeddingCache.delete(oldestKey);
     }
     embeddingCache.set(key, vec.slice());
+}
+
+function _getMockEmbedding(text, options = {}) {
+    const dim = getConfiguredEmbeddingDim();
+    const mode = options?.mode === 'query' ? 'query' : 'document';
+    const domain = options?.domain || 'memory';
+    const instruction = typeof options?.instruction === 'string' ? options.instruction.trim() : '';
+    const mockKey = JSON.stringify([dim, 'mock', mode, domain, instruction, text]);
+    const cachedMock = getCachedEmbedding(mockKey);
+    if (cachedMock) return cachedMock;
+    const detVec = generateDeterministicVector(text, dim);
+    setCachedEmbedding(mockKey, detVec);
+    return detVec.slice();
 }
 
 export const MAX_EMBED_CHARS = 2000;
@@ -230,7 +248,7 @@ export function isOllamaEnvConfigured(env = process.env) {
  * Internal single-chunk Ollama embedding request via modern `/api/embed` with automatic
  * HTTP 404 fallback to legacy `/api/embeddings` and configurable abort timeout.
  */
-async function _embedSingleOllamaChunk(chunkText, priority = PRIORITY.LOW) {
+async function _embedSingleOllamaChunk(chunkText, priority = PRIORITY.LOW, modelOverride = null) {
     if (!chunkText || typeof chunkText !== 'string' || !chunkText.trim()) {
         return null;
     }
@@ -241,7 +259,9 @@ async function _embedSingleOllamaChunk(chunkText, priority = PRIORITY.LOW) {
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
             try {
-                const model = process.env.EMBED_MODEL || process.env.EMBEDDING_MODEL || 'snowflake-arctic-embed2';
+                const model = (typeof modelOverride === 'string' && modelOverride.trim())
+                    ? modelOverride.trim()
+                    : (process.env.EMBED_MODEL || process.env.EMBEDDING_MODEL || 'snowflake-arctic-embed2');
                 const expectedDim = getConfiguredEmbeddingDim();
                 const payload = {
                     model,
@@ -300,6 +320,9 @@ export async function getOllamaEmbedding(text, priority = PRIORITY.LOW, options 
     if (!text || typeof text !== 'string' || !text.trim()) {
         return null;
     }
+    if (process.env.MOCK_EMBEDDINGS === '1') {
+        return _getMockEmbedding(text, options);
+    }
     if (process.env.KRUSCH_FORCE_REAL_OFFLINE === '1') {
         return null;
     }
@@ -318,12 +341,27 @@ export async function getOllamaEmbedding(text, priority = PRIORITY.LOW, options 
         instruction: options?.instruction
     };
     const { singlePassChars, chunkChars, overlapChars } = _resolveOllamaChunkBounds(model);
-    const prefixSample = mode === 'query' ? formatEmbeddingQuery('', formatOpts) : '';
-    const prefixLen = prefixSample.length;
-    const effectiveSingle = mode === 'query' ? formatEmbeddingQuery(text, formatOpts) : text;
+    let effectiveSingle = mode === 'query' ? formatEmbeddingQuery(text, formatOpts) : text;
+    let prefixLen = mode === 'query' ? Math.max(0, effectiveSingle.length - text.length) : 0;
+
+    // Bound oversized Qwen3 instructions so window 0 stays <= singlePassChars
+    const maxAllowedPrefix = Math.max(0, Math.min(chunkChars, singlePassChars) - 100);
+    if (mode === 'query' && prefixLen > maxAllowedPrefix && _normalizeModelName(model).startsWith('qwen3-embedding')) {
+        const domain = formatOpts.domain;
+        const activeInstruction = (typeof formatOpts.instruction === 'string' && formatOpts.instruction.trim())
+            ? formatOpts.instruction.trim()
+            : (Object.hasOwn(QWEN3_DOMAIN_INSTRUCTIONS, domain)
+                ? QWEN3_DOMAIN_INSTRUCTIONS[domain]
+                : QWEN3_DOMAIN_INSTRUCTIONS.memory);
+        const wrapperLen = 'Instruct: \nQuery:'.length;
+        const maxInstrLen = Math.max(0, maxAllowedPrefix - wrapperLen);
+        formatOpts.instruction = sliceUtf16Safe(activeInstruction, maxInstrLen, false);
+        effectiveSingle = formatEmbeddingQuery(text, formatOpts);
+        prefixLen = Math.max(0, effectiveSingle.length - text.length);
+    }
 
     if (effectiveSingle.length > singlePassChars) {
-        const effChunkChars = Math.max(100, chunkChars - prefixLen);
+        const effChunkChars = Math.max(100, Math.min(chunkChars, singlePassChars) - prefixLen);
         const effOverlap = Math.min(overlapChars, Math.floor(effChunkChars / 3));
         const step = Math.max(1, effChunkChars - effOverlap);
         const windows = [];
@@ -346,7 +384,7 @@ export async function getOllamaEmbedding(text, priority = PRIORITY.LOW, options 
         if (windows.length === 0) return null;
         if (windows.length === 1) {
             const singleInput = mode === 'query' ? formatEmbeddingQuery(windows[0], formatOpts) : windows[0];
-            return await _embedSingleOllamaChunk(singleInput, priority);
+            return await _embedSingleOllamaChunk(singleInput, priority, model);
         }
         const batchSize = Math.max(1, ollamaQueue.concurrency || 2);
         const vectors = [];
@@ -355,7 +393,7 @@ export async function getOllamaEmbedding(text, priority = PRIORITY.LOW, options 
             const results = await Promise.all(
                 batch.map((chunk) => {
                     const input = mode === 'query' ? formatEmbeddingQuery(chunk, formatOpts) : chunk;
-                    return _embedSingleOllamaChunk(input, priority);
+                    return _embedSingleOllamaChunk(input, priority, model);
                 })
             );
             // Do NOT silently cache/return a partial centroid when any window fails
@@ -364,11 +402,9 @@ export async function getOllamaEmbedding(text, priority = PRIORITY.LOW, options 
                 vectors.push(vec);
             }
         }
-        if (vectors.length !== windows.length) return null;
-        const centroid = calculateCentroid(vectors);
-        return validateVectorDimension(centroid, 'Ollama Chunked Embed');
+        return _validateCentroid(vectors, windows.length, 'Ollama Chunked Embed');
     }
-    return await _embedSingleOllamaChunk(effectiveSingle, priority);
+    return await _embedSingleOllamaChunk(effectiveSingle, priority, model);
 }
 
 function _parseStrictPositiveDim(raw) {
@@ -411,12 +447,18 @@ export function validateVectorDimension(vector, context = 'Embedding') {
     let sqSum = 0;
     for (let i = 0; i < vector.length; i++) {
         const v = vector[i];
-        if (typeof v !== 'number' || !Number.isFinite(v) || Math.abs(v) > MAX_FLOAT32 || !Number.isFinite(Math.fround(v))) {
+        if (typeof v !== 'number' || !Number.isFinite(v) || Math.abs(v) > MAX_FLOAT32) {
             const msg = `[${context} Invalid Vector] Non-finite or out-of-Float32-range value at index ${i}.`;
             console.error(msg);
             throw new Error(msg);
         }
-        sqSum += v * v;
+        const fv = Math.fround(v);
+        if (!Number.isFinite(fv)) {
+            const msg = `[${context} Invalid Vector] Non-finite or out-of-Float32-range value at index ${i}.`;
+            console.error(msg);
+            throw new Error(msg);
+        }
+        sqSum += fv * fv;
     }
     if (sqSum === 0) {
         const msg = `[${context} Invalid Vector] Zero-norm vector rejected.`;
@@ -498,12 +540,7 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
 
     // Unconditional MOCK_EMBEDDINGS=1 bypass across ALL providers
     if (process.env.MOCK_EMBEDDINGS === '1') {
-        const mockKey = `${dim}:mock:${mode}:${domain}:${instruction}:${text}`;
-        const cachedMock = getCachedEmbedding(mockKey);
-        if (cachedMock) return cachedMock;
-        const detVec = generateDeterministicVector(text, dim);
-        setCachedEmbedding(mockKey, detVec);
-        return detVec.slice();
+        return _getMockEmbedding(text, { mode, domain, instruction });
     }
 
     // Unconditional KRUSCH_FORCE_REAL_OFFLINE=1 bypass across ALL providers
@@ -537,11 +574,21 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
 
     const providerConfigured = isEmbeddingProviderConfigured();
     const useDeterministicMock = Boolean(process.env.CI || process.env.NODE_ENV === 'test') && !providerConfigured;
-    const ollamaScope = process.env.OLLAMA_URL || process.env.OLLAMA_BASE_URL || process.env.OLLAMA_FLEET_URLS || process.env.OLLAMA_NODES || 'queue';
-    const cacheScope = customUrl || (useDeterministicMock ? 'mock' : (providerConfigured ? `ollama:${ollamaScope}` : 'offline'));
+    let ollamaScope = 'queue';
+    if (!customUrl && !useDeterministicMock && providerConfigured) {
+        if (typeof ollamaQueue.syncEndpointsFromEnv === 'function') {
+            ollamaQueue.syncEndpointsFromEnv();
+        }
+        ollamaScope = (Array.isArray(ollamaQueue.endpoints) && ollamaQueue.endpoints.length > 0)
+            ? ollamaQueue.endpoints
+            : 'queue';
+    }
+    const cacheScope = customUrl
+        ? ['custom', customUrl]
+        : (useDeterministicMock ? ['mock'] : (providerConfigured ? ['ollama', ollamaScope] : ['offline']));
     const domainKey = mode === 'query' ? String(domain) : '';
     const instructionKey = mode === 'query' ? instruction : '';
-    const cacheKey = `${dim}:${cacheScope}:${model}:${mode}:${domainKey}:${instructionKey}:${text}`;
+    const cacheKey = JSON.stringify([dim, cacheScope, model, mode, domainKey, instructionKey, text]);
 
     // Always serve LRU cache hits for all providers
     const cached = getCachedEmbedding(cacheKey);
@@ -553,6 +600,7 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
         return shared ? shared.slice() : null;
     }
 
+    const reqGen = cacheGeneration;
     const effectiveText = mode === 'query'
         ? formatEmbeddingQuery(text, {
             model,
@@ -573,6 +621,9 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
             try {
+                if (hasUrlCredentials(customUrl)) {
+                    throw new Error(`Refusing embedding endpoint URL with embedded credentials: ${sanitizeUrlForLog(customUrl)}`);
+                }
                 const parsedCustom = parseUrlSafe(customUrl);
                 const normPathname = parsedCustom ? parsedCustom.pathname.replace(/\/+$/, '') : '';
                 const isStandardOpenAI = targetIsOpenRouter
@@ -620,7 +671,7 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
                 const data = await readBoundedResponseJson(res);
 
                 let rawVector = null;
-                if (isStandardOpenAI) {
+                if (targetIsOpenRouter) {
                     if (Array.isArray(data?.data?.[0]?.embedding)) {
                         rawVector = data.data[0].embedding;
                     }
@@ -629,13 +680,13 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
                         rawVector = data.embedding;
                     }
                 } else {
-                    if (Array.isArray(data?.embedding)) rawVector = data.embedding;
-                    else if (Array.isArray(data?.data?.[0]?.embedding)) rawVector = data.data[0].embedding;
+                    if (Array.isArray(data?.data?.[0]?.embedding)) rawVector = data.data[0].embedding;
+                    else if (Array.isArray(data?.embedding)) rawVector = data.embedding;
                 }
 
                 if (Array.isArray(rawVector)) {
                     const validated = validateVectorDimension(rawVector, 'Custom Embed');
-                    setCachedEmbedding(cacheKey, validated);
+                    setCachedEmbedding(cacheKey, validated, reqGen);
                     return validated;
                 }
 
@@ -655,7 +706,7 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
         // Headless / CI fast bypass when running in unconfigured CI/test mode
         if (useDeterministicMock) {
             const detVec = generateDeterministicVector(text, dim);
-            setCachedEmbedding(cacheKey, detVec);
+            setCachedEmbedding(cacheKey, detVec, reqGen);
             return detVec;
         }
 
@@ -667,7 +718,18 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
             instruction: instruction || undefined
         });
         if (vec) {
-            setCachedEmbedding(cacheKey, vec);
+            if (customUrl) {
+                if (typeof ollamaQueue.syncEndpointsFromEnv === 'function') {
+                    ollamaQueue.syncEndpointsFromEnv();
+                }
+                const fallbackScope = (Array.isArray(ollamaQueue.endpoints) && ollamaQueue.endpoints.length > 0)
+                    ? ollamaQueue.endpoints
+                    : 'queue';
+                const fallbackCacheKey = JSON.stringify([dim, ['ollama', fallbackScope], model, mode, domainKey, instructionKey, text]);
+                setCachedEmbedding(fallbackCacheKey, vec, reqGen);
+            } else {
+                setCachedEmbedding(cacheKey, vec, reqGen);
+            }
             return vec;
         }
 
@@ -679,7 +741,9 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
         const result = await workPromise;
         return result ? result.slice() : null;
     } finally {
-        inFlightEmbeddings.delete(cacheKey);
+        if (reqGen === cacheGeneration && inFlightEmbeddings.get(cacheKey) === workPromise) {
+            inFlightEmbeddings.delete(cacheKey);
+        }
     }
 }
 
@@ -729,13 +793,16 @@ export function isEmbeddable(ext) {
 }
 
 function calculateCentroid(vectors) {
-    if (!vectors || vectors.length === 0) return null;
-    if (vectors.length === 1) return vectors[0];
+    if (!Array.isArray(vectors) || vectors.length === 0) return null;
+    if (vectors.length === 1) return Array.isArray(vectors[0]) ? vectors[0] : null;
 
-    const len = vectors[0].length;
+    const first = vectors[0];
+    if (!Array.isArray(first) || first.length === 0) return null;
+    const len = first.length;
     const centroid = new Array(len).fill(0);
 
     for (const vec of vectors) {
+        if (!Array.isArray(vec) || vec.length !== len) return null;
         for (let i = 0; i < len; i++) {
             centroid[i] += vec[i];
         }
@@ -743,17 +810,32 @@ function calculateCentroid(vectors) {
 
     let sqSum = 0;
     for (let i = 0; i < len; i++) {
-        sqSum += centroid[i] * centroid[i];
+        const fv = Math.fround(centroid[i]);
+        if (!Number.isFinite(fv)) return null;
+        sqSum += fv * fv;
     }
 
     const norm = Math.sqrt(sqSum);
-    if (norm === 0) return centroid;
+    if (norm === 0 || !Number.isFinite(norm)) return null;
 
     for (let i = 0; i < len; i++) {
         centroid[i] = centroid[i] / norm;
     }
 
     return centroid;
+}
+
+function _validateCentroid(vectors, expectedCount, context) {
+    if (!Array.isArray(vectors) || vectors.length === 0 || vectors.length !== expectedCount) {
+        return null;
+    }
+    const centroid = calculateCentroid(vectors);
+    if (!centroid) return null;
+    try {
+        return validateVectorDimension(centroid, context);
+    } catch {
+        return null;
+    }
 }
 
 export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW, options = {}) {
@@ -785,6 +867,8 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
         start += step;
     }
 
+    if (chunks.length === 0) return null;
+
     const vectors = [];
     for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
         const batch = chunks.slice(i, i + BATCH_SIZE);
@@ -792,9 +876,10 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
             batch.map(chunk => getEmbedding(chunk, priority, options))
         );
         for (const vec of results) {
-            if (vec) vectors.push(vec);
+            if (!vec) return null;
+            vectors.push(vec);
         }
     }
 
-    return calculateCentroid(vectors);
+    return _validateCentroid(vectors, chunks.length, 'Chunked Centroid Embed');
 }

@@ -464,11 +464,11 @@ export function scoreRuleRelevance(rule, queryCtx, idfMap = new Map()) {
 
 function safeParseProvenance(rawProvenance) {
     if (!rawProvenance) return null;
-    if (typeof rawProvenance === 'object') return rawProvenance;
+    if (typeof rawProvenance === 'object') return Array.isArray(rawProvenance) ? null : rawProvenance;
     if (typeof rawProvenance === 'string') {
         try {
             const parsed = JSON.parse(rawProvenance);
-            return parsed && typeof parsed === 'object' ? parsed : null;
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
         } catch {
             return null;
         }
@@ -553,6 +553,7 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, idempote
 
     // Record in SQLite inside BEGIN IMMEDIATE transaction
     let persisted = false;
+    let isReplay = false;
     let persistError = null;
     if (targetProject) {
         try {
@@ -560,6 +561,10 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, idempote
             if (db) {
                 const legacyId = legacyRuleIdFromNormalized(normalizedRuleId);
                 withTransaction(db, () => {
+                    if (cleanIdemKey && _seenFeedbackIdempotencyKeys.has(cleanIdemKey)) {
+                        isReplay = true;
+                        return;
+                    }
                     let existing = db.prepare(
                         `SELECT weight FROM auditor_feedback WHERE project = ? AND rule_id = ? ORDER BY id DESC LIMIT 1`
                     ).get(targetProject, normalizedRuleId);
@@ -574,20 +579,29 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, idempote
                         INSERT INTO auditor_feedback (project, rule_id, feedback, weight)
                         VALUES (?, ?, ?, ?)
                     `).run(targetProject, normalizedRuleId, cleanFeedback, newWeight);
-                });
-                persisted = true;
-                if (cleanIdemKey) {
-                    if (_seenFeedbackIdempotencyKeys.size >= MAX_SEEN_IDEMPOTENCY_KEYS) {
-                        const firstKey = _seenFeedbackIdempotencyKeys.values().next().value;
-                        _seenFeedbackIdempotencyKeys.delete(firstKey);
+                    if (cleanIdemKey) {
+                        if (_seenFeedbackIdempotencyKeys.size >= MAX_SEEN_IDEMPOTENCY_KEYS) {
+                            const firstKey = _seenFeedbackIdempotencyKeys.values().next().value;
+                            _seenFeedbackIdempotencyKeys.delete(firstKey);
+                        }
+                        _seenFeedbackIdempotencyKeys.add(cleanIdemKey);
                     }
-                    _seenFeedbackIdempotencyKeys.add(cleanIdemKey);
-                }
+                });
+                persisted = !isReplay;
             }
         } catch (e) {
             persistError = e.message;
             console.warn(`[proactive-engine] SQLite feedback warning: ${e.message}`);
         }
+    }
+
+    if (isReplay) {
+        return {
+            content: [{
+                type: "text",
+                text: `[krusch-context] ✅ Feedback '${cleanFeedback}' for rule #${rule_id} already recorded (idempotent replay).`
+            }]
+        };
     }
 
     if (!persisted) {
@@ -706,12 +720,15 @@ export async function handleProactiveNudge({
         }
     }
 
-    if (typeof queryText !== 'string' || !queryText.trim()) {
+    const rawQueryText = typeof queryText === 'string' ? queryText : '';
+    const isFileOnlyCoChangeTrigger = Boolean(safeFilePath) && effectiveTrigger !== 'pre_edit';
+    if (!rawQueryText.trim() && !isFileOnlyCoChangeTrigger) {
         return { content: [{ type: "text", text: "NO_NUDGES_REQUIRED" }] };
     }
 
     // Bound maximum text to prevent regex DoS on massive diff dumps while matching lego-boilerplate-guard limit (262,144)
-    queryText = sliceUtf16Safe(queryText, MAX_DIFF_CHARS);
+    const wasTruncated = rawQueryText.length > MAX_DIFF_CHARS;
+    queryText = sliceUtf16Safe(rawQueryText, MAX_DIFF_CHARS);
     const isDiffInput = isUnifiedDiffText(queryText);
     const diffTouchedFiles = isDiffInput ? extractDiffTouchedFiles(queryText) : [];
 
@@ -842,11 +859,14 @@ export async function handleProactiveNudge({
                             : `nug:${v.id}`;
                         const triggeredLabel = sliceUtf16Safe(v.triggeredBy.join(', '), MAX_TRIGGERED_BY_CHARS);
                         const missingLabel = sliceUtf16Safe(v.missingAnyOf.join(' or '), MAX_TRIGGERED_BY_CHARS);
+                        const suffix = ` (triggered by ${triggeredLabel}; missing companion update in ${missingLabel})`;
+                        const maxDescChars = Math.max(0, MAX_OUTPUT_CONTENT_CHARS - suffix.length);
+                        const boundedDesc = maxDescChars > 0 ? sliceUtf16Safe(v.description, maxDescChars) : '';
                         coChangeFindings.push({
                             id: v.id,
                             ruleKey: vRuleKey,
                             category: v.category || 'invariant',
-                            content: `${sliceUtf16Safe(v.description, MAX_OUTPUT_CONTENT_CHARS)} (triggered by ${triggeredLabel}; missing companion update in ${missingLabel})`,
+                            content: `${boundedDesc}${suffix}`,
                             is_drifted: Boolean(v.provenance?.is_drifted),
                             provenance: v.provenance || { citation: `Co-Change ${v.triggeredBy[0]}` }
                         });
@@ -872,6 +892,15 @@ export async function handleProactiveNudge({
         coChangeFindings.length === 0 &&
         blameFindings.length === 0
     ) {
+        if (wasTruncated) {
+            return {
+                truncated: true,
+                content: [{
+                    type: "text",
+                    text: `### ⚠️ Incomplete Invariant Check (${safeFilePath || rawTrigger})\n\nInput (${rawQueryText.length} chars) exceeded the ${MAX_DIFF_CHARS}-char audit limit and was truncated before analysis. No findings were detected in the inspected prefix; split the diff to complete the audit.`
+                }]
+            };
+        }
         return { content: [{ type: "text", text: "NO_NUDGES_REQUIRED" }] };
     }
 
@@ -909,9 +938,9 @@ export async function handleProactiveNudge({
         if (seenRuleKeys.has(rule.ruleKey) || deterministicSeen.has(rule.ruleKey)) continue;
         const prov = rule.provenance;
         if (!prov) continue;
-        const provFile = (prov.file || '').toLowerCase();
-        const movedProvFile = (prov.moved_candidate?.file || '').toLowerCase();
-        const quotedSpan = (prov.quoted_sentence || '').toLowerCase();
+        const provFile = typeof prov.file === 'string' ? prov.file.toLowerCase() : '';
+        const movedProvFile = typeof prov.moved_candidate?.file === 'string' ? prov.moved_candidate.file.toLowerCase() : '';
+        const quotedSpan = typeof prov.quoted_sentence === 'string' ? prov.quoted_sentence.toLowerCase() : '';
         const fileMatched = Boolean(
             (provFile && (
                 matchesFilePathBoundary(lowerFilePath, provFile) ||
@@ -963,7 +992,7 @@ export async function handleProactiveNudge({
             let finalScored = detScored;
 
             // Phase 4b: Compute query embedding only if remaining slots aren't already filled and unqualified rules have vectors
-            if (detScored.length < slotsRemaining && unqualifiedWithVector.length > 0) {
+            if (detScored.length < slotsRemaining && unqualifiedWithVector.length > 0 && queryText.trim()) {
                 let queryEmbedding = null;
                 if (_embedding && !isSyntheticConstantVector(_embedding)) {
                     queryEmbedding = _embedding;
@@ -1019,13 +1048,22 @@ export async function handleProactiveNudge({
     }
 
     if (activeViolations.length === 0) {
+        if (wasTruncated) {
+            return {
+                truncated: true,
+                content: [{
+                    type: "text",
+                    text: `### ⚠️ Incomplete Invariant Check (${safeFilePath || rawTrigger})\n\nInput (${rawQueryText.length} chars) exceeded the ${MAX_DIFF_CHARS}-char audit limit and was truncated before analysis. No findings were detected in the inspected prefix; split the diff to complete the audit.`
+                }]
+            };
+        }
         return { content: [{ type: "text", text: "NO_NUDGES_REQUIRED" }] };
     }
 
-    // Lazily evaluate live span drift ONLY on the <= 3 selected memory rules that aren't already marked drifted
+    // Lazily evaluate live span drift ONLY on the <= 3 selected memory rules (including drifted ones so restored files self-heal)
     if (projectDb && targetProject) {
         for (const v of activeViolations) {
-            if (v._rawRow && v.provenance?.file && !v.is_drifted) {
+            if (v._rawRow && typeof v.provenance?.file === 'string' && v.provenance.file) {
                 try {
                     const driftCheck = evaluateMemorySpanDrift(v._rawRow, targetProject, projectDb);
                     v.provenance = driftCheck.provenance;
@@ -1043,20 +1081,29 @@ export async function handleProactiveNudge({
     output += `Found ${activeViolations.length} relevant active invariant(s) for this action:\n\n`;
 
     for (const v of activeViolations) {
-        const cit = v.provenance?.citation || v.provenance?.file;
-        const movedCit = v.provenance?.moved_candidate?.citation;
+        const cit = (typeof v.provenance?.citation === 'string' && v.provenance.citation)
+            || (typeof v.provenance?.file === 'string' && v.provenance.file)
+            || '';
+        const movedCit = typeof v.provenance?.moved_candidate?.citation === 'string'
+            ? v.provenance.moved_candidate.citation
+            : '';
         const driftedBadge = movedCit
             ? ` ⚠️ *[DRIFTED: ${cit} -> moved_candidate: ${movedCit}]*`
             : ` ⚠️ *[DRIFTED: ${cit}]*`;
         const badge = cit
             ? (v.is_drifted ? driftedBadge : ` *[Anchor: ${cit}]*`)
             : '';
+        const feedbackId = v.ruleKey || String(v.id);
         const boundedContent = sliceUtf16Safe(v.content, MAX_OUTPUT_CONTENT_CHARS);
-        output += `* **Rule #${v.id}** [${v.category}]${badge}: ${boundedContent}\n`;
+        output += `* **Rule #${v.id}** [${v.category}]${badge} (feedback \`rule_id: ${feedbackId}\`): ${boundedContent}\n`;
     }
-    output += `\n*If this nudge is unhelpful or a false positive, call 'nudge' with action: 'feedback', rule_id: '<id>', feedback: 'false_positive'.*`;
+    output += `\n*If this nudge is unhelpful or a false positive, call 'nudge' with action: 'feedback', rule_id: '<rule_id>', feedback: 'false_positive'.*`;
+    if (wasTruncated) {
+        output += `\n\n> ⚠️ **Incomplete audit**: input (${rawQueryText.length} chars) exceeded the ${MAX_DIFF_CHARS}-char limit and was truncated. Findings reflect only the inspected prefix.`;
+    }
 
     return {
+        ...(wasTruncated ? { truncated: true } : {}),
         content: [{ type: "text", text: output }]
     };
 }

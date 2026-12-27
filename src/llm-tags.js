@@ -9,6 +9,7 @@ import { ollamaQueue, PRIORITY, isOllamaEnvConfigured } from './embedding-helper
 import {
     clampTimeoutMs,
     formatErrorMessage,
+    isOpenRouterUrl,
     normalizeEndpointUrl,
     readBoundedResponseJson
 } from './llm-queue.js';
@@ -46,8 +47,9 @@ function _recordTagFallback(reason) {
 
 function _normalizeAndCapTags(rawTags, maxTags = DEFAULT_MAX_TAGS, lowercase = false) {
     const limit = Number(maxTags);
-    if (!Number.isFinite(limit) || limit <= 0) return [];
+    if (!Number.isFinite(limit)) return [];
     const cap = Math.floor(limit);
+    if (cap < 1) return [];
     const out = [];
     const seen = new Set();
     for (const raw of rawTags) {
@@ -74,8 +76,9 @@ function _normalizeAndCapTags(rawTags, maxTags = DEFAULT_MAX_TAGS, lowercase = f
 export function extractHeuristicTags(text, maxTags = DEFAULT_MAX_TAGS) {
     if (!text || typeof text !== 'string') return [];
     const limit = Number(maxTags);
-    if (!Number.isFinite(limit) || limit <= 0) return [];
+    if (!Number.isFinite(limit)) return [];
     const cap = Math.floor(limit);
+    if (cap < 1) return [];
 
     const stopWords = new Set([
         'the', 'and', 'for', 'that', 'this', 'with', 'from', 'have', 'were', 'been',
@@ -143,13 +146,20 @@ export async function generateTagsFromLLM(text, options = {}) {
         asJson = false,
         maxTags = DEFAULT_MAX_TAGS
     } = options;
+    const limit = Number(maxTags);
+    if (!Number.isFinite(limit) || Math.floor(limit) < 1) {
+        return null;
+    }
     const boundedText = sliceUtf16Safe(text, MAX_TAG_INPUT_CHARS);
     const prompt = typeof options.prompt === 'string'
         ? sliceUtf16Safe(options.prompt, MAX_TAG_PROMPT_CHARS)
         : `Extract 3 to 5 concise keywords or tags from the following text. Respond ONLY with a comma-separated list of tags, nothing else.\n\nText: "${boundedText}"`;
 
+    let lastProviderError = null;
     const fallback = (reason = null, shouldRecord = false) => {
-        if (shouldRecord) _recordTagFallback(reason);
+        if (shouldRecord || lastProviderError) {
+            _recordTagFallback(reason || lastProviderError);
+        }
         const rawFallback = extractHeuristicTags(boundedText, maxTags);
         const finalTags = _normalizeAndCapTags(rawFallback, maxTags, lowercase);
         if (finalTags.length > 0) {
@@ -172,9 +182,14 @@ export async function generateTagsFromLLM(text, options = {}) {
 
     if (completionUrl || openrouterKey) {
         try {
+            const resolvedApiUrl = completionUrl
+                || (openrouterKey ? 'https://openrouter.ai/api/v1/chat/completions' : null)
+                || (process.env.OLLAMA_URL
+                    ? `${normalizeEndpointUrl(process.env.OLLAMA_URL)}/v1/chat/completions`
+                    : 'http://localhost:11434/v1/chat/completions');
+            const targetIsOpenRouter = isOpenRouterUrl(resolvedApiUrl);
             const rawTagModel = process.env.TAG_MODEL;
-            const isOpenRouterOnly = !completionUrl && Boolean(openrouterKey);
-            const tagModel = (isOpenRouterOnly && (!rawTagModel || !rawTagModel.includes('/')))
+            const tagModel = (targetIsOpenRouter && (!rawTagModel || !rawTagModel.includes('/')))
                 ? 'meta-llama/llama-3.2-3b-instruct'
                 : (rawTagModel || 'qwen2.5-coder:7b');
             const responseText = await chat(
@@ -189,8 +204,9 @@ export async function generateTagsFromLLM(text, options = {}) {
                     return asJson ? JSON.stringify(tags) : tags;
                 }
             }
+            lastProviderError = 'empty custom completion tag response';
         } catch (err) {
-            _recordTagFallback(`custom completion error: ${formatErrorMessage(err)}`);
+            lastProviderError = `custom completion error: ${formatErrorMessage(err)}`;
         }
     }
 

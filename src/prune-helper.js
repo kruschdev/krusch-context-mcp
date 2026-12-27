@@ -58,14 +58,10 @@ function computeSimilarity(textA = '', textB = '') {
     return jaccardSimilaritySets(tokenizeWordSet(textA), tokenizeWordSet(textB));
 }
 
-function assistantMatches(normA, setA, normB, setB, threshold) {
+function assistantMatches(normA, normB) {
     if (!normA && !normB) return true;
     if (!normA || !normB) return false;
-    if (normA === normB) return true;
-    if (setA.size >= 1 && setB.size >= 1) {
-        return jaccardSimilaritySets(setA, setB) > threshold;
-    }
-    return false;
+    return normA === normB;
 }
 
 /**
@@ -100,7 +96,6 @@ export function prunePostRetrieval(items = [], options = {}) {
         const assistantNorm = (userMatch && userMatch[2])
             ? userMatch[2].replace(/\s+/g, ' ').trim().toLowerCase()
             : '';
-        const assistantSet = assistantNorm ? tokenizeWordSet(assistantNorm) : new Set();
         const setA = tokenizeWordSet(primaryText);
         let isDuplicate = false;
         if (setA.size >= (userMatch ? 6 : 1)) {
@@ -108,7 +103,7 @@ export function prunePostRetrieval(items = [], options = {}) {
                 const prev = resultMeta[i];
                 if (jaccardSimilaritySets(setA, prev.set) > threshold) {
                     if (userMatch || prev.isStructured) {
-                        if (assistantMatches(assistantNorm, assistantSet, prev.assistantNorm, prev.assistantSet, threshold)) {
+                        if (assistantMatches(assistantNorm, prev.assistantNorm)) {
                             isDuplicate = true;
                             break;
                         }
@@ -124,8 +119,7 @@ export function prunePostRetrieval(items = [], options = {}) {
             resultMeta.push({
                 set: setA,
                 isStructured: Boolean(userMatch),
-                assistantNorm,
-                assistantSet
+                assistantNorm
             });
         }
     }

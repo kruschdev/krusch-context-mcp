@@ -8,6 +8,7 @@
  * beyond `KRUSCH_MAX_ACTIVE_SCAN` while remaining a <0.05ms no-op on stores with <240 active rows.
  */
 
+import crypto from 'node:crypto';
 import {
     withTransaction,
     encodeEmbeddingBlob,
@@ -29,7 +30,8 @@ import {
     fnv1a32,
     stemToken,
     estimateTokens,
-    isSyntheticConstantVector
+    isSyntheticConstantVector,
+    extractDialogueTurns
 } from './retrieval-lexical.js';
 
 const CENTROID_DIM = 1024;
@@ -108,6 +110,40 @@ function parsePositiveInt(val, fallback, minVal) {
     return Math.max(minVal, Math.floor(n));
 }
 
+function getTransactionState(db) {
+    try {
+        const raw = db.isTransaction;
+        if (typeof raw === 'boolean') {
+            return { ok: true, isTx: raw, known: true };
+        }
+        // Node 22.13-22.15 lacks DatabaseSync.isTransaction: treat transaction state as unknown
+        return { ok: true, isTx: false, known: false };
+    } catch {
+        return { ok: false, isTx: false, known: false };
+    }
+}
+
+let savepointCounter = 0;
+
+function runInTxOrSavepoint(db, isCallerTx, fn) {
+    if (!isCallerTx) {
+        return withTransaction(db, fn);
+    }
+    const spName = `rollup_rebuild_${++savepointCounter}`;
+    db.exec(`SAVEPOINT ${spName}`);
+    try {
+        const res = fn();
+        db.exec(`RELEASE SAVEPOINT ${spName}`);
+        return res;
+    } catch (err) {
+        try {
+            db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+            db.exec(`RELEASE SAVEPOINT ${spName}`);
+        } catch {}
+        throw err;
+    }
+}
+
 function isFts5UnsupportedError(err) {
     const msg = String(err?.message || err || '');
     return /no such module:\s*fts5/i.test(msg);
@@ -116,14 +152,18 @@ function isFts5UnsupportedError(err) {
 /**
  * Idempotently creates `ide_episode_rollups`, bounds/session indexes, and the optional
  * external-content Porter FTS5 index (`ide_episode_rollups_fts`) with sync triggers.
- * Caches initialized `db` handles in a `WeakSet` for O(1) repeat checks and returns `false`
- * gracefully on invalid or read-only database handles. Retries FTS5 init after transient errors.
+ * Caches initialized `db` handles in a `WeakSet` for O(1) repeat checks ONLY outside active
+ * or unknown transactions, and returns `false` gracefully on invalid, closed, or read-only
+ * database handles. Retries FTS5 init after transient errors.
  * @param {import('node:sqlite').DatabaseSync} db
  * @returns {boolean}
  */
 export function ensureRollupSchema(db) {
     if (!db || typeof db.exec !== 'function') return false;
     if (initializedRollupDbs.has(db)) return true;
+
+    const txState = getTransactionState(db);
+    if (!txState.ok) return false;
 
     try {
         db.exec(`
@@ -177,7 +217,10 @@ export function ensureRollupSchema(db) {
                 VALUES ('delete', old.id, old.summary, old.top_stems_json);
             END;
             DROP TRIGGER IF EXISTS trg_episode_rollups_fts_au;
-            CREATE TRIGGER trg_episode_rollups_fts_au AFTER UPDATE OF id, summary, top_stems_json ON ide_episode_rollups BEGIN
+            CREATE TRIGGER trg_episode_rollups_fts_au
+            AFTER UPDATE ON ide_episode_rollups
+            WHEN old.id IS NOT new.id OR old.summary IS NOT new.summary OR old.top_stems_json IS NOT new.top_stems_json
+            BEGIN
                 INSERT INTO ide_episode_rollups_fts(ide_episode_rollups_fts, rowid, summary, top_stems_json)
                 VALUES ('delete', old.id, old.summary, old.top_stems_json);
                 INSERT INTO ide_episode_rollups_fts(rowid, summary, top_stems_json)
@@ -195,7 +238,8 @@ export function ensureRollupSchema(db) {
         ftsUnsupported = isFts5UnsupportedError(err);
     }
 
-    if (ftsReady || ftsUnsupported) {
+    // Never poison WeakSet inside caller-owned or unknown transactions so rollbacks cleanly re-init
+    if ((ftsReady || ftsUnsupported) && txState.known && !txState.isTx) {
         initializedRollupDbs.add(db);
     }
     return true;
@@ -267,16 +311,21 @@ function parseRowMetadata(row) {
         }
     }
 
-    // Split USER / ASSISTANT on both pipe and newline boundaries BEFORE collapsing newlines in stripTurnCitations.
-    const rawDialogueMatch = bodyWithoutHeader.match(/^(?:[\s\S]*?\b)?USER:\s*([\s\S]*?)(?:(?:\s*\||\r?\n)\s*ASSISTANT:\s*([\s\S]*))?$/i);
-    const hasDialogue = Boolean(rawDialogueMatch);
+    // Split USER / ASSISTANT using the shared boundary-anchored, horizontal-whitespace parser
+    // BEFORE collapsing newlines in stripTurnCitations.
+    const dialogue = extractDialogueTurns(bodyWithoutHeader);
+    const hasDialogue = dialogue.hasDialogue && dialogue.hasUserTurn;
+    const isAssistantOnly = dialogue.isAssistantOnly;
     const sanitizedBody = stripTurnCitations(bodyWithoutHeader);
-    const userClause = hasDialogue ? stripTurnCitations(rawDialogueMatch[1]).trim() : sanitizedBody.trim();
-    const assistantClause = (hasDialogue && rawDialogueMatch[2]) ? stripTurnCitations(rawDialogueMatch[2]).trim() : '';
-    const isAssistantOnly = !hasDialogue && /^\s*ASSISTANT:\s*/i.test(bodyWithoutHeader);
+    const userClause = dialogue.hasDialogue
+        ? stripTurnCitations(dialogue.userText).trim()
+        : sanitizedBody.trim();
+    const assistantClause = dialogue.assistantText
+        ? stripTurnCitations(dialogue.assistantText).trim()
+        : '';
 
-    const isDirective = row.category === 'invariant' || (hasDialogue && DIRECTIVE_REGEX.test(userClause));
-    const isStateTransition = !isAssistantOnly && STATE_TRANSITION_REGEX.test(userClause);
+    const isDirective = row.category === 'invariant' || (hasDialogue && userClause.length > 0 && DIRECTIVE_REGEX.test(userClause));
+    const isStateTransition = !isAssistantOnly && userClause.length > 0 && STATE_TRANSITION_REGEX.test(userClause);
 
     const stemCounts = new Map();
     extractInformativeStemCounts(userClause, 1.5, stemCounts);
@@ -564,30 +613,40 @@ function computeActiveStoreFingerprint(db) {
                    COALESCE(tags, '') AS tags,
                    COALESCE(created_at, '') AS created_at,
                    COALESCE(updated_at, '') AS updated_at,
-                   COALESCE(LENGTH(embedding_blob), 0) AS blen,
-                   COALESCE(HEX(SUBSTR(embedding_blob, 1, 16)), '') AS b0,
-                   COALESCE(HEX(SUBSTR(embedding_blob, 1 + CAST(LENGTH(embedding_blob) / 4 AS INTEGER), 16)), '') AS b1,
-                   COALESCE(HEX(SUBSTR(embedding_blob, 1 + CAST(LENGTH(embedding_blob) / 2 AS INTEGER), 16)), '') AS b2,
-                   COALESCE(HEX(SUBSTR(embedding_blob, 1 + CAST((LENGTH(embedding_blob) * 3) / 4 AS INTEGER), 16)), '') AS b3,
-                   COALESCE(HEX(SUBSTR(embedding_blob, -16, 16)), '') AS b4,
-                   COALESCE(LENGTH(embedding), 0) AS elen,
-                   COALESCE(SUBSTR(embedding, 1, 24), '') AS e0,
-                   COALESCE(SUBSTR(embedding, 1 + CAST(LENGTH(embedding) / 2 AS INTEGER), 24), '') AS e1,
-                   COALESCE(SUBSTR(embedding, -24, 24), '') AS e2
+                   embedding_blob,
+                   embedding
             FROM ide_agent_memory
             WHERE status = 'ACTIVE'
             ORDER BY id ASC
         `).all();
-        let rolling = 'v200';
+        const hash = crypto.createHash('sha256');
+        hash.update('v201|');
         for (let i = 0; i < rows.length; i++) {
             const r = rows[i];
-            rolling = String(
-                fnv1a32(
-                    `${rolling}|${r.id}:${r.category}:${r.created_at}:${r.updated_at}:${fnv1a32(String(r.content || ''))}:${fnv1a32(String(r.tags || ''))}:${r.blen}:${r.b0}:${r.b1}:${r.b2}:${r.b3}:${r.b4}:${r.elen}:${fnv1a32(String(r.e0))}:${fnv1a32(String(r.e1))}:${fnv1a32(String(r.e2))}`
-                )
-            );
+            hash.update(`${r.id}\x1f${r.category || ''}\x1f${r.created_at}\x1f${r.updated_at}\x1f`);
+            hash.update(String(r.content || ''), 'utf8');
+            hash.update('\x1f');
+            hash.update(String(r.tags || ''), 'utf8');
+            hash.update('\x1f');
+            if (r.embedding_blob instanceof Uint8Array || ArrayBuffer.isView(r.embedding_blob)) {
+                const bytes = r.embedding_blob instanceof Uint8Array
+                    ? r.embedding_blob
+                    : new Uint8Array(r.embedding_blob.buffer, r.embedding_blob.byteOffset, r.embedding_blob.byteLength);
+                hash.update(`b:${bytes.byteLength}:`);
+                hash.update(bytes);
+            } else {
+                hash.update('b:0');
+            }
+            hash.update('\x1f');
+            if (typeof r.embedding === 'string' && r.embedding.length > 0) {
+                hash.update(`e:${r.embedding.length}:`);
+                hash.update(r.embedding, 'utf8');
+            } else {
+                hash.update('e:0');
+            }
+            hash.update('\x1e');
         }
-        return rolling;
+        return hash.digest('hex').slice(0, 32);
     } catch {
         return '0';
     }
@@ -627,7 +686,12 @@ export function ensureEpisodeRollups(db, options = {}) {
     const resolvedMaxWindow = parsePositiveInt(options.maxWindowTurns, DEFAULT_MAX_WINDOW_TURNS, 8);
     const forceRebuild = Boolean(options.forceRebuild);
     const readOnly = Boolean(options.readOnly);
-    const isCallerTx = Boolean(db.isTransaction);
+    const txState = getTransactionState(db);
+    if (!txState.ok) {
+        return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
+    }
+    const isCallerTx = txState.isTx;
+    const canCacheWatermark = txState.known && !txState.isTx;
     const project = options.project ?? null;
 
     if (readOnly && forceRebuild) {
@@ -635,9 +699,10 @@ export function ensureEpisodeRollups(db, options = {}) {
     }
 
     const stmts = getCachedStatements(db);
-    const cached = isCallerTx ? null : rollupWatermarkCache.get(db);
+    const cached = canCacheWatermark ? rollupWatermarkCache.get(db) : null;
     const projectCompatible = !project || !cached?.project || cached.project === project;
-    if (!forceRebuild && cached && projectCompatible) {
+    const schemaReadyForHit = readOnly || cached?.active === false || initializedRollupDbs.has(db);
+    if (!forceRebuild && cached && projectCompatible && schemaReadyForHit) {
         const counterKey = readChangeCounters(db, stmts);
         if (counterKey !== null && cached.counterKey === counterKey) {
             if (cached.cnt < resolvedMinRows) {
@@ -699,7 +764,7 @@ export function ensureEpisodeRollups(db, options = {}) {
                 return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
             }
         }
-        if (!isCallerTx && !readOnly) {
+        if (canCacheWatermark && !readOnly) {
             rollupWatermarkCache.set(db, {
                 counterKey: readChangeCounters(db, stmts),
                 cnt,
@@ -759,7 +824,13 @@ export function ensureEpisodeRollups(db, options = {}) {
                 firstHashRow?.source_hash &&
                 String(firstHashRow.source_hash).endsWith(expectedHashSuffix)
             );
-            const rowProjectMatches = !project || !firstHashRow?.project || firstHashRow.project === project;
+            let rowProjectMatches = true;
+            if (rc > 0 && project) {
+                const distinctProjects = db.prepare(
+                    `SELECT DISTINCT project FROM ide_episode_rollups WHERE project IS NOT NULL`
+                ).all();
+                rowProjectMatches = distinctProjects.every(pr => pr.project === project);
+            }
             const boundsMatch =
                 rc > 0 &&
                 fingerprintMatches &&
@@ -770,10 +841,10 @@ export function ensureEpisodeRollups(db, options = {}) {
                 Number(totals.tmax) <= resolvedMaxWindow;
 
             if (cached && cached.watermark === watermark && boundsMatch && rc === cached.rollupCount) {
-                if (!readOnly && !isCallerTx && project && firstHashRow?.project === null) {
+                if (!readOnly && canCacheWatermark && project && firstHashRow?.project === null) {
                     backfillRollupProjectIfNeeded(db, project, { readOnly, isCallerTx });
                 }
-                if (!isCallerTx && !readOnly) {
+                if (canCacheWatermark && !readOnly) {
                     rollupWatermarkCache.set(db, {
                         counterKey: readChangeCounters(db, stmts),
                         cnt,
@@ -795,7 +866,7 @@ export function ensureEpisodeRollups(db, options = {}) {
             }
 
             if (boundsMatch) {
-                if (!readOnly && !isCallerTx && project && firstHashRow?.project === null) {
+                if (!readOnly && canCacheWatermark && project && firstHashRow?.project === null) {
                     backfillRollupProjectIfNeeded(db, project, { readOnly, isCallerTx });
                 }
                 const dirRows = db.prepare(`SELECT directive_ids_json FROM ide_episode_rollups`).all();
@@ -803,7 +874,7 @@ export function ensureEpisodeRollups(db, options = {}) {
                 for (const dr of dirRows) {
                     directiveCount += safeParseIntArray(dr.directive_ids_json).length;
                 }
-                if (!isCallerTx && !readOnly) {
+                if (canCacheWatermark && !readOnly) {
                     rollupWatermarkCache.set(db, {
                         counterKey: readChangeCounters(db, stmts),
                         cnt,
@@ -834,7 +905,7 @@ export function ensureEpisodeRollups(db, options = {}) {
 
     let rebuildOutcome;
     try {
-        rebuildOutcome = withTransaction(db, () => {
+        rebuildOutcome = runInTxOrSavepoint(db, isCallerTx, () => {
             const rawRows = db.prepare(`
                 SELECT id, category, content, tags, embedding, embedding_blob, created_at
                 FROM ide_agent_memory
@@ -999,6 +1070,7 @@ export function ensureEpisodeRollups(db, options = {}) {
                 );
             }
 
+            const commitCounterKey = readChangeCounters(db, stmts);
             return {
                 ok: true,
                 active: true,
@@ -1006,7 +1078,8 @@ export function ensureEpisodeRollups(db, options = {}) {
                 directiveCount: totalDirectiveCount,
                 rebuilt: true,
                 commitCnt: rawRows.length,
-                commitWatermark: txWatermark
+                commitWatermark: txWatermark,
+                commitCounterKey
             };
         });
     } catch {
@@ -1017,9 +1090,9 @@ export function ensureEpisodeRollups(db, options = {}) {
         return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
     }
 
-    if (!isCallerTx) {
+    if (canCacheWatermark && rebuildOutcome.commitCounterKey !== undefined) {
         rollupWatermarkCache.set(db, {
-            counterKey: readChangeCounters(db, stmts),
+            counterKey: rebuildOutcome.commitCounterKey,
             cnt: rebuildOutcome.commitCnt,
             active: rebuildOutcome.active,
             maxWindow: resolvedMaxWindow,
@@ -1531,7 +1604,7 @@ export function searchEpisodeRollups(db, options = {}) {
                     let effectivePrefix = linePrefix;
                     if (remainingChars - effectivePrefix.length < 24 && metaSuffix.length > 0) {
                         const basePrefixLen = `- **Episode #${ep.ordinal} ()**: `.length;
-                        const maxMetaLen = Math.max(0, remainingChars - basePrefixLen - 24);
+                        const maxMetaLen = Math.min(48, Math.max(0, remainingChars - basePrefixLen - 24));
                         if (maxMetaLen >= 8) {
                             const compactMeta = truncateCleanly(metaParts.join(' · '), maxMetaLen);
                             effectivePrefix = `- **Episode #${ep.ordinal} (${compactMeta})**: `;

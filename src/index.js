@@ -502,6 +502,13 @@ function validateCommonOptionalArgs(args) {
     if (!isPlainObject(args.provenance)) {
       throw new McpError(ErrorCode.InvalidParams, `Invalid 'provenance': expected a plain object.`);
     }
+    for (const strKey of ['file', 'locator', 'quoted_sentence']) {
+      if (hasOwn(args.provenance, strKey) && args.provenance[strKey] !== undefined && args.provenance[strKey] !== null) {
+        if (typeof args.provenance[strKey] !== 'string') {
+          throw new McpError(ErrorCode.InvalidParams, `Invalid 'provenance.${strKey}': expected a string.`);
+        }
+      }
+    }
   }
   if (hasOwn(args, 'category') && args.category !== undefined) {
     assertEnumArg(args.category, CLOSED_CATEGORIES, 'category');
@@ -510,6 +517,12 @@ function validateCommonOptionalArgs(args) {
 
 function validateRememberArgs(args, { allowValueAlias = false } = {}) {
   validateCommonOptionalArgs(args);
+  if (hasOwn(args, 'supersedes_id') && args.supersedes_id !== undefined) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `Invalid 'supersedes_id': supersession is reserved for 'krusch_context_revise({ action: "supersede", target_id, content })'.`
+    );
+  }
   if (hasOwn(args, 'key')) {
     if (typeof args.key !== 'string' || args.key.trim().length === 0) {
       throw new McpError(ErrorCode.InvalidParams, `Invalid 'key': must be a non-empty string.`);
@@ -594,10 +607,14 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
       if (!hasOwn(args, 'key') || typeof args.key !== 'string' || args.key.trim().length === 0) {
         throw new McpError(ErrorCode.InvalidParams, `Invalid 'key': must be a non-empty string.`);
       }
+      const val = args.value ?? args.content;
+      if (typeof val !== 'string' || val.trim().length === 0) {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid 'value': must be a non-empty string.`);
+      }
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_nugget_remember' is deprecated in v1.8.0. Use 'krusch_context_remember({ key, content })' instead.`);
       return await nuggetRemember({
         key: args.key,
-        value: args.value ?? args.content,
+        value: val,
         kind: 'project',
         active_project: args.project ?? args.active_project
       });
@@ -667,6 +684,12 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
       if (hasOwn(args, 'action') && args.action !== undefined) {
         assertEnumArg(args.action, VALID_NUDGE_ACTIONS, 'action');
       }
+      if (hasOwn(args, 'code') && args.code !== undefined && typeof args.code !== 'string') {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid 'code': expected a string.`);
+      }
+      if (hasOwn(args, 'file_path') && args.file_path !== undefined && typeof args.file_path !== 'string') {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid 'file_path': expected a string.`);
+      }
       if (hasOwn(args, 'trigger') && args.trigger !== undefined) {
         assertEnumArg(args.trigger, VALID_NUDGE_TRIGGERS, 'trigger');
       }
@@ -687,6 +710,15 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
     }
     if (name === "krusch_context_proactive_nudge") {
       validateCommonOptionalArgs(args);
+      if (hasOwn(args, 'action') && args.action !== undefined) {
+        assertEnumArg(args.action, VALID_NUDGE_ACTIONS, 'action');
+      }
+      if (hasOwn(args, 'code') && args.code !== undefined && typeof args.code !== 'string') {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid 'code': expected a string.`);
+      }
+      if (hasOwn(args, 'file_path') && args.file_path !== undefined && typeof args.file_path !== 'string') {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid 'file_path': expected a string.`);
+      }
       if (hasOwn(args, 'trigger') && args.trigger !== undefined) {
         assertEnumArg(args.trigger, VALID_LEGACY_NUDGE_TRIGGERS, 'trigger');
       }
@@ -694,6 +726,9 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
         assertEnumArg(args.hook, VALID_LEGACY_NUDGE_TRIGGERS, 'hook');
       }
       if (hasOwn(args, 'feedback') && args.feedback !== undefined) {
+        assertEnumArg(args.feedback, VALID_FEEDBACK_VALUES, 'feedback');
+      }
+      if (args.action === 'feedback') {
         assertEnumArg(args.feedback, VALID_FEEDBACK_VALUES, 'feedback');
       }
       const normalizedTrigger = args.trigger ?? args.hook;
@@ -724,6 +759,9 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
     // Legacy retrieval & inspection aliases
     if (name === "krusch_context_search_memory") {
       validateCommonOptionalArgs(args);
+      if (hasOwn(args, 'include_superseded') && args.include_superseded !== undefined) {
+        assertBooleanArg(args.include_superseded, 'include_superseded');
+      }
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_search_memory' is deprecated in v1.8.0. Use 'krusch_context_retrieve({ query, mode: "memory" })' instead.`);
       return await searchMemory(args);
     }

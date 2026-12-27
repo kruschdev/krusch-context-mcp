@@ -28,8 +28,7 @@ SELECT (:'confirm_wipe' = 'YES') AS wipe_confirmed \gset
 \if :wipe_confirmed
 \else
   \echo 'WARNING: This migration sets ALL embeddings in ide_agent_memory and ide_agent_nuggets to NULL before resizing to vector(' :target_dim ').'
-  \echo 'Aborted safely. Re-run with -v confirm_wipe=YES to confirm.'
-  \quit 1
+  DO $$ BEGIN RAISE EXCEPTION 'Aborted: pass -v confirm_wipe=YES to confirm vector dimension wipe and migration.'; END $$;
 \endif
 
 \echo 'Migrating memory vector columns to dimension :' target_dim '...'

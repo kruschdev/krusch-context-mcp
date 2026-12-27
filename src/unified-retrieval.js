@@ -17,6 +17,7 @@ import { detectCurrentProject } from './project-helper.js';
 import {
     compileProjectState,
     normalizeCategory,
+    normalizeQuoteSpan,
     resolveAnchoredFilePath,
     readAnchoredFileCached
 } from './memory-engine.js';
@@ -45,7 +46,8 @@ import {
     isGenerativeOrAdvisoryQuery,
     isSyntheticConstantVector,
     extractQueryTokens,
-    estimateTokens
+    estimateTokens,
+    extractDialogueTurns
 } from './retrieval-lexical.js';
 import {
     buildMemoryLineageChain,
@@ -187,6 +189,12 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
     // Ensure items involved in active value/polarity conflicts are never collapsed as duplicates by prunePostRetrieval
     const conflictPairs = detectActiveConflicts(topSlice, queryTerms);
     const conflictedIds = new Set();
+    const allConflictedIds = Array.isArray(conflictPairs.allConflictedIds)
+        ? conflictPairs.allConflictedIds
+        : [];
+    for (const cid of allConflictedIds) {
+        conflictedIds.add(normalizeMemoryItemIdKey(cid));
+    }
     for (const c of conflictPairs) {
         for (const cid of c.memory_ids) conflictedIds.add(normalizeMemoryItemIdKey(cid));
     }
@@ -378,6 +386,13 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
             }
         }
 
+        const entryLines = entryText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        const hasBodyAfterHeading = entryLines.length > 1 && entryLines.slice(1).some(l => l !== '---');
+        if (!hasBodyAfterHeading) {
+            if (packed.length === 0) continue;
+            break;
+        }
+
         packed.push(entryText);
         currentTokens += itemTokens;
         packedItems.push(item);
@@ -465,6 +480,9 @@ function compareChronologicalEvents(a, b) {
     const tb = parseUtcTimestamp(b?.created_at)?.getTime();
     const aValid = typeof ta === 'number' && Number.isFinite(ta);
     const bValid = typeof tb === 'number' && Number.isFinite(tb);
+    if (aValid !== bValid) {
+        return aValid ? -1 : 1;
+    }
     if (aValid && bValid && ta !== tb) {
         return ta - tb;
     }
@@ -493,8 +511,8 @@ function extractClueItemStems(item) {
         addCompoundTokens(combined, allStems);
     }
 
-    const m = content.match(/\buser:\s*([\s\S]*?)(?:\|\s*assistant:|$)/i);
-    const userText = `${m ? m[1] : content} ${tags}`;
+    const parsedDialogue = extractDialogueTurns(content);
+    const userText = `${parsedDialogue.hasDialogue ? parsedDialogue.userText : content} ${tags}`;
     let userStems;
     if (item?._userStems instanceof Set) {
         if (userText.includes('-') || userText.includes('.')) {
@@ -748,10 +766,22 @@ export function executeBathysConditionalClueRetry({
     }
 
     // 3. Build unpacked candidate pool from `items` + bounded SQLite FTS5 sub-clue search
+    const hasSnapScope = (snapshotIds instanceof Set || Array.isArray(snapshotIds));
+    const snapIdList = hasSnapScope
+        ? [...new Set([...snapshotIds].map(Number).filter(n => Number.isSafeInteger(n) && n > 0))]
+        : null;
+    const snapIdSet = hasSnapScope ? new Set(snapIdList) : null;
+    const isAllowedBySnapshot = (rawId) => {
+        if (!hasSnapScope) return true;
+        const n = Number(rawId);
+        return Number.isSafeInteger(n) && snapIdSet.has(n);
+    };
+
     const packedIdSet = new Set(packedMem.map(it => normalizeMemoryItemIdKey(it.id)));
     const itemById = new Map();
     for (const it of items) {
         if (it && it.type === 'memory') {
+            if (!isAllowedBySnapshot(it.id)) continue;
             if (typeof rowApprovalFilter === 'function' && !rowApprovalFilter(it)) {
                 continue;
             }
@@ -761,6 +791,7 @@ export function executeBathysConditionalClueRetry({
     const rowById = new Map();
     for (const r of allCandidateRows) {
         if (r && Number.isFinite(Number(r.id))) {
+            if (!isAllowedBySnapshot(r.id)) continue;
             if (typeof rowApprovalFilter === 'function' && !rowApprovalFilter(r)) {
                 continue;
             }
@@ -778,10 +809,6 @@ export function executeBathysConditionalClueRetry({
     if (db) {
         try {
             const ftsTerms = [...new Set(subClues.flatMap(c => c.terms))].slice(0, 8);
-            const hasSnapScope = (snapshotIds instanceof Set || Array.isArray(snapshotIds));
-            const snapIdList = hasSnapScope
-                ? [...new Set([...snapshotIds].map(Number).filter(n => Number.isSafeInteger(n) && n > 0))]
-                : null;
             if (ftsTerms.length > 0 && (!hasSnapScope || snapIdList.length > 0)) {
                 const clueProvCol = hasProvenanceColumn(db) ? ', provenance' : '';
                 const clueSelectCols = `id, category, content, tags, status, created_at${clueProvCol}, embedding, embedding_blob`;
@@ -1000,13 +1027,17 @@ export function executeBathysConditionalClueRetry({
 
     for (const vc of chosen) {
         const minPinnedIdx = packed.packedItems.length >= 6 ? 5 : 1;
-        const canBoostScore = !vc.cand._isEntityOnlyIsotropicNeighbor && Number(vc.cand.score || 0) >= 0.46;
+        const immutableBase = Number(vc.cand.rawScore ?? vc.cand.score ?? 0);
+        const canBoostScore = !vc.cand._isEntityOnlyIsotropicNeighbor && Number.isFinite(immutableBase) && immutableBase >= 0.46;
+        const itemCeiling = immutableBase < 0.50 ? 0.4999 : 0.86;
+        const rawCandidateScore = Number(vc.cand.score || 0);
+        const adjustedScore = canBoostScore
+            ? Math.max(rawCandidateScore, Math.min(itemCeiling, vc.supportScore * 0.85))
+            : rawCandidateScore;
         const boostedItem = {
             ...vc.cand,
             rawScore: vc.cand.rawScore ?? vc.cand.score,
-            score: canBoostScore
-                ? Math.max(Number(vc.cand.score || 0), Math.min(0.86, vc.supportScore * 0.85))
-                : Number(vc.cand.score || 0)
+            score: immutableBase < 0.50 ? Math.min(0.4999, adjustedScore) : adjustedScore
         };
         const tailFormatted = formatCluePackedEntry(boostedItem, isLargeEpisodic, packed.packedItems.length);
         let projectedTokens = packed.totalTokens + tailFormatted.tokens;
@@ -1480,7 +1511,7 @@ export function inspectRowDriftReadOnly(row, targetProject, verifyLiveFileHashes
         ? parsedProv.anchor_hash.trim()
         : null;
     const hasFileRef = Boolean(parsedProv.file && typeof parsedProv.file === 'string' && parsedProv.file.trim());
-    const hasQuotedSentence = Boolean(parsedProv.quoted_sentence && typeof parsedProv.quoted_sentence === 'string' && parsedProv.quoted_sentence.length > 0);
+    const hasQuotedSentence = Boolean(parsedProv.quoted_sentence && typeof parsedProv.quoted_sentence === 'string' && parsedProv.quoted_sentence.trim().length > 0);
     const hasAnchorMaterial = hasFileRef && (Boolean(storedAnchorHash) || hasQuotedSentence);
 
     if (!hasAnchorMaterial) {
@@ -1551,6 +1582,18 @@ export function inspectRowDriftReadOnly(row, targetProject, verifyLiveFileHashes
         persistedReason === 'file_missing' ||
         persistedReason === 'file_hash_mutated' ||
         persistedReason === 'file_unreadable';
+    // Preserve non-recoverable persisted drift (e.g. manual_audit_revoked) before either recovery branch
+    if (persistedDrifted && !isRecoverableFileDrift) {
+        const nonRecoverable = {
+            anchored: true,
+            is_drifted: true,
+            drift_reason: persistedReason || 'persisted_drift',
+            anchor_hash: storedAnchorHash,
+            live_hash: currentHash
+        };
+        if (memoKey) provMemo.set(memoKey, nonRecoverable);
+        return nonRecoverable;
+    }
     if (storedAnchorHash && currentHash === storedAnchorHash && (!persistedDrifted || isRecoverableFileDrift)) {
         const exact = {
             anchored: true,
@@ -1563,10 +1606,10 @@ export function inspectRowDriftReadOnly(row, targetProject, verifyLiveFileHashes
         return exact;
     }
 
-    if (parsedProv.quoted_sentence && typeof parsedProv.quoted_sentence === 'string') {
-        const normalizedFileText = fileText.replace(/\r\n/g, '\n');
-        const normalizedQuote = parsedProv.quoted_sentence.replace(/\r\n/g, '\n');
-        if (normalizedFileText.includes(normalizedQuote)) {
+    if (hasQuotedSentence) {
+        const normalizedFileText = fileText.replace(/\r\n?/g, '\n');
+        const normalizedQuote = normalizeQuoteSpan(parsedProv.quoted_sentence);
+        if (normalizedQuote && normalizedFileText.includes(normalizedQuote)) {
             const healed = {
                 anchored: true,
                 is_drifted: false,
@@ -1655,6 +1698,7 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
     const mode = String(options.mode || 'hybrid');
     const normGov = normalizeGovernanceContract(
         {
+            active: true,
             exclude_drifted: options.exclude_drifted ?? options.excludeDrifted,
             require_anchored: options.require_anchored ?? options.requireAnchored ?? false,
             snapshot_ids: options.snapshot_ids ?? options.snapshotIds,
@@ -1687,11 +1731,23 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
     let nuggetDigests = [];
     let outOfScopeIds = [];
 
+    const isValidVectorExact = (vec) => {
+        if (!vec || typeof vec.length !== 'number' || vec.length !== configuredDim) return false;
+        for (let i = 0; i < vec.length; i++) {
+            const v = vec[i];
+            if (typeof v !== 'number' || !Number.isFinite(v)) return false;
+        }
+        return !isSyntheticConstantVector(vec);
+    };
+
     const hasValidRowVector = (r) => {
-        if (r.has_blob_exact) return true;
+        if (r.embedding_blob != null) {
+            const parsedBlob = getParsedEmbedding(null, r.embedding_blob);
+            if (isValidVectorExact(parsedBlob)) return true;
+        }
         if (typeof r.embedding === 'string' && r.embedding.length >= 4) {
             const parsed = getParsedEmbedding(r.embedding, null);
-            return Boolean(parsed && parsed.length === configuredDim && !isSyntheticConstantVector(parsed));
+            return isValidVectorExact(parsed);
         }
         return false;
     };
@@ -1738,9 +1794,9 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
                         status${provCol},
                         CASE
                             WHEN embedding_blob IS NOT NULL AND LENGTH(embedding_blob) = ?
-                            THEN 1
-                            ELSE 0
-                        END AS has_blob_exact,
+                            THEN embedding_blob
+                            ELSE NULL
+                        END AS embedding_blob,
                         CASE
                             WHEN embedding_blob IS NOT NULL AND LENGTH(embedding_blob) = ?
                             THEN NULL
@@ -1789,9 +1845,9 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
                         status${provCol},
                         CASE
                             WHEN embedding_blob IS NOT NULL AND LENGTH(embedding_blob) = ?
-                            THEN 1
-                            ELSE 0
-                        END AS has_blob_exact,
+                            THEN embedding_blob
+                            ELSE NULL
+                        END AS embedding_blob,
                         CASE
                             WHEN embedding_blob IS NOT NULL AND LENGTH(embedding_blob) = ?
                             THEN NULL
@@ -1829,7 +1885,7 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
                 ? cachedStore.rowDigests.filter(r => r.category === normCategory)
                 : cachedStore.rowDigests;
             totalActiveRows = rows.length;
-            ftsIndexedCount = cachedStore.ftsIndexedCount;
+            ftsIndexedCount = useTargetedSnapshotLoad ? null : cachedStore.ftsIndexedCount;
             if (normGov.hasSnapshotIds) {
                 for (const r of rows) {
                     if (!normGov.snapshotSet.has(r.id)) outOfScopeIds.push(r.id);
@@ -2049,6 +2105,7 @@ export async function unifiedRetrieve({
     const filteredOutOfScopeIds = new Set();
     const filteredUnanchoredIds = new Set();
     let verifiedManifestHash = null;
+    let verifiedManifestApprovedIds = null;
 
     const buildGovernanceBlockResponse = (blockReason, detailMessage, extraGov = {}) => {
         const headerDisplay = rawQuery.length > 160 ? `${sliceUtf16Safe(rawQuery, 157)}...` : rawQuery;
@@ -2155,6 +2212,7 @@ export async function unifiedRetrieve({
                 );
             }
             verifiedManifestHash = liveManifest.manifest_hash;
+            verifiedManifestApprovedIds = new Set(liveManifest.approved_ids.map(Number));
         }
     }
 
@@ -2189,6 +2247,7 @@ export async function unifiedRetrieve({
                 );
             }
             verifiedManifestHash = verifiedManifestHash || scopedManifest.manifest_hash;
+            verifiedManifestApprovedIds = verifiedManifestApprovedIds || new Set(scopedManifest.approved_ids.map(Number));
             const outOfScopeIds = Array.isArray(scopedManifest.out_of_scope_ids) ? scopedManifest.out_of_scope_ids : [];
             const govHeaderLine =
                 `# 🛡️ Knowledge-Scope Governed State: ${targetProject}\n` +
@@ -2222,9 +2281,22 @@ export async function unifiedRetrieve({
                         `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_nuggets' LIMIT 1`
                     ).get();
                     if (nugTable) {
-                        const rawNugs = preOpenedDb.prepare(
-                            `SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at ASC LIMIT 250`
-                        ).all();
+                        let rawNugs = [];
+                        if (gov.hasSnapshotNuggets) {
+                            const reqKeys = [...gov.snapshotNuggetSet];
+                            for (let i = 0; i < reqKeys.length; i += 500) {
+                                const batch = reqKeys.slice(i, i + 500);
+                                const ph = batch.map(() => '?').join(',');
+                                rawNugs.push(...preOpenedDb.prepare(
+                                    `SELECT key, value, kind, updated_at FROM ide_agent_nuggets WHERE key IN (${ph}) ORDER BY updated_at ASC`
+                                ).all(...batch));
+                            }
+                            rawNugs.sort((a, b) => String(a.updated_at || '').localeCompare(String(b.updated_at || '')));
+                        } else {
+                            rawNugs = preOpenedDb.prepare(
+                                `SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at ASC LIMIT 250`
+                            ).all();
+                        }
                         const nMap = new Map();
                         for (const n of rawNugs) nMap.set(String(n.key), n);
                         for (const [k, n] of [...nMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
@@ -2249,15 +2321,36 @@ export async function unifiedRetrieve({
                 const list = groupedState.get(cat);
                 if (list.length < 5) list.push(row);
             }
+            const stateSuffix = mode === 'state' ? '' : '\n---\n\n';
+            const stateTargetTokens = mode === 'state' ? safeLimitTokens : stateMaxTokens;
             const govSections = [govHeaderLine];
+            let govCurrentText = govHeaderLine;
             const govCitations = [{ type: 'state', project: targetProject }];
+            let budgetExhausted = false;
+            const tryAppendGovSection = (chunk) => {
+                const nextText = govCurrentText + chunk;
+                if (estimateTokens(nextText + stateSuffix) <= stateTargetTokens) {
+                    govSections.push(chunk);
+                    govCurrentText = nextText;
+                    return true;
+                }
+                return false;
+            };
             for (const cat of catOrder) {
+                if (budgetExhausted) break;
                 const list = groupedState.get(cat);
                 if (!list || list.length === 0) continue;
-                govSections.push(`\n## ${catLabels[cat]}\n`);
+                const sectionHeading = `\n## ${catLabels[cat]}\n`;
+                let headingAdded = false;
                 for (const r of list) {
                     const snippet = prunePreSynthesis(String(r.content || ''), { maxChars: 280 }).replace(/\s+/g, ' ').trim();
-                    govSections.push(`- **#${r.id}**: ${snippet}\n`);
+                    const line = `- **#${r.id}**: ${snippet}\n`;
+                    const piece = headingAdded ? line : `${sectionHeading}${line}`;
+                    if (!tryAppendGovSection(piece)) {
+                        budgetExhausted = true;
+                        break;
+                    }
+                    headingAdded = true;
                     statePackedIds.add(Number(r.id));
                     govCitations.push({
                         type: 'memory',
@@ -2270,11 +2363,17 @@ export async function unifiedRetrieve({
                     });
                 }
             }
-            if (allowedNuggetRows.length > 0) {
-                govSections.push(`\n## Steering Nuggets\n`);
+            if (!budgetExhausted && allowedNuggetRows.length > 0) {
+                const nugHeading = `\n## Steering Nuggets\n`;
+                let nugHeadingAdded = false;
                 for (const n of allowedNuggetRows.slice(0, 20)) {
                     const valSnippet = prunePreSynthesis(String(n.value || ''), { maxChars: 200 }).replace(/\s+/g, ' ').trim();
-                    govSections.push(`- **${n.key}** (${n.kind || 'project'}): ${valSnippet}\n`);
+                    const line = `- **${n.key}** (${n.kind || 'project'}): ${valSnippet}\n`;
+                    const piece = nugHeadingAdded ? line : `${nugHeading}${line}`;
+                    if (!tryAppendGovSection(piece)) {
+                        break;
+                    }
+                    nugHeadingAdded = true;
                     statePackedNuggets.add(String(n.key));
                     govCitations.push({
                         type: 'nugget',
@@ -2290,13 +2389,14 @@ export async function unifiedRetrieve({
             const governedStateSummary = govSections.join('');
             if (mode === 'state') {
                 const boundedGovState = clampTextToTokenBudget(governedStateSummary, safeLimitTokens);
-                const hasApprovedSupport = approvedMemRows.length > 0 || allowedNuggetRows.length > 0;
+                const packedStateIdsList = [...statePackedIds];
+                const hasApprovedSupport = packedStateIdsList.length > 0 || statePackedNuggets.size > 0;
                 return {
                     content: [{ type: "text", text: boundedGovState }],
                     citations: hasApprovedSupport ? govCitations : [],
                     epistemic_status: hasApprovedSupport ? 'SUPPORTED' : 'NO_KNOWN_SUPPORT',
                     conflicts: [],
-                    chronological_order: approvedMemRows.slice(0, 25).map(r => Number(r.id)),
+                    chronological_order: packedStateIdsList,
                     attribute_grounding: {
                         status: hasApprovedSupport ? 'GROUNDED' : 'UNSUPPORTED',
                         attested_anchors: [],
@@ -2322,7 +2422,8 @@ export async function unifiedRetrieve({
             try {
                 const stateRes = await compileProjectState({
                     project: targetProject,
-                    max_tokens: stateMaxTokens
+                    max_tokens: stateMaxTokens,
+                    reserve_chars: mode === 'state' ? 0 : 7
                 });
                 const stateText = stateRes?.content?.[0]?.text || "";
                 if (mode === 'state') {
@@ -2448,11 +2549,65 @@ export async function unifiedRetrieve({
     let isPureDialogueTranscript = false;
     let activeDbRef = null;
     let checkCandidateRowApproval = null;
+    let manifestRevalidateMismatch = null;
     if (targetProject) {
+        let govSnapshotTxStarted = false;
+        let govSnapshotDb = null;
         try {
             const db = preOpenedDb || await getProjectDb(targetProject);
             activeDbRef = db || null;
             if (db) {
+                if (gov.active && !db.isTransaction) {
+                    try {
+                        db.exec('BEGIN');
+                        govSnapshotTxStarted = true;
+                        govSnapshotDb = db;
+                    } catch {}
+                }
+                if (gov.active && gov.expectedManifestHash !== null) {
+                    let revalidatedManifest;
+                    try {
+                        revalidatedManifest = computeKnowledgeScopeManifest(db, {
+                            project: targetProject,
+                            category: normCategory,
+                            mode,
+                            exclude_drifted: gov.excludeDrifted,
+                            require_anchored: gov.requireAnchored,
+                            snapshot_ids: gov.hasSnapshotIds ? gov.snapshotSet : undefined,
+                            snapshot_nugget_keys: gov.hasSnapshotNuggets ? gov.snapshotNuggetSet : undefined,
+                            include_nuggets: gov.allowNuggets,
+                            allow_remote_hydra: gov.allowRemoteHydra,
+                            lock_corpus_index: gov.lockCorpusIndex,
+                            verify_live_file_hashes: gov.verifyLiveFileHashes
+                        });
+                    } catch (revalErr) {
+                        manifestRevalidateMismatch = buildGovernanceBlockResponse(
+                            'MANIFEST_EVALUATION_ERROR',
+                            `Failed to revalidate live Knowledge-Scope Manifest inside read snapshot: ${revalErr.message}`
+                        );
+                    }
+                    if (!manifestRevalidateMismatch) {
+                        const expBuf = Buffer.from(gov.expectedManifestHash, 'hex');
+                        const actBuf = Buffer.from(revalidatedManifest.manifest_hash, 'hex');
+                        const hashesMatch = expBuf.length === actBuf.length && crypto.timingSafeEqual(expBuf, actBuf);
+                        if (!hashesMatch) {
+                            manifestRevalidateMismatch = buildGovernanceBlockResponse(
+                                'MANIFEST_MISMATCH',
+                                `Knowledge-Scope Manifest hash mismatch after async preparation for project \`${targetProject}\` (concurrent mutation detected; human re-approval required).`,
+                                {
+                                    actual_manifest_hash: revalidatedManifest.manifest_hash,
+                                    drifted_ids: revalidatedManifest.drifted_ids,
+                                    missing_snapshot_ids: revalidatedManifest.missing_snapshot_ids
+                                }
+                            );
+                        } else {
+                            verifiedManifestHash = revalidatedManifest.manifest_hash;
+                            verifiedManifestApprovedIds = new Set(revalidatedManifest.approved_ids.map(Number));
+                        }
+                    }
+                }
+            }
+            if (db && !manifestRevalidateMismatch) {
                 const rowCache = new Map();
                 const hasProv = hasProvenanceColumn(db);
                 const provCol = hasProv ? ', provenance' : '';
@@ -2511,7 +2666,13 @@ export async function unifiedRetrieve({
 
                 const sanitizeLineageChain = (chain) => {
                     if (!gov.active || !Array.isArray(chain) || chain.length === 0) return chain;
-                    const kept = chain.filter(step => checkCandidateRowApproval(step));
+                    const kept = chain.filter(step => {
+                        if (String(step?.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') return false;
+                        if (verifiedManifestApprovedIds !== null && !verifiedManifestApprovedIds.has(Number(step?.id))) {
+                            return false;
+                        }
+                        return checkCandidateRowApproval(step);
+                    });
                     return kept.map((step, idx) => ({ ...step, step: idx + 1 }));
                 };
 
@@ -2561,14 +2722,25 @@ export async function unifiedRetrieve({
                             break;
                         }
                         rawReadCount += pageRows.length;
-                        for (const row of pageRows) {
+                        let hitTargetEarly = false;
+                        for (let i = 0; i < pageRows.length; i++) {
+                            const row = pageRows[i];
                             const numId = Number(row.id);
                             if (numId < cursorId) cursorId = numId;
                             if (numId < minVecId) minVecId = numId;
                             rowCache.set(numId, row);
                             if (!checkCandidateRowApproval(row)) continue;
                             candidateMap.set(numId, row);
-                            if (candidateMap.size >= targetCount) break;
+                            if (candidateMap.size >= targetCount) {
+                                if (i + 1 < pageRows.length) {
+                                    hitTargetEarly = true;
+                                }
+                                break;
+                            }
+                        }
+                        if (hitTargetEarly) {
+                            sawMore = true;
+                            break;
                         }
                         if (pageRows.length < pageSize) {
                             sawMore = false;
@@ -2767,7 +2939,7 @@ export async function unifiedRetrieve({
                             sequenceOrderMode,
                             generativeAdvisoryMode,
                             maxPanoramaTokens: activeHarnessCfg ? activeHarnessCfg.maxPanoramaTokens : 240,
-                            readOnly: true
+                            readOnly: Boolean(gov.active)
                         });
                         if (rollupSearchResult.active) {
                             const rescueIds = [];
@@ -2910,9 +3082,9 @@ export async function unifiedRetrieve({
                         const rowStems = new Set(
                             combinedText.split(/[^a-z0-9_]+/).filter(w => w.length >= 2).map(stemToken)
                         );
-                        const userMatch = lowerContent.match(/\buser:\s*([\s\S]*?)(?:\|\s*assistant:|$)/i);
-                        const hasDialogueTurn = Boolean(userMatch);
-                        const userRaw = userMatch ? userMatch[1] : lowerContent;
+                        const parsedDialogue = extractDialogueTurns(lowerContent);
+                        const hasDialogueTurn = parsedDialogue.hasDialogue;
+                        const userRaw = hasDialogueTurn ? parsedDialogue.userText : lowerContent;
                         const userStemsArr = userRaw.split(/[^a-z0-9_]+/).filter(w => w.length >= 2).map(stemToken);
                         const userStems = new Set(userStemsArr);
                         const userStemSeq = userStemsArr.join(' ');
@@ -3439,6 +3611,7 @@ export async function unifiedRetrieve({
                         }
                         const localAvg = neighborCount > 0 ? neighborSum / neighborCount : 0;
                         curr.score = Math.max(
+                            curr.score,
                             curr.rawScore,
                             forwardAnchorMax,
                             0.50 * curr.rawScore + 0.50 * neighborMax,
@@ -3612,7 +3785,21 @@ export async function unifiedRetrieve({
                 // Search steering nuggets (deduplicated by key) only when not restricted to episodic memory or a specific category
                 if (mode !== 'memory' && !normCategory && gov.allowNuggets) {
                     const nugLimit = isWildcard ? 250 : 2000;
-                    const nugRows = db.prepare(`SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at DESC LIMIT ?`).all(nugLimit);
+                    let nugRows = [];
+                    if (gov.hasSnapshotNuggets) {
+                        const reqKeys = [...gov.snapshotNuggetSet];
+                        for (let i = 0; i < reqKeys.length; i += 500) {
+                            const batch = reqKeys.slice(i, i + 500);
+                            const ph = batch.map(() => '?').join(',');
+                            nugRows.push(...db.prepare(
+                                `SELECT key, value, kind, updated_at FROM ide_agent_nuggets WHERE key IN (${ph}) ORDER BY updated_at DESC`
+                            ).all(...batch));
+                        }
+                        nugRows.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+                        nugRows = nugRows.slice(0, nugLimit);
+                    } else {
+                        nugRows = db.prepare(`SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at DESC LIMIT ?`).all(nugLimit);
+                    }
                     const nugMap = new Map();
                     for (const n of nugRows) {
                         if (!nugMap.has(n.key)) nugMap.set(n.key, n);
@@ -3662,6 +3849,17 @@ export async function unifiedRetrieve({
         } catch (e) {
             storageError = e;
             console.warn(`[unified-retrieval] SQLite retrieval warning: ${e.message}`);
+        } finally {
+            if (govSnapshotTxStarted && govSnapshotDb) {
+                try {
+                    govSnapshotDb.exec('COMMIT');
+                } catch {
+                    try { govSnapshotDb.exec('ROLLBACK'); } catch {}
+                }
+            }
+        }
+        if (manifestRevalidateMismatch) {
+            return manifestRevalidateMismatch;
         }
 
         // 3b. Optional HydraDB v2 remote hybrid + knowledge-graph retrieval (road/travel sync mode)
@@ -3741,14 +3939,28 @@ export async function unifiedRetrieve({
                         : typeFallback;
                     if (normCategory && resolvedCategory !== normCategory) continue;
 
-                    const syncUuid = tenantMeta.sync_uuid ?? addlMeta.sync_uuid ?? legacyMeta.sync_uuid ?? null;
-                    if (syncUuid && localKnownSyncUuids.has(String(syncUuid))) continue;
+                    const syncUuidCandidates = [
+                        tenantMeta.sync_uuid,
+                        tenantMeta.syncUuid,
+                        addlMeta.sync_uuid,
+                        addlMeta.syncUuid,
+                        legacyMeta.sync_uuid,
+                        legacyMeta.syncUuid,
+                        chunk?.sync_uuid,
+                        chunk?.syncUuid
+                    ].filter(v => v !== undefined && v !== null && String(v).trim() !== '');
+                    if (syncUuidCandidates.some(u => localKnownSyncUuids.has(String(u)))) continue;
 
-                    const localId = parseHydraLocalId(tenantMeta.local_id)
-                        ?? parseHydraLocalId(legacyMeta.local_id)
-                        ?? parseHydraLocalId(chunk?.source_id)
-                        ?? parseHydraLocalId(chunk?.id);
-                    if (localId !== null && localKnownIds.has(localId)) continue;
+                    const localIdCandidates = [
+                        parseHydraLocalId(tenantMeta.local_id),
+                        parseHydraLocalId(legacyMeta.local_id),
+                        parseHydraLocalId(addlMeta.local_id),
+                        parseHydraLocalId(chunk?.local_id),
+                        parseHydraLocalId(chunk?.source_id),
+                        parseHydraLocalId(chunk?.sourceId),
+                        parseHydraLocalId(chunk?.id)
+                    ].filter(v => v !== null);
+                    if (localIdCandidates.some(lid => localKnownIds.has(lid))) continue;
 
                     const normText = chunkText.toLowerCase();
                     if (existingContents.has(normText)) continue;
@@ -3758,7 +3970,14 @@ export async function unifiedRetrieve({
                     const honestHydraScore = hasValidRemoteScore
                         ? Math.max(0, Math.min(0.95, chunk.score))
                         : 0;
-                    const rawHydraCosine = hasValidRemoteScore ? chunk.score : null;
+                    const explicitCosine = [
+                        chunk?.raw_cosine,
+                        chunk?.cosine_similarity,
+                        chunk?.cosine,
+                        tenantMeta.cosine_similarity,
+                        legacyMeta.cosine_similarity
+                    ].find(v => typeof v === 'number' && Number.isFinite(v) && v >= -1 && v <= 1);
+                    const rawHydraCosine = explicitCosine !== undefined ? explicitCosine : null;
                     items.push({
                         type: 'memory',
                         id: chunk.source_id || chunk.id || `hydra-${idx + 1}`,
@@ -3887,7 +4106,9 @@ export async function unifiedRetrieve({
         hasStrongNuggetSupport = evidenceItems.some(it => it.type === 'nugget' && it.score >= 0.50);
         const packedIdSet = new Set(packedMemoryItems.map(it => normalizeMemoryItemIdKey(it.id)));
         conflicts = !isWildcard
-            ? (packed.conflicts || []).filter(c => c.memory_ids.every(id => packedIdSet.has(normalizeMemoryItemIdKey(id))))
+            ? (activeStateEvidence.length > 0
+                ? detectActiveConflicts(evidenceItems, domainTerms.length > 0 ? domainTerms : queryTerms)
+                : (packed.conflicts || []).filter(c => c.memory_ids.every(id => packedIdSet.has(normalizeMemoryItemIdKey(id)))))
             : [];
         const maxScore = evidenceItems.length > 0
             ? Math.max(...evidenceItems.map(it => it.score))

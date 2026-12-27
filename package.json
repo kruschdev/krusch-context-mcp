@@ -8,7 +8,7 @@
     "krusch-context-mcp": "bin/cli.js"
   },
   "engines": {
-    "node": ">=22.13.0 || >=23.4.0"
+    "node": ">=22.13.0 <23 || >=23.4.0"
   },
   "publishConfig": {
     "access": "public"
@@ -34,7 +34,7 @@
     "start": "node bin/cli.js",
     "init": "node bin/cli.js init",
     "health": "node bin/cli.js health",
-    "test": "MOCK_EMBEDDINGS=1 node --test --test-timeout=20000 tests/*.test.js",
+    "test": "node --input-type=module -e \"import { spawnSync } from 'node:child_process'; import fs from 'node:fs'; const files = fs.readdirSync('tests').filter(f => f.endsWith('.test.js')).map(f => 'tests/' + f).sort(); const r = spawnSync(process.execPath, ['--test', '--test-timeout=20000', ...files], { stdio: 'inherit', env: { ...process.env, MOCK_EMBEDDINGS: '1' } }); process.exit(r.status ?? 1);\"",
     "docs:generate": "node scripts/generate_docs.js",
     "docs:social-card": "node scripts/generate_social_preview.js",
     "docs:promo-video": "node scripts/generate_promo_video.js",

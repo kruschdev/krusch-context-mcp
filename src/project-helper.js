@@ -75,12 +75,12 @@ function readGitObjectFormat(gitDir) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
       if (trimmed.startsWith('[')) {
-        inExtensions = /^\[extensions\]$/i.test(trimmed);
+        inExtensions = /^\[extensions\]\s*(?:[#;].*)?$/i.test(trimmed);
         continue;
       }
       if (inExtensions) {
-        const match = trimmed.match(/^objectformat\s*=\s*(\S+)/i);
-        if (match) return match[1].toLowerCase();
+        const match = trimmed.match(/^objectformat\s*=\s*(?:"([^"]*)"|([^\s#;]+))(?:\s*(?:[#;].*)?)?$/i);
+        if (match) return (match[1] ?? match[2]).trim().toLowerCase();
       }
     }
   } catch (_) {}
@@ -167,13 +167,18 @@ export function getWorktreeStatus(cwd = process.cwd()) {
     if (version !== 2 && version !== 3) {
       return { isDirty: null, modifiedCount: 0, message: null, unknown: true };
     }
+    const TRAILER_BYTES = 20; // Mandatory SHA-1 index checksum trailer for v2/v3
+    if (buf.length < 12 + TRAILER_BYTES) {
+      return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
+    }
+    const contentEnd = buf.length - TRAILER_BYTES;
     const entryCount = buf.readUInt32BE(8);
     let offset = 12;
     let count = 0;
 
     let i = 0;
     for (; i < entryCount; i++) {
-      if (offset + 62 > buf.length) {
+      if (offset + 62 > contentEnd) {
         return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
       }
       const entryStart = offset;
@@ -184,14 +189,21 @@ export function getWorktreeStatus(cwd = process.cwd()) {
       const flags = buf.readUInt16BE(offset + 60);
       const extended = version === 3 && (flags & 0x4000) !== 0;
       const nameStart = offset + (extended ? 64 : 62);
-      if (nameStart >= buf.length) {
+      if (nameStart >= contentEnd) {
         return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
       }
+      const extFlags = extended ? buf.readUInt16BE(offset + 62) : 0;
+      const isSkipWorktree = (extFlags & 0x4000) !== 0;
       let nameEnd = nameStart;
-      while (nameEnd < buf.length && buf[nameEnd] !== 0) {
+      while (nameEnd < contentEnd && buf[nameEnd] !== 0) {
         nameEnd++;
       }
-      if (nameEnd >= buf.length) {
+      if (nameEnd >= contentEnd) {
+        return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
+      }
+      const entryLen = (nameEnd - entryStart + 8) & ~7;
+      const nextOffset = entryStart + entryLen;
+      if (nextOffset > contentEnd) {
         return { isDirty: null, modifiedCount: 0, message: null, unavailable: true };
       }
       const fileType = mode & 0o170000;
@@ -215,12 +227,13 @@ export function getWorktreeStatus(cwd = process.cwd()) {
               count++;
             }
           }
-        } catch (_) {
-          count++;
+        } catch (err) {
+          if (!isSkipWorktree || err?.code !== 'ENOENT') {
+            count++;
+          }
         }
       }
-      const entryLen = (nameEnd - entryStart + 8) & ~7;
-      offset = entryStart + entryLen;
+      offset = nextOffset;
     }
 
     if (count === 0) {

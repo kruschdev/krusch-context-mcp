@@ -1,6 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { PriorityQueue, validateOllamaConfig, clampTimeoutMs, isOpenRouterUrl, sanitizeUrlForLog } from '../src/llm-queue.js';
+import {
+    PriorityQueue,
+    validateOllamaConfig,
+    clampTimeoutMs,
+    isOpenRouterUrl,
+    sanitizeUrlForLog,
+    hasUrlCredentials,
+    readBoundedResponseJson
+} from '../src/llm-queue.js';
 import { withAnchoredCacheLock } from '../src/memory-engine.js';
 
 describe('llm-queue endpoint configuration validation (SEC-01)', () => {
@@ -81,17 +89,25 @@ describe('llm-queue Wave 1A hardening (MG-03, MG-04, MG-05, MG-28, MG-29)', () =
     });
 
     it('handles null/undefined taskFn rejections without hanging enqueue() (S3B-22)', async () => {
-        const q = new PriorityQueue(2, {
-            env: { OLLAMA_URL: 'http://node-a:11434' }
+        const qNull = new PriorityQueue(2, {
+            env: { OLLAMA_URL: 'http://node-null:11434' }
         });
+        let nullRan = false;
         await assert.rejects(
-            () => q.enqueue(async () => { throw null; }),
-            /All fleet nodes failed/
+            () => qNull.enqueue(async () => { nullRan = true; throw null; }),
+            /All fleet nodes failed\. Last error: null/
         );
+        assert.equal(nullRan, true, 'null rejection callback must execute');
+
+        const qUndef = new PriorityQueue(2, {
+            env: { OLLAMA_URL: 'http://node-undef:11434' }
+        });
+        let undefRan = false;
         await assert.rejects(
-            () => q.enqueue(async () => { throw undefined; }),
-            /All fleet nodes failed/
+            () => qUndef.enqueue(async () => { undefRan = true; throw undefined; }),
+            /All fleet nodes failed\. Last error: undefined/
         );
+        assert.equal(undefRan, true, 'undefined rejection callback must execute');
     });
 
     it('never retries the same failed endpoint within one task and tries every untried node (S3B-16)', async () => {
@@ -127,6 +143,7 @@ describe('llm-queue Wave 1A hardening (MG-03, MG-04, MG-05, MG-28, MG-29)', () =
             ),
             /Status 404/
         );
+        assert.equal(q.getNextEndpoint(null, { capability: 'tag' }), 'http://node-embed:11434');
         assert.equal(q.getNextEndpoint(), 'http://node-embed:11434');
         assert.equal(q.health()[0].healthy, true);
 
@@ -183,6 +200,97 @@ describe('llm-queue Wave 1A hardening (MG-03, MG-04, MG-05, MG-28, MG-29)', () =
         assert.equal(
             sanitizeUrlForLog('http://user:secret@host:11434/api/embed?token=xyz#frag'),
             'http://host:11434/api/embed'
+        );
+    });
+
+    it('D1 regressions: credentials guard, async predicate, stats pruning, empty normalization, BOM & bounded JSON', async () => {
+        // 1. Credential-bearing URL rejected before taskFn runs and URLs sanitized in errors
+        assert.equal(hasUrlCredentials('https://demo:example@host.invalid/path'), true);
+        const qCred = new PriorityQueue(1, { env: { OLLAMA_URL: 'https://demo:example@host.invalid/path?token=placeholder' } });
+        let ranCred = false;
+        await assert.rejects(
+            () => qCred.enqueue(async () => { ranCred = true; }),
+            (err) => !err.message.includes('example') && !err.message.includes('placeholder') && /embedded credentials/i.test(err.message)
+        );
+        assert.equal(ranCred, false);
+
+        const qSan = new PriorityQueue(1, { env: { OLLAMA_URL: 'http://clean-node:11434' } });
+        await assert.rejects(
+            () => qSan.enqueue(async () => { throw new Error('fetch failed for https://demo:secret@host.invalid/x?token=abc'); }),
+            (err) => !err.message.includes('secret') && !err.message.includes('token=abc')
+        );
+
+        // 2. Async shouldTripCircuitBreaker awaited properly & rejections handled
+        const qPred = new PriorityQueue(1, { env: { OLLAMA_URL: 'http://pred-node:11434' } });
+        await assert.rejects(
+            () => qPred.enqueue(
+                async () => { throw new Error('soft error'); },
+                2,
+                { shouldTripCircuitBreaker: async () => false }
+            ),
+            /soft error/
+        );
+        assert.equal(qPred.getNextEndpoint(), 'http://pred-node:11434');
+
+        // Rejecting predicate must fail closed without unhandledRejection
+        await assert.rejects(
+            () => qPred.enqueue(
+                async () => { throw new Error('boom'); },
+                2,
+                { shouldTripCircuitBreaker: async () => { throw new Error('predicate failed'); } }
+            ),
+            /boom/
+        );
+        assert.equal(qPred.getNextEndpoint(), null);
+
+        // 3. Retired endpoint & capability stats pruned during syncEndpointsFromEnv
+        const savedEnv = {
+            OLLAMA_URL: process.env.OLLAMA_URL,
+            OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL,
+            OLLAMA_FLEET_URLS: process.env.OLLAMA_FLEET_URLS,
+            OLLAMA_NODES: process.env.OLLAMA_NODES
+        };
+        try {
+            delete process.env.OLLAMA_BASE_URL;
+            delete process.env.OLLAMA_FLEET_URLS;
+            delete process.env.OLLAMA_NODES;
+            process.env.OLLAMA_URL = 'http://rot-1:11434';
+            const qRot = new PriorityQueue(1);
+            qRot.recordFailure('http://rot-1:11434', 'tag');
+            for (let i = 2; i <= 5; i++) {
+                process.env.OLLAMA_URL = `http://rot-${i}:11434`;
+                qRot.health();
+            }
+            assert.deepEqual([...qRot.stats.keys()], ['http://rot-5:11434']);
+
+            // IPv6 literal capability key retained while active
+            process.env.OLLAMA_URL = 'http://[::1]:11434';
+            qRot.syncEndpointsFromEnv();
+            qRot.recordSuccess('http://[::1]:11434', 'tag');
+            qRot.syncEndpointsFromEnv();
+            assert.equal(qRot.stats.has('http://[::1]:11434::tag'), true);
+        } finally {
+            for (const [k, v] of Object.entries(savedEnv)) {
+                if (v === undefined) delete process.env[k];
+                else process.env[k] = v;
+            }
+        }
+
+        // 4. Normalization runs before empty check
+        assert.throws(() => validateOllamaConfig({ OLLAMA_URL: '///' }), /Missing Ollama endpoint configuration/);
+
+        // 5. UTF-8 BOM decoded cleanly
+        const bomObj = await readBoundedResponseJson(new Response('\uFEFF{"a":1}'));
+        assert.deepEqual(bomObj, { a: 1 });
+
+        // 6. Bounded .text() preferred and JSON-only fallback constrained
+        await assert.rejects(
+            () => readBoundedResponseJson({ text: async () => '12345', json: async () => 12345 }, 2),
+            /byte limit/
+        );
+        await assert.rejects(
+            () => readBoundedResponseJson({ json: async () => 12345 }, 2),
+            /byte limit/
         );
     });
 });

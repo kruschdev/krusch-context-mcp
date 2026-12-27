@@ -11,7 +11,8 @@ import {
     META_QUERY_WORDS,
     TECH_TWO_CHAR_TOKENS,
     STATE_TRANSITION_REGEX,
-    stemToken
+    stemToken,
+    extractDialogueTurns
 } from './retrieval-lexical.js';
 import { sliceUtf16Safe, parseSessionId } from './text-utils.js';
 
@@ -133,7 +134,9 @@ const METRIC_EXTRACT_REGEX = new RegExp(
     `((?:[$€£]\\s*)?)((?<![a-z0-9_])-)?(?<![a-z0-9_])(\\d+(?:\\.\\d+)?)(${METRIC_UNIT_PATTERN})?(?=$|[^a-z0-9_])`,
     'gi'
 );
-const STANDALONE_YEAR_REGEX = /(?:([$€£])|(\b(?:limit|max|min|port|cap|budget|quota|size|count|cost|price|tokens?|bytes?|timeout|offset|target|threshold|window)\s+(?:(?:of|is|to|at|=)\s+)?))?((?<![\w.])(?:19|20)\d{2}\b)/gi;
+const STANDALONE_YEAR_REGEX = /(?:([$€£])\s*|(\b(?:limit|max|min|port|cap|budget|quota|size|count|cost|price|tokens?|bytes?|timeout|offset|target|threshold|window)\s+(?:(?:of|is|to|at|=)\s+)?))?((?<![\w.])(?:19|20)\d{2}\b)/gi;
+const METRIC_LABEL_LINK_WORDS = new Set(['is', 'was', 'are', 'were', 'be', 'been', 'being', 'to', 'at', 'of', 'by', 'as', 'in', 'on', 'for', 'from', 'now', 'equals', 'equal']);
+const METRIC_CONTEXT_SCAN_WINDOW = 48;
 
 function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
     const cleaned = String(text || '')
@@ -146,11 +149,13 @@ function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
     const entries = [];
     METRIC_EXTRACT_REGEX.lastIndex = 0;
     for (const m of cleaned.matchAll(METRIC_EXTRACT_REGEX)) {
-        const before = cleaned.slice(0, m.index);
-        const after = cleaned.slice(m.index + m[0].length);
-        const prevMatch = before.match(/([a-z0-9_]+)\s+$/);
+        const beforeStart = Math.max(0, m.index - METRIC_CONTEXT_SCAN_WINDOW);
+        const afterEnd = Math.min(cleaned.length, m.index + m[0].length + METRIC_CONTEXT_SCAN_WINDOW);
+        const before = cleaned.slice(beforeStart, m.index);
+        const after = cleaned.slice(m.index + m[0].length, afterEnd);
+        const prevTokens = before.match(/[a-z0-9_]+/g) || [];
+        const prevWord = prevTokens.length > 0 ? prevTokens[prevTokens.length - 1] : '';
         const nextMatch = after.match(/^\s+([a-z0-9_]+)/);
-        const prevWord = prevMatch ? prevMatch[1] : '';
         const currencySym = (m[1] || '').trim();
         const sign = m[2] || '';
         const numStr = m[3];
@@ -162,18 +167,101 @@ function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
         }
         const nextWord = nextMatch ? nextMatch[1] : '';
         if (!unit && (ordinalWords.has(prevWord) || ordinalWords.has(nextWord))) continue;
-        const ctxTokens = [prevWord, nextWord]
-            .filter(w => w.length >= 3 && !STOP_WORDS.has(w) && !GENERIC_INFRA_WORDS.has(w) && !ordinalWords.has(w));
-        const context = new Set(stemContext ? ctxTokens.map(stemToken) : ctxTokens);
+
+        let effectivePrevWord = prevWord;
+        if ((!effectivePrevWord || METRIC_LABEL_LINK_WORDS.has(effectivePrevWord) || STOP_WORDS.has(effectivePrevWord)) && prevTokens.length >= 2) {
+            // Walk back at most 2 preceding tokens across copula/preposition connectors (e.g. "budget is 2024")
+            for (let back = prevTokens.length - 2; back >= Math.max(0, prevTokens.length - 3); back--) {
+                const candidate = prevTokens[back];
+                if (
+                    candidate.length >= 3 &&
+                    !METRIC_LABEL_LINK_WORDS.has(candidate) &&
+                    !STOP_WORDS.has(candidate) &&
+                    !ordinalWords.has(candidate) &&
+                    !/^\d+$/.test(candidate)
+                ) {
+                    effectivePrevWord = candidate;
+                    break;
+                }
+            }
+        }
+
+        const eligiblePrev = (
+            effectivePrevWord &&
+            effectivePrevWord.length >= 3 &&
+            !STOP_WORDS.has(effectivePrevWord) &&
+            !GENERIC_INFRA_WORDS.has(effectivePrevWord) &&
+            !METRIC_LABEL_LINK_WORDS.has(effectivePrevWord) &&
+            !ordinalWords.has(effectivePrevWord)
+        )
+            ? (stemContext ? stemToken(effectivePrevWord) : effectivePrevWord)
+            : '';
+        const eligibleNext = (
+            nextWord &&
+            nextWord.length >= 3 &&
+            !STOP_WORDS.has(nextWord) &&
+            !GENERIC_INFRA_WORDS.has(nextWord) &&
+            !METRIC_LABEL_LINK_WORDS.has(nextWord) &&
+            !ordinalWords.has(nextWord)
+        )
+            ? (stemContext ? stemToken(nextWord) : nextWord)
+            : '';
+        const ctxTokens = [eligiblePrev, eligibleNext].filter(Boolean);
+        const context = new Set(ctxTokens);
         if (!unit && context.size === 0) continue;
         entries.push({
             raw: `${normNum}${unit}`,
             unit,
+            prevLabel: eligiblePrev,
+            nextLabel: eligibleNext,
             context,
             ctx: context
         });
     }
     return entries;
+}
+
+function metricEntriesMatchUnchanged(ma, mb) {
+    if (ma.raw !== mb.raw || ma.unit !== mb.unit) return false;
+    if (ma.prevLabel && mb.prevLabel) {
+        return ma.prevLabel === mb.prevLabel;
+    }
+    if (ma.prevLabel || mb.prevLabel) {
+        return false;
+    }
+    if (ma.nextLabel && mb.nextLabel) {
+        return ma.nextLabel === mb.nextLabel;
+    }
+    const ctxA = ma.context;
+    const ctxB = mb.context;
+    if (ctxA.size === 0 && ctxB.size === 0) return true;
+    return false;
+}
+
+function subtractUnchangedMetrics(metricsA, metricsB) {
+    const matchedB = new Set();
+    const onlyInA = [];
+    for (let i = 0; i < metricsA.length; i++) {
+        const ma = metricsA[i];
+        let foundIdx = -1;
+        for (let j = 0; j < metricsB.length; j++) {
+            if (matchedB.has(j)) continue;
+            if (metricEntriesMatchUnchanged(ma, metricsB[j])) {
+                foundIdx = j;
+                break;
+            }
+        }
+        if (foundIdx >= 0) {
+            matchedB.add(foundIdx);
+        } else {
+            onlyInA.push(ma);
+        }
+    }
+    const onlyInB = [];
+    for (let j = 0; j < metricsB.length; j++) {
+        if (!matchedB.has(j)) onlyInB.push(metricsB[j]);
+    }
+    return { onlyInA, onlyInB };
 }
 
 /**
@@ -217,9 +305,10 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
     const negGlobalRegex = new RegExp(STRONG_EXPERIENCE_NEG_REGEX.source, 'gi');
     const prepared = memoryItems.map(item => {
         const content = item.content || '';
-        const isDialogue = USER_DIALOGUE_SEGMENT_REGEX.test(content);
-        const isLongDialogueItem = isDialogue && content.length > 260;
-        const userSegment = isDialogue ? extractUserSegmentOnly(content) : content;
+        const parsedDialogue = extractDialogueTurns(content);
+        const isDialogue = parsedDialogue.hasDialogue;
+        const userSegment = isDialogue ? parsedDialogue.userText : content;
+        const isLongDialogueItem = isDialogue && userSegment.length > 260;
         const negStrong = STRONG_EXPERIENCE_NEG_REGEX.test(userSegment);
         let negTokens = null;
         if (isLongDialogueItem && negStrong) {
@@ -295,10 +384,7 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
 
             let numericConflict = false;
             if (!isLongDialogue && a.nums.length > 0 && b.nums.length > 0) {
-                const rawSetA = new Set(a.nums.map(n => n.raw));
-                const rawSetB = new Set(b.nums.map(n => n.raw));
-                const onlyInA = a.nums.filter(na => !rawSetB.has(na.raw));
-                const onlyInB = b.nums.filter(nb => !rawSetA.has(nb.raw));
+                const { onlyInA, onlyInB } = subtractUnchangedMetrics(a.nums, b.nums);
                 if (onlyInA.length > 0 && onlyInB.length > 0) {
                     const comparableMetric = onlyInA.some(na =>
                         onlyInB.some(nb =>
@@ -355,6 +441,14 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
         }
     }
 
+    const allConflictedIdSet = new Set();
+    for (const sc of shortConflicts) {
+        for (const cid of sc.entry.memory_ids) allConflictedIdSet.add(cid);
+    }
+    for (const lc of bestLongConflictByNegId.values()) {
+        for (const cid of lc.entry.memory_ids) allConflictedIdSet.add(cid);
+    }
+
     if (shortConflicts.length > 0) {
         const cappedShort = shortConflicts
             .sort((x, y) => (y._strength - x._strength) || (y.entry.newer_id - x.entry.newer_id))
@@ -370,6 +464,11 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
             .map(x => x.entry);
         conflicts.push(...dedupedLong);
     }
+
+    Object.defineProperty(conflicts, 'allConflictedIds', {
+        value: [...allConflictedIdSet],
+        enumerable: false
+    });
 
     return conflicts;
 }
@@ -407,7 +506,7 @@ export function computeUnattestedQueryTerms(distinctiveTerms = [], packedItems =
     const packedUserStems = new Set();
     for (const r of packedItems) {
         if (!r || (r.type !== undefined && r.type !== 'memory')) continue;
-        if (r._userStems instanceof Set && r._userStems.size > 0) {
+        if (r._userStems instanceof Set && (r._userStems.size > 0 || r._hasDialogueTurn === true)) {
             for (const s of r._userStems) packedUserStems.add(s);
         } else {
             addTokenizedStems(extractUserSegmentOnly(r.content || ''), packedUserStems);
@@ -496,9 +595,8 @@ export function detectTemporalUpdates(activeItems = [], domainTerms = []) {
 
     const extractUserClause = (content) => {
         const str = String(content || '');
-        const userOnly = USER_DIALOGUE_SEGMENT_REGEX.test(str)
-            ? extractUserSegmentOnly(str)
-            : str;
+        const parsed = extractDialogueTurns(str);
+        const userOnly = parsed.hasDialogue ? parsed.userText : str;
         return stripTurnHeader(userOnly);
     };
 
@@ -551,10 +649,7 @@ export function detectTemporalUpdates(activeItems = [], domainTerms = []) {
 
             let comparableMetricShift = false;
             if (older.metrics.length > 0 && newer.metrics.length > 0) {
-                const rawOlder = new Set(older.metrics.map(x => x.raw));
-                const rawNewer = new Set(newer.metrics.map(x => x.raw));
-                const onlyInOlder = older.metrics.filter(ma => !rawNewer.has(ma.raw));
-                const onlyInNewer = newer.metrics.filter(mb => !rawOlder.has(mb.raw));
+                const { onlyInA: onlyInOlder, onlyInB: onlyInNewer } = subtractUnchangedMetrics(older.metrics, newer.metrics);
                 if (onlyInOlder.length > 0 && onlyInNewer.length > 0) {
                     comparableMetricShift = onlyInOlder.some(ma =>
                         onlyInNewer.some(mb =>
@@ -599,17 +694,14 @@ export function detectTemporalUpdates(activeItems = [], domainTerms = []) {
         .map(x => x.entry);
 }
 
-const USER_DIALOGUE_SEGMENT_REGEX = /\buser:\s*([\s\S]*?)(?:\|\s*assistant\b:?|\r?\n\s*assistant\s*:|$)/i;
-const USER_DIALOGUE_GLOBAL_REGEX = /\buser:\s*([\s\S]*?)(?:\|\s*assistant\b:?|\r?\n\s*assistant\s*:|(?=\[[^\]]*\bsession\b)|$)/gi;
-
 function extractUserSegmentOnly(raw = '') {
     const str = String(raw || '');
     if (!str) return '';
-    const segments = [];
-    for (const m of str.matchAll(USER_DIALOGUE_GLOBAL_REGEX)) {
-        if (m[1]) segments.push(m[1].trim());
+    const parsed = extractDialogueTurns(str);
+    if (parsed.hasDialogue) {
+        return parsed.userText;
     }
-    return segments.length > 0 ? segments.join(' ') : str;
+    return str;
 }
 
 function addTokenizedStems(text = '', targetSet = new Set()) {
@@ -624,8 +716,15 @@ function addTokenizedStems(text = '', targetSet = new Set()) {
 
 function parseCandidateSessionId(row) {
     if (!row || typeof row !== 'object') return null;
-    const fromContent = parseSessionId(row.content || '', row._sessionId);
-    if (fromContent !== null) return fromContent;
+    const safeMetaSession = (
+        typeof row._sessionId === 'number' &&
+        Number.isSafeInteger(row._sessionId) &&
+        row._sessionId >= 0
+    )
+        ? row._sessionId
+        : (typeof row._sessionId === 'string' && /^\d+$/.test(row._sessionId.trim()) ? row._sessionId : null);
+    const fromContent = parseSessionId(row.content || '', safeMetaSession);
+    if (fromContent !== null && Number.isSafeInteger(fromContent) && fromContent >= 0) return fromContent;
     const rawTags = row.tags ? String(row.tags) : '';
     if (rawTags) {
         const tagMatch = rawTags.match(/\bsession[\s_:-]*(\d+)\b/i);
@@ -743,13 +842,12 @@ export function evaluateAttributeGrounding(
                 : '');
 
         const rawContent = String(r.content || '');
-        const hasDialogue = USER_DIALOGUE_SEGMENT_REGEX.test(rawContent);
-        const baseText = hasDialogue
-            ? extractUserSegmentOnly(rawContent)
-            : rawContent;
+        const parsedDialogue = extractDialogueTurns(rawContent);
+        const hasDialogue = parsedDialogue.hasDialogue;
+        const baseText = hasDialogue ? parsedDialogue.userText : rawContent;
 
         let out;
-        if (r._userStems instanceof Set && r._userStems.size > 0) {
+        if (r._userStems instanceof Set && (r._userStems.size > 0 || r._hasDialogueTurn === true)) {
             out = new Set(r._userStems);
             if (lineageUserLower) addTokenizedStems(lineageUserLower, out);
         } else {
@@ -774,7 +872,7 @@ export function evaluateAttributeGrounding(
                 const assistantOnlyStems = new Set();
                 if (hasDialogue) {
                     const userOnlyStems = addTokenizedStems(baseText.toLowerCase(), new Set());
-                    const assistantText = rawContent.replace(USER_DIALOGUE_GLOBAL_REGEX, ' ').toLowerCase();
+                    const assistantText = parsedDialogue.assistantText.toLowerCase();
                     for (const st of addTokenizedStems(assistantText, new Set())) {
                         if (!userOnlyStems.has(st)) assistantOnlyStems.add(st);
                     }
@@ -953,11 +1051,14 @@ export function evaluateAttributeGrounding(
     const unattested_user_terms = unattestedEntries.map(e => e.term);
     const uniqueUnattestedStemCount = new Set(unattestedEntries.map(e => e.stem)).size;
 
-    const sharesWindow = (stemA, stemB) => {
-        if (stemA === stemB) return true;
+    const sharesWindow = (stemsA, stemsB) => {
+        const arrA = Array.isArray(stemsA) ? stemsA : [stemsA];
+        const arrB = Array.isArray(stemsB) ? stemsB : [stemsB];
+        if (arrA.length === 0 || arrB.length === 0) return false;
+        if (arrA.length === arrB.length && arrA.every((s, idx) => s === arrB[idx])) return true;
         for (let k = 0; k < corpusN; k++) {
             const wk = windows[k];
-            if (wk && wk.has(stemA) && wk.has(stemB)) return true;
+            if (wk && arrA.every(s => wk.has(s)) && arrB.every(s => wk.has(s))) return true;
         }
         return false;
     };
@@ -973,35 +1074,33 @@ export function evaluateAttributeGrounding(
         let primaryFirst = anchorPool[0];
         if ((firstPackedIdxByStem.get(primaryFirst.stem) ?? Infinity) > 0) {
             const topPackedAnchor = anchorPool.find(e => firstPackedIdxByStem.get(e.stem) === 0);
-            if (topPackedAnchor && !sharesWindow(primaryFirst.stem, topPackedAnchor.stem)) {
+            if (topPackedAnchor && !sharesWindow(primaryFirst.stems, topPackedAnchor.stems)) {
                 primaryFirst = topPackedAnchor;
             }
         }
 
+        const primaryAnchorGroups = [primaryFirst.stems];
         const primaryAnchorStems = new Set(primaryFirst.stems);
         if (queryStemSet.size >= 3 && anchorPool.length >= 2) {
             const secondCandidate = anchorPool.find(
-                e => e.stem !== primaryFirst.stem &&
+                e => e.term !== primaryFirst.term &&
                      (nonUbiquitous.length === 0 || e.dfUser <= ubiquitousCeiling) &&
-                     sharesWindow(primaryFirst.stem, e.stem)
+                     sharesWindow(primaryFirst.stems, e.stems)
             );
             if (secondCandidate) {
+                primaryAnchorGroups.push(secondCandidate.stems);
                 for (const s of secondCandidate.stems) primaryAnchorStems.add(s);
             }
         }
 
-        // Compute maxJointCoverage strictly over windows containing >= 1 primaryAnchorStems (S5-08)
+        const windowMatchesPrimaryAnchor = (wk) =>
+            primaryAnchorGroups.some(group => group.every(anchorStem => wk.has(anchorStem)));
+
+        // Compute maxJointCoverage strictly over windows containing every component of >= 1 primaryAnchorGroup
         for (let k = 0; k < corpusN; k++) {
             const wk = windows[k];
             if (!wk || wk.size === 0) continue;
-            let hasPrimaryAnchor = false;
-            for (const anchorStem of primaryAnchorStems) {
-                if (wk.has(anchorStem)) {
-                    hasPrimaryAnchor = true;
-                    break;
-                }
-            }
-            if (!hasPrimaryAnchor) continue;
+            if (!windowMatchesPrimaryAnchor(wk)) continue;
             const cov = wk.size / queryStemSet.size;
             if (cov > maxJointCoverage) maxJointCoverage = cov;
         }
@@ -1014,13 +1113,10 @@ export function evaluateAttributeGrounding(
             for (let k = 0; k < corpusN; k++) {
                 const wk = windows[k];
                 if (!wk || !entry.stems.every(s => wk.has(s))) continue;
-                for (const anchorStem of primaryAnchorStems) {
-                    if (wk.has(anchorStem)) {
-                        linked = true;
-                        break;
-                    }
+                if (windowMatchesPrimaryAnchor(wk)) {
+                    linked = true;
+                    break;
                 }
-                if (linked) break;
             }
             if (!linked) {
                 unlinked_attribute_terms.push(entry.term);

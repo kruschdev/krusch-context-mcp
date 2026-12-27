@@ -222,7 +222,7 @@ test('Wave 1B regressions: SQLite corruption guard, transactions, codecs, FTS, S
         }
     });
 
-    await t.test('MG-01/MG-48: withTransaction uses nested savepoints and rejects thenable callbacks', () => {
+    await t.test('MG-01/MG-48: withTransaction uses nested savepoints, external tx savepoints, and rejects async/thenables before invoking', async () => {
         const db = new DatabaseSync(':memory:');
         try {
             db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);');
@@ -238,17 +238,49 @@ test('Wave 1B regressions: SQLite corruption guard, transactions, codecs, FTS, S
                     db.prepare('INSERT INTO items (name) VALUES (?)').run('inner-keep');
                 });
             });
-            const rows = db.prepare('SELECT name FROM items ORDER BY id ASC').all().map((r) => r.name);
-            assert.deepStrictEqual(rows, ['outer-keep', 'inner-keep']);
 
+            // External caller-started BEGIN transaction uses savepoint
+            db.exec('BEGIN');
+            db.prepare('INSERT INTO items (name) VALUES (?)').run('ext-keep');
+            assert.throws(() => {
+                withTransaction(db, () => {
+                    db.prepare('INSERT INTO items (name) VALUES (?)').run('ext-sp-rollback');
+                    throw new Error('ext sp boom');
+                });
+            }, /ext sp boom/);
+            db.exec('COMMIT');
+
+            // Async function callback must be rejected BEFORE invocation (no post-rollback write)
+            let asyncInvoked = false;
             assert.throws(() => {
                 withTransaction(db, async () => {
-                    db.prepare('INSERT INTO items (name) VALUES (?)').run('async-rollback');
+                    asyncInvoked = true;
+                    await Promise.resolve();
+                    db.prepare('INSERT INTO items (name) VALUES (?)').run('async-post-rollback');
                     return 'should-reject';
                 });
             }, TypeError);
-            const afterAsync = db.prepare('SELECT name FROM items ORDER BY id ASC').all().map((r) => r.name);
-            assert.deepStrictEqual(afterAsync, ['outer-keep', 'inner-keep']);
+            assert.strictEqual(asyncInvoked, false, 'Async callback must not be invoked');
+
+            // Custom thenable must NOT have its .then handler assimilated/executed
+            let thenInvoked = false;
+            assert.throws(() => {
+                withTransaction(db, () => ({
+                    then(resolve) {
+                        thenInvoked = true;
+                        db.prepare('INSERT INTO items (name) VALUES (?)').run('thenable-write');
+                        resolve('nope');
+                    }
+                }));
+            }, TypeError);
+            assert.strictEqual(thenInvoked, false, 'Custom thenable must never be executed');
+
+            // Drain event loop to ensure no deferred async write leaked
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+
+            const rows = db.prepare('SELECT name FROM items ORDER BY id ASC').all().map((r) => r.name);
+            assert.deepStrictEqual(rows, ['outer-keep', 'inner-keep', 'ext-keep']);
         } finally {
             db.close();
         }
@@ -367,98 +399,57 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
         { indexname: 'idx_agent_nuggets_project_key', indexdef: 'CREATE UNIQUE INDEX idx_agent_nuggets_project_key ON ide_agent_nuggets (COALESCE(project, \'\'), key)' }
     ];
 
-    await t.test('MG-14/MG-15: pullProjectMemory returns null for unmapped PG refs, parses TEXT[] tags, resets hydra_synced, and reconciles deleted nuggets', async () => {
+    await t.test('MG-14/MG-15: pullProjectMemory paginates with numeric IDs & microsecond cursors, parses tags, reconciles lineage/nuggets & preserves counters on nugget error', async () => {
         closeAllDatabases();
         const db = new DatabaseSync(':memory:');
         try {
             ensureCanonicalSqliteSchema(db);
             // Seed a local row whose id=999 would collide if resolveLocalRef returned raw PG id 999
-            db.prepare(`INSERT INTO ide_agent_memory (id, category, content, status, pg_id, pg_synced, hydra_synced) VALUES (999, 'decision', 'unrelated local row', 'ACTIVE', '10', 1, 1)`).run();
+            db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, pg_id, pg_synced, hydra_synced) VALUES (999, 'test_pull_proj', 'decision', 'unrelated local row', 'ACTIVE', '100', 1, 1)`).run();
             // Seed a stale dead local row with same content as remote ACTIVE row (must NOT block pull)
-            db.prepare(`INSERT INTO ide_agent_memory (category, content, status, pg_id, pg_synced) VALUES ('lesson', 'shared lesson text', 'INVALIDATED', '11', 1)`).run();
+            db.prepare(`INSERT INTO ide_agent_memory (project, category, content, status, pg_id, pg_synced) VALUES ('test_pull_proj', 'lesson', 'shared lesson text', 'INVALIDATED', '11', 1)`).run();
             // Seed an existing clean synced row that PG updates with SQL NULL reason
-            db.prepare(`INSERT INTO ide_agent_memory (category, content, status, invalidated_reason, pg_id, pg_synced, hydra_synced) VALUES ('decision', 'old text', 'ACTIVE', 'old reason', '12', 1, 1)`).run();
+            db.prepare(`INSERT INTO ide_agent_memory (project, category, content, status, invalidated_reason, pg_id, pg_synced, hydra_synced) VALUES ('test_pull_proj', 'decision', 'old text', 'ACTIVE', 'old reason', '12', 1, 1)`).run();
             // Seed an unsynced local copy that should reconcile pg_id instead of duplicating
-            db.prepare(`INSERT INTO ide_agent_memory (category, content, status, pg_id, pg_synced) VALUES ('bug', 'local unsynced bug', 'ACTIVE', NULL, 0)`).run();
+            db.prepare(`INSERT INTO ide_agent_memory (project, category, content, status, pg_id, pg_synced) VALUES ('test_pull_proj', 'bug', 'local unsynced bug', 'ACTIVE', NULL, 0)`).run();
             // Seed a clean synced project nugget that is ABSENT from remote PG (should be deleted) + a dirty nugget (must stay)
             db.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, pg_synced) VALUES ('stale_remote_deleted', 'test_pull_proj', 'old', 'project', 1)`).run();
             db.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, pg_synced) VALUES ('local_dirty', 'test_pull_proj', 'keep', 'project', 0)`).run();
 
-            const mockPool = {
+            const tiedMicroTs = '2026-01-01 00:00:00.123456+00';
+            const remoteRows = [
+                { id: '1', category: 'lesson', content: 'tied row 1', tags: null, embedding: null, status: 'ACTIVE', supersedes_id: null, superseded_by: null, invalidated_reason: null, provenance: null, valid_until: null, sync_uuid: 'uuid-1', created_at: '2026-01-01T00:00:00.000Z', updated_at: tiedMicroTs, updated_at_cursor: tiedMicroTs },
+                { id: '2', category: 'lesson', content: 'tied row 2', tags: null, embedding: null, status: 'ACTIVE', supersedes_id: null, superseded_by: null, invalidated_reason: null, provenance: null, valid_until: null, sync_uuid: 'uuid-2', created_at: '2026-01-01T00:00:00.000Z', updated_at: tiedMicroTs, updated_at_cursor: tiedMicroTs },
+                { id: '10', category: 'lesson', content: 'tied row 10', tags: null, embedding: null, status: 'ACTIVE', supersedes_id: null, superseded_by: null, invalidated_reason: null, provenance: null, valid_until: null, sync_uuid: 'uuid-10', created_at: '2026-01-01T00:00:00.000Z', updated_at: tiedMicroTs, updated_at_cursor: tiedMicroTs },
+                // Two distinct ACTIVE bugs with identical content & different UUIDs must both be inserted
+                { id: '30', category: 'bug', content: 'twin bug text', tags: null, embedding: null, status: 'ACTIVE', supersedes_id: null, superseded_by: null, invalidated_reason: null, provenance: null, valid_until: null, sync_uuid: 'uuid-twin-a', created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01 00:00:00.223456+00', updated_at_cursor: '2026-01-01 00:00:00.223456+00' },
+                { id: '31', category: 'bug', content: 'twin bug text', tags: null, embedding: null, status: 'ACTIVE', supersedes_id: null, superseded_by: null, invalidated_reason: null, provenance: null, valid_until: null, sync_uuid: 'uuid-twin-b', created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01 00:00:00.323456+00', updated_at_cursor: '2026-01-01 00:00:00.323456+00' },
+                { id: '20', category: 'decision', content: 'child pointing to unmapped pg 999', tags: '["alpha","beta"]', embedding: null, status: 'ACTIVE', supersedes_id: 999, superseded_by: null, invalidated_reason: null, provenance: null, valid_until: '2027-01-02T03:04:05.000Z', sync_uuid: 'uuid-20', created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-02 00:00:00.000000+00', updated_at_cursor: '2026-01-02 00:00:00.000000+00' },
+                { id: '21', category: 'lesson', content: 'shared lesson text', tags: '{tag1,"tag,two",NULL}', embedding: null, status: 'ACTIVE', supersedes_id: null, superseded_by: null, invalidated_reason: null, provenance: null, valid_until: null, sync_uuid: 'uuid-21', created_at: '2026-01-03T00:00:00.000Z', updated_at: '2026-01-04 00:00:00.000000+00', updated_at_cursor: '2026-01-04 00:00:00.000000+00' },
+                { id: '12', category: 'decision', content: 'new remote text', tags: null, embedding: null, status: 'ACTIVE', supersedes_id: null, superseded_by: null, invalidated_reason: null, provenance: null, valid_until: null, sync_uuid: 'uuid-12', created_at: '2026-01-05T00:00:00.000Z', updated_at: '2026-01-06 00:00:00.000000+00', updated_at_cursor: '2026-01-06 00:00:00.000000+00' },
+                { id: '22', category: 'bug', content: 'local unsynced bug', tags: null, embedding: null, status: 'ACTIVE', supersedes_id: null, superseded_by: null, invalidated_reason: null, provenance: null, valid_until: null, sync_uuid: 'uuid-22', created_at: '2026-01-07T00:00:00.000Z', updated_at: '2026-01-08 00:00:00.000000+00', updated_at_cursor: '2026-01-08 00:00:00.000000+00' }
+            ];
+
+            const observedQueries = [];
+            const cursorPool = {
                 connect: async () => ({
                     release() {},
-                    query: async (sql) => {
+                    query: async (sql, params) => {
                         if (sql.includes('information_schema.columns')) return { rows: mockSchemaRows };
                         if (sql.includes('pg_indexes')) return { rows: mockIdxRows };
                         if (sql.includes('FROM ide_agent_memory')) {
-                            return {
-                                rows: [
-                                    {
-                                        id: '20',
-                                        category: 'decision',
-                                        content: 'child pointing to unmapped pg 999',
-                                        tags: '["alpha","beta"]',
-                                        embedding: null,
-                                        status: 'ACTIVE',
-                                        supersedes_id: 999, // unmapped! must become NULL
-                                        superseded_by: null,
-                                        invalidated_reason: null,
-                                        provenance: null,
-                                        valid_until: '2027-01-02T03:04:05.000Z',
-                                        sync_uuid: 'uuid-20',
-                                        created_at: '2026-01-01T00:00:00.000Z',
-                                        updated_at: '2026-01-02T00:00:00.000Z'
-                                    },
-                                    {
-                                        id: '21',
-                                        category: 'lesson',
-                                        content: 'shared lesson text',
-                                        tags: '{tag1,"tag,two"}',
-                                        embedding: null,
-                                        status: 'ACTIVE',
-                                        supersedes_id: null,
-                                        superseded_by: null,
-                                        invalidated_reason: null,
-                                        provenance: null,
-                                        valid_until: null,
-                                        sync_uuid: 'uuid-21',
-                                        created_at: '2026-01-03T00:00:00.000Z',
-                                        updated_at: '2026-01-04T00:00:00.000Z'
-                                    },
-                                    {
-                                        id: '12',
-                                        category: 'decision',
-                                        content: 'new remote text',
-                                        tags: null,
-                                        embedding: null,
-                                        status: 'ACTIVE',
-                                        supersedes_id: null,
-                                        superseded_by: null,
-                                        invalidated_reason: null,
-                                        provenance: null,
-                                        valid_until: null,
-                                        sync_uuid: 'uuid-12',
-                                        created_at: '2026-01-05T00:00:00.000Z',
-                                        updated_at: '2026-01-06T00:00:00.000Z'
-                                    },
-                                    {
-                                        id: '22',
-                                        category: 'bug',
-                                        content: 'local unsynced bug',
-                                        tags: null,
-                                        embedding: null,
-                                        status: 'ACTIVE',
-                                        supersedes_id: null,
-                                        superseded_by: null,
-                                        invalidated_reason: null,
-                                        provenance: null,
-                                        valid_until: null,
-                                        sync_uuid: 'uuid-22',
-                                        created_at: '2026-01-07T00:00:00.000Z',
-                                        updated_at: '2026-01-08T00:00:00.000Z'
-                                    }
-                                ]
-                            };
+                            observedQueries.push({ sql, params });
+                            const [, cursorTs, cursorId, pageLimit] = params;
+                            const cursorMs = parseUtcTimestamp(cursorTs).getTime();
+                            const cursorMicro = String(cursorTs).match(/\.(\d+)/)?.[1]?.padEnd(6, '0').slice(0, 6) || '000000';
+                            const cursorKey = `${String(cursorMs).padStart(16, '0')}.${cursorMicro}`;
+                            const eligible = remoteRows.filter((r) => {
+                                const rMs = parseUtcTimestamp(r.updated_at_cursor).getTime();
+                                const rMicro = String(r.updated_at_cursor).match(/\.(\d+)/)?.[1]?.padEnd(6, '0').slice(0, 6) || '000000';
+                                const rKey = `${String(rMs).padStart(16, '0')}.${rMicro}`;
+                                return rKey > cursorKey || (rKey === cursorKey && Number(r.id) > Number(cursorId));
+                            }).slice(0, pageLimit);
+                            return { rows: eligible };
                         }
                         if (sql.includes('FROM ide_agent_nuggets')) {
                             return {
@@ -480,9 +471,32 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
                 })
             };
 
-            const pullRes = await pullProjectMemory('test_pull_proj', db, mockPool);
+            // Reject fractional batchSize
+            await assert.rejects(
+                () => pullProjectMemory('test_pull_proj', db, cursorPool, { batchSize: 1.5 }),
+                RangeError
+            );
+
+            // First bounded pull with maxRows: 1 must send LIMIT 1, pull exactly 1 memory (+1 nugget), and set hasMore=true
+            const capRes = await pullProjectMemory('test_pull_proj', db, cursorPool, { maxRows: 1 });
+            assert.strictEqual(capRes.ok, true);
+            assert.strictEqual(db.prepare(`SELECT COUNT(*) AS c FROM ide_agent_memory WHERE pg_id IN ('1', '2', '10')`).get().c, 1);
+            assert.strictEqual(capRes.pulledCount, 2, '1 memory row + 1 nugget row');
+            assert.strictEqual(capRes.hasMore, true);
+            assert.strictEqual(observedQueries[0].params[3], 1, 'maxRows=1 must cap SQL LIMIT to 1');
+            assert.ok(observedQueries[0].sql.includes('ORDER BY ide_agent_memory.updated_at ASC, ide_agent_memory.id ASC'));
+
+            // Second pull resumes from persisted microsecond cursor with batchSize: 2 across tied IDs 1, 2, 10
+            const pullRes = await pullProjectMemory('test_pull_proj', db, cursorPool, { batchSize: 2 });
             assert.strictEqual(pullRes.ok, true);
-            assert.strictEqual(pullRes.deletedNuggets, 1);
+            assert.strictEqual(pullRes.hasMore, false);
+            assert.strictEqual(pullRes.deletedNuggets, 0, 'stale_remote_deleted was already reconciled on the first pull');
+
+            const tiedIds = db.prepare(`SELECT pg_id FROM ide_agent_memory WHERE pg_id IN ('1', '2', '10') ORDER BY CAST(pg_id AS INTEGER)`).all().map((r) => String(r.pg_id));
+            assert.deepStrictEqual(tiedIds, ['1', '2', '10'], 'Numeric cursor ordering must pull 1, 2, and 10 without skipping 2');
+
+            const twins = db.prepare(`SELECT pg_id, sync_uuid FROM ide_agent_memory WHERE content = 'twin bug text' ORDER BY pg_id`).all();
+            assert.strictEqual(twins.length, 2, 'Distinct remote UUIDs with identical content must both be persisted');
 
             const pulled20 = db.prepare(`SELECT supersedes_id, valid_until, created_at FROM ide_agent_memory WHERE pg_id = '20'`).get();
             assert.ok(pulled20);
@@ -493,8 +507,10 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
             const pulled21 = db.prepare(`SELECT status, tags FROM ide_agent_memory WHERE pg_id = '21'`).get();
             assert.ok(pulled21, 'INVALIDATED local row with same text must not block pulling ACTIVE remote row');
             assert.strictEqual(pulled21.status, 'ACTIVE');
+            assert.strictEqual(pulled21.tags, '["tag1","tag,two"]', 'Stored tags must be normalized without NULL');
 
-            assert.strictEqual(normalizePgTagsToJson('{tag1,"tag,two",NULL}'), '["tag1","tag,two"]');
+            assert.strictEqual(normalizePgTagsToJson('{foo,NULL,"NULL"}'), '["foo","NULL"]');
+            assert.strictEqual(normalizePgTagsToJson('["foo",null,"NULL"]'), '["foo","NULL"]');
 
             const updated12 = db.prepare(`SELECT content, invalidated_reason, hydra_synced FROM ide_agent_memory WHERE pg_id = '12'`).get();
             assert.strictEqual(updated12.content, 'new remote text');
@@ -507,6 +523,25 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
 
             const remainingNugs = db.prepare(`SELECT key FROM ide_agent_nuggets ORDER BY key ASC`).all().map(r => r.key);
             assert.deepStrictEqual(remainingNugs, ['local_dirty', 'surviving_nug']);
+
+            // Committed memory pulledCount must be preserved even if nugget pull fails
+            const nugFailPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql) => {
+                        if (sql.includes('information_schema.columns')) return { rows: mockSchemaRows };
+                        if (sql.includes('pg_indexes')) return { rows: mockIdxRows };
+                        if (sql.includes('FROM ide_agent_memory')) {
+                            return { rows: [{ id: '40', category: 'lesson', content: 'committed before nug fail', tags: null, embedding: null, status: 'ACTIVE', sync_uuid: 'uuid-40', updated_at: '2026-01-09 00:00:00+00', updated_at_cursor: '2026-01-09 00:00:00+00' }] };
+                        }
+                        if (sql.includes('FROM ide_agent_nuggets')) throw new Error('nugget read boom');
+                        return { rows: [] };
+                    }
+                })
+            };
+            const partialFail = await pullProjectMemory('test_pull_proj', db, nugFailPool);
+            assert.strictEqual(partialFail.ok, false);
+            assert.strictEqual(partialFail.pulledCount, 1, 'Committed memory import count must be preserved on nugget failure');
         } finally {
             db.close();
             closeAllDatabases();
@@ -641,15 +676,24 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
             );
 
             // PG error must surface instead of claiming "No nuggets found"
+            const deleteCalls = [];
             const errPool = {
-                connect: async () => { throw new Error('pg down for test'); }
+                connect: async () => { throw new Error('pg down for test'); },
+                query: async (sql, params) => {
+                    deleteCalls.push({ sql, params });
+                    throw new Error('pg delete unavailable');
+                }
             };
             const listErr = await nuggetList({ project: proj, kinds: ['user'], _pool: errPool });
             assert.ok(listErr.content[0].text.includes('pg down for test'));
 
             const forgetRes = await nuggetForget({ key: 'shared_key', project: proj, _pool: errPool });
             assert.ok(forgetRes.content[0].text.includes('.agent/context.db'));
-            assert.ok(forgetRes.content[0].text.includes('PostgreSQL delete failed'));
+            assert.ok(forgetRes.content[0].text.includes('pg delete unavailable'));
+            assert.strictEqual(deleteCalls.length, 1);
+            assert.ok(deleteCalls[0].sql.includes('AND project = $2'), 'Project-scoped delete must use exact project equality');
+            assert.ok(!deleteCalls[0].sql.includes('OR project IS NULL'), 'Project-scoped delete must never delete global NULL rows');
+            assert.deepStrictEqual(deleteCalls[0].params, ['shared_key', proj]);
         } finally {
             setStorageMode(prevMode);
             closeAllDatabases();
@@ -686,10 +730,19 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
 
             process.env.HYDRADB_ALLOW_TEST_PUSH = 'true';
             assert.strictEqual(isHydraTestPushAllowed(), true);
-            const pushed = await pushHydraProjectMemory('test.hydra.dot', db, fakeHydra);
-            assert.strictEqual(pushed.pushedCount, 1);
-            assert.ok(ingested.opts.collection.startsWith('test_hydra_dot_'), 'Non-alnum project name must include hash suffix');
+            const allowedTest = await pushHydraProjectMemory('test_hydra_guard', db, fakeHydra);
+            assert.strictEqual(allowedTest.pushedCount, 1);
+            assert.strictEqual(ingested.opts.collection, 'test_hydra_guard');
             assert.ok(!Number.isNaN(Date.parse(ingested.items[0].timestamp)), 'Invalid created_at must fall back to valid ISO timestamp');
+
+            // Disjoint collection sanitization check (re-insert unsynced dot-named project)
+            db.prepare(`INSERT INTO ide_agent_memory (project, category, content, status, created_at, hydra_synced) VALUES ('demo.a', 'lesson', 'dot col row', 'ACTIVE', '2026-01-01', 0)`).run();
+            await pushHydraProjectMemory('demo.a', db, fakeHydra);
+            const dotCol = ingested.opts.collection;
+            assert.match(dotCol, /^demo_a__h[0-9a-f]{12}$/, 'Non-alnum project name must use disjoint __h<12hex> suffix');
+            db.prepare(`INSERT INTO ide_agent_memory (project, category, content, status, created_at, hydra_synced) VALUES (?, 'lesson', 'clash col row', 'ACTIVE', '2026-01-01', 0)`).run(dotCol);
+            await pushHydraProjectMemory(dotCol, db, fakeHydra);
+            assert.notStrictEqual(ingested.opts.collection, dotCol, 'Project matching escaped name must hash to a disjoint collection');
 
             process.env.HYDRADB_API_KEY = 'k1';
             process.env.HYDRADB_DATABASE = 'db_one';
@@ -741,6 +794,10 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
                 () => resolveProjectDbPath('test_sym_proj'),
                 /symlink target escapes project root/i
             );
+            assert.throws(
+                () => getSqliteDb(fakeProj),
+                /symlink target escapes project root/i
+            );
         } finally {
             if (prevProjectsDir === undefined) delete process.env.KRUSCH_PROJECTS_DIR;
             else process.env.KRUSCH_PROJECTS_DIR = prevProjectsDir;
@@ -748,6 +805,184 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
             else process.env.SQLITE_PATH = prevPath;
             closeAllDatabases();
             fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    });
+
+    await t.test('Delta D2 regressions: parseSessionId, UTC ISO timestamps, fallback slug traversal, shared SQLITE_PATH isolation, PG conflict/lineage/schema cache & nuggets parity', async () => {
+        const { parseSessionId } = await import('../src/text-utils.js');
+        const { resolveFallbackAgentDir } = await import('../src/sqlite-engine.js');
+
+        // parseSessionId strict safe-integer + separator validation
+        assert.strictEqual(parseSessionId('', 1e40), null);
+        assert.strictEqual(parseSessionId('[Session 2.5]'), null);
+        assert.strictEqual(parseSessionId('Session: -7'), null);
+        assert.strictEqual(parseSessionId('[Session -7]'), null);
+        assert.strictEqual(parseSessionId('[Session 0]'), 0);
+        assert.strictEqual(parseSessionId('[Session1]'), 1);
+        assert.strictEqual(parseSessionId('[Session: 1]'), 1);
+        assert.strictEqual(parseSessionId('Session-3'), 3);
+
+        // parseUtcTimestamp timezone-free ISO with T separator
+        assert.strictEqual(parseUtcTimestamp('2026-06-15T12:30:00').toISOString(), '2026-06-15T12:30:00.000Z');
+        assert.strictEqual(parseUtcTimestamp('2026-06-15T12:30:00-07:00').toISOString(), '2026-06-15T19:30:00.000Z');
+
+        // resolveFallbackAgentDir rejects '.' / '..' traversal
+        assert.ok(resolveFallbackAgentDir('..').endsWith(path.join('.krusch-context', 'projects', 'default', '.agent')));
+        assert.ok(resolveFallbackAgentDir('.').endsWith(path.join('.krusch-context', 'projects', 'default', '.agent')));
+
+        // Concurrent getProjectDb shutdown: BOTH waiters must resolve to null (never closed handle)
+        const shutRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-shut-'));
+        const prevProjDir = process.env.KRUSCH_PROJECTS_DIR;
+        const prevPath = process.env.SQLITE_PATH;
+        try {
+            delete process.env.SQLITE_PATH;
+            process.env.KRUSCH_PROJECTS_DIR = shutRoot;
+            closeAllDatabases();
+            const p1 = getProjectDb('test_shut_proj');
+            const p2 = getProjectDb('test_shut_proj');
+            closeAllDatabases();
+            const [r1, r2] = await Promise.all([p1, p2]);
+            assert.strictEqual(r1, null);
+            assert.strictEqual(r2, null);
+
+            // LRU burst safety: 33 concurrent initializations must all remain usable
+            const handles = await Promise.all(
+                Array.from({ length: 33 }, (_, i) => getProjectDb(`test_lru_${i}`))
+            );
+            for (const h of handles) {
+                assert.strictEqual(h.prepare('SELECT 1 AS ok').get().ok, 1);
+            }
+        } finally {
+            closeAllDatabases();
+            if (prevProjDir === undefined) delete process.env.KRUSCH_PROJECTS_DIR;
+            else process.env.KRUSCH_PROJECTS_DIR = prevProjDir;
+            if (prevPath === undefined) delete process.env.SQLITE_PATH;
+            else process.env.SQLITE_PATH = prevPath;
+            fs.rmSync(shutRoot, { recursive: true, force: true });
+        }
+
+        // pushProjectMemory: conflict updates mutable columns, second lineage pass resolves mutual refs, project isolation & per-pool schema cache
+        const db = new DatabaseSync(':memory:');
+        try {
+            ensureCanonicalSqliteSchema(db);
+            db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, supersedes_id, superseded_by, pg_synced, sync_uuid) VALUES (1, 'proj_a', 'decision', 'old A', 'SUPERSEDED', NULL, 2, 0, 'uuid-mut-1')`).run();
+            db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, supersedes_id, superseded_by, pg_synced, sync_uuid) VALUES (2, 'proj_a', 'decision', 'new A', 'ACTIVE', 1, NULL, 0, 'uuid-mut-2')`).run();
+            db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, pg_synced, sync_uuid) VALUES (3, 'proj_b', 'lesson', 'belong to B', 'ACTIVE', 0, 'uuid-b-3')`).run();
+
+            const insertSqls = [];
+            const lineageUpdates = [];
+            let seq = 100;
+            const modernPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql, params) => {
+                        if (sql.includes('information_schema.columns')) return { rows: mockSchemaRows };
+                        if (sql.includes('pg_indexes')) return { rows: mockIdxRows };
+                        if (sql === 'BEGIN' || sql === 'COMMIT') return { rows: [] };
+                        if (sql.includes('INSERT INTO ide_agent_memory')) {
+                            insertSqls.push({ sql, params });
+                            seq += 1;
+                            return { rows: [{ id: String(seq) }], rowCount: 1 };
+                        }
+                        if (sql.includes('UPDATE ide_agent_memory')) {
+                            lineageUpdates.push({ sql, params });
+                            return { rows: [], rowCount: 1 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    }
+                })
+            };
+
+            const pushA = await pushProjectMemory('proj_a', db, modernPool);
+            assert.strictEqual(pushA.ok, true);
+            assert.strictEqual(insertSqls.length, 2, 'Must not export proj_b rows during proj_a push');
+            assert.ok(insertSqls[0].sql.includes('content = EXCLUDED.content'), 'Conflict upsert must update mutable columns from EXCLUDED');
+            assert.strictEqual(lineageUpdates.length, 1, 'Second PG lineage pass must repair forward superseded_by ref before COMMIT');
+            assert.strictEqual(db.prepare(`SELECT pg_synced FROM ide_agent_memory WHERE id = 1`).get().pg_synced, 1);
+
+            // Legacy pool lacking sync_uuid must NOT reuse modernPool cached schema
+            let legacySawSyncUuid = false;
+            const legacyPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql) => {
+                        if (sql.includes('information_schema.columns')) {
+                            return { rows: mockSchemaRows.filter((r) => r.column_name !== 'sync_uuid') };
+                        }
+                        if (sql.includes('pg_indexes')) return { rows: [] };
+                        if (sql === 'BEGIN' || sql === 'COMMIT') return { rows: [] };
+                        if (sql.includes('INSERT INTO ide_agent_memory')) {
+                            legacySawSyncUuid = sql.includes('sync_uuid');
+                            return { rows: [{ id: '900' }], rowCount: 1 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    }
+                })
+            };
+            const pushB = await pushProjectMemory('proj_b', db, legacyPool);
+            assert.strictEqual(pushB.ok, true);
+            assert.strictEqual(legacySawSyncUuid, false, 'Legacy pool must inspect its own schema without leaking sync_uuid');
+        } finally {
+            db.close();
+        }
+    });
+
+    await t.test('Delta D2 nuggets: shared SQLITE_PATH isolation, PG cache refresh preserving dirty edit & outage kinds fallback', async () => {
+        const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-nug-shared-'));
+        const sharedDbFile = path.join(sharedDir, 'shared.db');
+        const prevPath = process.env.SQLITE_PATH;
+        const prevMode = getStorageMode();
+        try {
+            process.env.SQLITE_PATH = sharedDbFile;
+            closeAllDatabases();
+            setStorageMode('sqlite');
+
+            await nuggetRemember({ key: 'theme', value: 'A-dark', project: 'test_proj_a', _embedding: [1, 0, 0, 0] });
+            await nuggetRemember({ key: 'theme', value: 'B-light', project: 'test_proj_b', _embedding: [1, 0, 0, 0] });
+
+            const db = await getProjectDb('test_proj_a');
+            const rows = db.prepare(`SELECT project, value FROM ide_agent_nuggets WHERE key = 'theme' ORDER BY project`).all();
+            assert.deepStrictEqual(rows.map((r) => [r.project, r.value]), [['test_proj_a', 'A-dark'], ['test_proj_b', 'B-light']]);
+
+            await nuggetForget({ key: 'theme', project: 'test_proj_b' });
+            const afterForgetB = db.prepare(`SELECT project, value FROM ide_agent_nuggets WHERE key = 'theme'`).all();
+            assert.strictEqual(afterForgetB.length, 1);
+            assert.strictEqual(afterForgetB[0].project, 'test_proj_a');
+
+            // PG mode write refreshes clean local cache but preserves newer dirty local edit
+            setStorageMode('postgres');
+            db.prepare(`UPDATE ide_agent_nuggets SET pg_synced = 1 WHERE project = 'test_proj_a' AND key = 'theme'`).run();
+            const okPgPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async () => ({ rows: [{ id: 1 }], rowCount: 1 })
+                })
+            };
+            await nuggetRemember({ key: 'theme', value: 'A-pg-fresh', project: 'test_proj_a', _embedding: [1, 0, 0, 0], _pool: okPgPool });
+            assert.strictEqual(
+                db.prepare(`SELECT value FROM ide_agent_nuggets WHERE project = 'test_proj_a' AND key = 'theme'`).get().value,
+                'A-pg-fresh'
+            );
+
+            // Dirty local edit must NOT be clobbered by PG upsert cache refresh
+            db.prepare(`UPDATE ide_agent_nuggets SET value = 'A-dirty', pg_synced = 0 WHERE project = 'test_proj_a' AND key = 'theme'`).run();
+            await nuggetRemember({ key: 'theme', value: 'A-pg-older', project: 'test_proj_a', _embedding: [1, 0, 0, 0], _pool: okPgPool });
+            assert.strictEqual(
+                db.prepare(`SELECT value FROM ide_agent_nuggets WHERE project = 'test_proj_a' AND key = 'theme'`).get().value,
+                'A-dirty'
+            );
+
+            // PG outage fallback stores kind:'user' locally and kinds:['user'] read finds it
+            const downPool = { connect: async () => { throw new Error('pg offline'); } };
+            await nuggetRemember({ key: 'pref', value: 'terse answers', kind: 'user', project: 'test_proj_a', _embedding: [1, 0, 0, 0], _pool: downPool });
+            const listedUser = await nuggetList({ project: 'test_proj_a', kinds: ['user'], _pool: downPool });
+            assert.ok(listedUser.content[0].text.includes('pref'), 'Outage fallback must return saved user nugget for kinds:["user"]');
+        } finally {
+            setStorageMode(prevMode);
+            closeAllDatabases();
+            if (prevPath === undefined) delete process.env.SQLITE_PATH;
+            else process.env.SQLITE_PATH = prevPath;
+            fs.rmSync(sharedDir, { recursive: true, force: true });
         }
     });
 });

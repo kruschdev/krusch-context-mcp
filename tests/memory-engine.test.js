@@ -306,12 +306,14 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
       }
     );
 
-    // Verify getParsedEmbedding caches identical JSON string into same Float64Array reference
+    // Verify getParsedEmbedding returns defensive copies so caller mutations cannot poison cache
     const rawJson = JSON.stringify([0.25, 0.5, 0.75]);
     const parsedA = getParsedEmbedding(rawJson);
+    parsedA[0] = Number.NaN;
     const parsedB = getParsedEmbedding(rawJson);
     assert.ok(parsedA instanceof Float64Array, 'Must parse into Float64Array');
-    assert.strictEqual(parsedA, parsedB, 'Must return cached Float64Array reference on second call');
+    assert.notStrictEqual(parsedA, parsedB, 'Must return defensive copy rather than mutable cached reference');
+    assert.deepStrictEqual(Array.from(parsedB), [0.25, 0.5, 0.75], 'Mutating returned vector must not poison cached entry');
   });
 
   await t.test('10. Audit Remediations: Weight Decay (CTX-02), Symlink/Dotfile Guard (CTX-03), Deep Secret Scan (CTX-04), Lineage Validation (CTX-05), Retrieval Filtering (CTX-07), Quote Drift (CTX-08), Stale Count (CTX-09), & Path Boundary Nudge (CTX-10)', async () => {
@@ -636,13 +638,21 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
     const dummyEmb = new Array(1024).fill(0.05);
 
     try {
-      // CLOSED_CATEGORIES immutability (S2B-20)
+      // CLOSED_CATEGORIES immutability (S2B-20 + Delta D2 Set.prototype bypass guard)
+      const { normalizeCategory } = await import('../src/memory-engine.js');
       assert.equal(CLOSED_CATEGORIES.size, 5);
       assert.equal(CLOSED_CATEGORIES.has('invariant'), true);
       assert.throws(() => CLOSED_CATEGORIES.add('custom'), TypeError);
       assert.throws(() => CLOSED_CATEGORIES.delete('bug'), TypeError);
       assert.throws(() => CLOSED_CATEGORIES.clear(), TypeError);
+      assert.throws(() => Set.prototype.add.call(CLOSED_CATEGORIES, 'other'), TypeError);
+      assert.throws(() => normalizeCategory('other'), /Permitted closed set/);
       assert.equal(CLOSED_CATEGORIES.size, 5);
+
+      // Invalid explicit project identifiers must be rejected before anchor/DB resolution
+      assert.throws(() => anchorProvenanceToFile({ file: 'src/text-utils.js' }, '..'), /Invalid project identifier/);
+      assert.equal(resolveAnchoredFilePath('src/text-utils.js', '..'), null);
+      await assert.rejects(() => searchMemory({ query: '   ', project: w2Proj, _embedding: null }), /empty parameter 'query'/i);
 
       // C2-01: Strict confinement — never fall back to process.cwd() or sibling projects
       const missingInW2 = resolveAnchoredFilePath('src/memory-engine.js', w2Proj);
@@ -745,7 +755,30 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
         'Old invariant must not be starved by >250 newer lessons'
       );
 
-      // S2B-11, S2B-12, S2B-38: Small max_tokens respected, packedIds strictly surviving, UTF-16 safe slicing
+      // S2B-11, S2B-12, S2B-38 & Delta D2 BBBZ exact truncation boundary
+      const bbbzProj = `test_probe`;
+      const bbbzRoot = resolveProjectPath(bbbzProj);
+      try {
+        const bbbzDb = await getProjectDb(bbbzProj);
+        bbbzDb.exec(`DELETE FROM ide_agent_memory; DELETE FROM ide_agent_nuggets;`);
+        const bbbzIns = bbbzDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, status) VALUES (?, 'decision', 'BBBZ', 'ACTIVE')`).run(bbbzProj);
+        const bbbzId = Number(bbbzIns.lastInsertRowid);
+        const cutState = await compileProjectState({ project: bbbzProj, max_tokens: 22 });
+        const cutText = cutState.content[0].text;
+        assert.ok(cutText.endsWith('BBB\n'), `Expected truncated text ending with BBB\\n, got: ${JSON.stringify(cutText)}`);
+        assert.deepEqual(cutState.packedIds, [], 'Truncated decision missing its final character must NOT appear in packedIds');
+        const fullState = await compileProjectState({ project: bbbzProj, max_tokens: 40 });
+        assert.deepEqual(fullState.packedIds, [bbbzId], 'Untruncated decision must appear in packedIds');
+
+        bbbzDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind) VALUES ('n1', ?, 'NNNNZ', 'project')`).run(bbbzProj);
+        const fullNug = await compileProjectState({ project: bbbzProj, max_tokens: 200 });
+        assert.deepEqual(fullNug.packedNuggetKeys, ['n1']);
+        const cutNug = await compileProjectState({ project: bbbzProj, max_tokens: 10 });
+        assert.deepEqual(cutNug.packedNuggetKeys, []);
+      } finally {
+        try { fs.rmSync(bbbzRoot, { recursive: true, force: true }); } catch {}
+      }
+
       await nuggetRemember({
         key: 'emoji_nugget',
         value: 'Rocket 🚀'.repeat(40),
@@ -772,8 +805,34 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
       const negSearch = await searchMemory({ project: w2Proj, query: 'Bulk newer lesson', limit: -1, _embedding: null });
       assert.ok(negSearch.content[0].text.includes('(1 results)'), 'searchMemory limit:-1 must clamp to 1');
 
-      // S2B-04 & S2B-09: backfillMissingEmbeddings accepts Float32Array and respects content guard + limit clamp
-      const bfTarget = db.prepare(`SELECT id FROM ide_agent_memory WHERE embedding IS NULL AND status = 'ACTIVE' LIMIT 1`).get();
+      // S2B-04 & S2B-09: backfillMissingEmbeddings skips blob-only rows, accepts Float32Array, and respects content race guard
+      const bfBlobCheck = db.prepare(`SELECT id, embedding FROM ide_agent_memory WHERE content = 'Blob-only embedded decision'`).get();
+      assert.ok(bfBlobCheck && bfBlobCheck.embedding === null);
+
+      const bfRaceProj = `test_bf_race_${uniqueTag}`;
+      const bfRaceDb = await getProjectDb(bfRaceProj);
+      const blobOnlyBytes = encodeEmbeddingBlob(new Float32Array([1, 0]));
+      bfRaceDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, status, embedding, embedding_blob) VALUES (?, 'decision', 'Keep blob', 'ACTIVE', NULL, ?)`).run(bfRaceProj, blobOnlyBytes);
+      const raceTarget = bfRaceDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, status, embedding, embedding_blob) VALUES (?, 'decision', 'Original text', 'ACTIVE', NULL, NULL)`).run(bfRaceProj);
+      const bfRaceRes = await backfillMissingEmbeddings({
+        project: bfRaceProj,
+        limit: 5,
+        _embedFn: async () => {
+          bfRaceDb.prepare(`UPDATE ide_agent_memory SET content = 'Mutated concurrently' WHERE id = ?`).run(raceTarget.lastInsertRowid);
+          return new Float32Array([0, 1]);
+        }
+      });
+      assert.equal(bfRaceRes.backfilledCount, 0, 'Content mutation inside _embedFn must prevent stale backfill update');
+      assert.equal(bfRaceRes.remainingNullCount, 1, 'Blob-only row must not be counted in remainingNullCount');
+      const raceRowAfter = bfRaceDb.prepare(`SELECT embedding, embedding_blob FROM ide_agent_memory WHERE id = ?`).get(raceTarget.lastInsertRowid);
+      assert.equal(raceRowAfter.embedding, null);
+      assert.equal(raceRowAfter.embedding_blob, null);
+      const blobRowAfter = bfRaceDb.prepare(`SELECT embedding, embedding_blob FROM ide_agent_memory WHERE content = 'Keep blob'`).get();
+      assert.equal(blobRowAfter.embedding, null, 'Blob-only row must never be overwritten by backfill');
+      assert.deepEqual(Array.from(new Float32Array(blobRowAfter.embedding_blob.buffer, blobRowAfter.embedding_blob.byteOffset, 2)), [1, 0]);
+      try { fs.rmSync(resolveProjectPath(bfRaceProj), { recursive: true, force: true }); } catch {}
+
+      const bfTarget = db.prepare(`SELECT id FROM ide_agent_memory WHERE embedding IS NULL AND embedding_blob IS NULL AND status = 'ACTIVE' LIMIT 1`).get();
       assert.ok(bfTarget);
       const bfRes = await backfillMissingEmbeddings({
         project: w2Proj,
@@ -794,12 +853,20 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
       const delMissing = await deleteMemory({ id: 987654321, project: w2Proj });
       assert.equal(delMissing.notFound, true);
 
-      // S2B-03: consolidateMemories collapses transitive duplicates onto earliest root & sets hydra_synced=0
-      const dupVec = new Array(1024).fill(0);
-      dupVec[0] = 1;
-      const c1 = await addMemory({ category: 'bug', content: 'Dup bug A', project: w2Proj, force: true, _embedding: dupVec });
-      const c2 = await addMemory({ category: 'bug', content: 'Dup bug B', project: w2Proj, force: true, _embedding: dupVec });
-      const c3 = await addMemory({ category: 'bug', content: 'Dup bug C', project: w2Proj, force: true, _embedding: dupVec });
+      // S2B-03: consolidateMemories collapses genuine transitive duplicates (0°, 15°, 30° with threshold 0.05)
+      const angleVec = (deg) => {
+        const rad = (deg * Math.PI) / 180;
+        const v = new Array(1024).fill(0);
+        v[0] = Math.cos(rad);
+        v[1] = Math.sin(rad);
+        return v;
+      };
+      const dupVec = angleVec(0);
+      const midVec = angleVec(15); // 1 - cos(15°) ≈ 0.034 <= 0.05
+      const farVec = angleVec(30); // 1 - cos(30°) ≈ 0.134 > 0.05 from 0°, but ≈ 0.034 <= 0.05 from 15°!
+      const c1 = await addMemory({ category: 'bug', content: 'Dup bug A (0 deg)', project: w2Proj, force: true, _embedding: dupVec });
+      const c2 = await addMemory({ category: 'bug', content: 'Dup bug B (15 deg)', project: w2Proj, force: true, _embedding: midVec });
+      const c3 = await addMemory({ category: 'bug', content: 'Dup bug C (30 deg)', project: w2Proj, force: true, _embedding: farVec });
       db.prepare(`UPDATE ide_agent_memory SET hydra_synced = 1 WHERE id IN (?, ?, ?)`).run(c1.id, c2.id, c3.id);
 
       const consRes = await consolidateMemories({ category: 'bug', project: w2Proj, threshold: 0.05 });
@@ -810,7 +877,7 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
       assert.equal(c2Row.superseded_by, c1.id);
       assert.equal(c2Row.hydra_synced, 0);
       assert.equal(c3Row.status, 'SUPERSEDED');
-      assert.equal(c3Row.superseded_by, c1.id, 'Transitive duplicate must point to earliest surviving root, not superseded #c2');
+      assert.equal(c3Row.superseded_by, c1.id, 'Transitive 30-deg duplicate must point to earliest surviving 0-deg root, not superseded #c2');
       assert.equal(c3Row.hydra_synced, 0);
 
       // S2B-37: Near-duplicate detection respects category (offline lexical & SQLite vector)
@@ -836,10 +903,20 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
       });
       assert.equal(vecMatchSameCat?.id, c1.id);
 
-      // S2A-23 & C2-02: PG checkNearDuplicateMemory maps pg_id -> local SQLite id, enforces project/category filter, and limits clean-miss fallback to pg_id IS NULL
+      // S2A-23 & C2-02: PG checkNearDuplicateMemory maps pg_id -> local SQLite id, validates status/category, falls through on unusable mapping, and scans dirty rows on clean miss
       const prevMode = getStorageMode();
       const seenQueries = [];
-      db.prepare(`UPDATE ide_agent_memory SET pg_id = 55001 WHERE id = ?`).run(c1.id);
+      db.prepare(`UPDATE ide_agent_memory SET pg_id = 55001, pg_synced = 1 WHERE id = ?`).run(c1.id);
+      const dirtyMappedVec = new Array(1024).fill(0);
+      dirtyMappedVec[2] = 1;
+      const dirtyMapped = await addMemory({
+        category: 'bug',
+        content: 'Locally edited mapped bug',
+        project: w2Proj,
+        force: true,
+        _embedding: dirtyMappedVec
+      });
+      db.prepare(`UPDATE ide_agent_memory SET pg_id = 55002, pg_synced = 0 WHERE id = ?`).run(dirtyMapped.id);
       const localOnlyVec = new Array(1024).fill(0);
       localOnlyVec[1] = 1;
       const localOnly = await addMemory({
@@ -867,7 +944,7 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
         assert.ok(seenQueries[0].sql.includes('project = $2') && !seenQueries[0].sql.includes('OR project IS NULL'));
         assert.ok(seenQueries[0].sql.includes('category = $3'));
 
-        // Case B: PG hit with unmapped pg_id -> returns null (never raw pg_id!)
+        // Case B: PG hit with unmapped pg_id -> falls through to SQLite local scan (returns null when no local unsynced/dirty match)
         const unmappedPool = {
           connect: async () => ({
             async query() {
@@ -878,8 +955,24 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
         };
         const unmappedHit = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: dupVec, threshold: 0.85, _pool: unmappedPool });
         assert.equal(unmappedHit, null, 'Unmapped PG hit must never leak raw pg_id as local target_id');
+        // Unmapped PG hit must still fall through to find localOnly!
+        const unmappedFallthrough = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: localOnlyVec, threshold: 0.85, _pool: unmappedPool });
+        assert.equal(unmappedFallthrough?.id, localOnly.id, 'Unmapped PG hit must fall through to local SQLite scan');
 
-        // Case C: Clean PG miss -> SQLite scan limited to pg_id IS NULL (finds localOnly, skips synced c1)
+        // Case B2: PG hit mapped to locally INVALIDATED row must NOT return invalidated target
+        db.prepare(`UPDATE ide_agent_memory SET status = 'INVALIDATED', pg_id = 55003, pg_synced = 1 WHERE id = ?`).run(c2.id);
+        const invHitPool = {
+          connect: async () => ({
+            async query() {
+              return { rows: [{ id: 55003, content: 'Dup bug B', category: 'bug', similarity: 0.99 }] };
+            },
+            release() {}
+          })
+        };
+        const invHit = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: dupVec, threshold: 0.85, _pool: invHitPool });
+        assert.equal(invHit, null, 'PG hit mapped to locally INVALIDATED row must be ignored');
+
+        // Case C: Clean PG miss -> SQLite scan checks pg_id IS NULL OR COALESCE(pg_synced, 0) = 0
         const missPool = {
           connect: async () => ({
             async query() { return { rows: [] }; },
@@ -887,9 +980,11 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
           })
         };
         const syncedMiss = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: dupVec, threshold: 0.85, _pool: missPool });
-        assert.equal(syncedMiss, null, 'Clean PG miss must not re-match synced local rows with pg_id IS NOT NULL');
+        assert.equal(syncedMiss, null, 'Clean PG miss must not re-match clean synced local rows (pg_id IS NOT NULL, pg_synced = 1)');
         const unsyncedHit = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: localOnlyVec, threshold: 0.85, _pool: missPool });
         assert.equal(unsyncedHit?.id, localOnly.id, 'Clean PG miss must still detect unsynced local rows (pg_id IS NULL)');
+        const dirtyMappedHit = await checkNearDuplicateMemory({ project: w2Proj, category: 'bug', embedding: dirtyMappedVec, threshold: 0.85, _pool: missPool });
+        assert.equal(dirtyMappedHit?.id, dirtyMapped.id, 'Clean PG miss must still detect dirty mapped local rows (pg_synced = 0)');
 
         // Case D: PG outage (throws) -> full SQLite fallback matches even synced c1
         const failingPool = {
@@ -899,6 +994,36 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
         assert.equal(fallbackHit?.id, c1.id, 'PG outage must fall back to full SQLite scan');
       } finally {
         setStorageMode(prevMode);
+      }
+
+      // Delta D2: evaluateMemorySpanDrift equal-hash fast path rejects missing coordinates for quoted anchors
+      const { evaluateMemorySpanDrift, computeNormalizedSpanHash } = await import('../src/memory-engine.js');
+      const eqFile = path.join(w2Root, 'eq_hash.js');
+      const eqBody = 'export const REAL_VAL = 1;\n';
+      fs.writeFileSync(eqFile, eqBody, 'utf8');
+      const eqRes = evaluateMemorySpanDrift({
+        id: 1,
+        provenance: JSON.stringify({
+          file: 'eq_hash.js',
+          quoted_sentence: 'export const MISSING_VAL = 999;',
+          char_start: null,
+          char_end: null,
+          anchor_hash: computeNormalizedSpanHash(eqBody),
+          is_drifted: false
+        })
+      }, w2Proj, null);
+      assert.equal(eqRes.is_drifted, true, 'Equal file hash with missing span coordinates must verify quoted_sentence');
+
+      // Delta D2: getHealthStats catches DB open rejection and passes resolved project root to getWorktreeStatus
+      const prevSqlitePath = process.env.SQLITE_PATH;
+      try {
+        process.env.SQLITE_PATH = w2Root; // points to a directory -> resolveSqlitePathOverride throws
+        const unavailHealth = await getHealthStats({ project: w2Proj });
+        assert.equal(unavailHealth.stats.dbAvailable, false);
+        assert.equal(unavailHealth.stats.worktreeDirty, null, 'Non-git project must report unavailable worktree status, not cwd repo status');
+      } finally {
+        if (prevSqlitePath === undefined) delete process.env.SQLITE_PATH;
+        else process.env.SQLITE_PATH = prevSqlitePath;
       }
     } finally {
       try { fs.rmSync(w2Root, { recursive: true, force: true }); } catch {}
