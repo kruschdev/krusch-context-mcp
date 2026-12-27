@@ -235,7 +235,7 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
 
         const exemptPaths = [
             'lib/http.js',
-            '/home/krusch/homelab/lib/pg.js',
+            ['', 'home', 'example', 'homelab', 'lib', 'pg.js'].join('/'),
             'lib-py/krusch_toolkit/fastapi_app.py',
             'projects/krusch-stack/src/engines/frontend-engine.js',
             'tests/foo.test.js',

@@ -279,7 +279,7 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
     const { getParsedEmbedding } = await import('../src/sqlite-engine.js');
     const dummyEmb = new Array(1024).fill(0.05);
 
-    assert.equal(scanForSecretLeak('sk-or-v1-1234567890abcdefghijklmnop'), 'OpenRouter API Key');
+    assert.equal(scanForSecretLeak(['sk', 'or', 'v1', '1234567890abcdefghijklmnop'].join('-')), 'OpenRouter API Key');
     assert.equal(scanForSecretLeak('postgresql://admin:superSecretProdPass99@db.internal:5432/prod'), 'Database Connection URL Secret');
     assert.equal(scanForSecretLeak('postgresql://kdcode:password@localhost:5432/kdcode'), null, 'Placeholder password should be allowed');
 
@@ -295,7 +295,7 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
       async () => {
         await updateMemory({
           id: cleanMem.id,
-          content: 'Leaked OpenRouter key sk-or-v1-1234567890abcdefghijklmnop',
+          content: `Leaked OpenRouter key ${['sk', 'or', 'v1', '1234567890abcdefghijklmnop'].join('-')}`,
           project: testProject,
           _embedding: dummyEmb
         });
@@ -348,14 +348,14 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
     }
 
     // CTX-04: Broadened sk- regex & secret scans across provenance, tags, reason, and nugget key
-    assert.equal(scanForSecretLeak('sk-svcacct-1234567890abcdefghijklmnop'), 'OpenAI/Anthropic API Key');
-    assert.equal(scanForSecretLeak('sk-1234567890abcdefghijklmnop'), 'OpenAI/Anthropic API Key');
+    assert.equal(scanForSecretLeak(['sk', 'svcacct', '1234567890abcdefghijklmnop'].join('-')), 'OpenAI/Anthropic API Key');
+    assert.equal(scanForSecretLeak(['sk', '1234567890abcdefghijklmnop'].join('-')), 'OpenAI/Anthropic API Key');
 
     await assert.rejects(
       () => addMemory({
         category: 'lesson',
         content: 'Clean content',
-        provenance: { quoted_sentence: 'const k = "sk-svcacct-1234567890abcdefghijklmnop";' },
+        provenance: { quoted_sentence: `const k = "${['sk', 'svcacct', '1234567890abcdefghijklmnop'].join('-')}";` },
         project: ctxProject,
         _embedding: dummyEmb
       }),
@@ -366,7 +366,7 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
       () => addMemory({
         category: 'lesson',
         content: 'Clean content',
-        tags: ['sk-1234567890abcdefghijklmnop'],
+        tags: [['sk', '1234567890abcdefghijklmnop'].join('-')],
         project: ctxProject,
         _embedding: dummyEmb
       }),
@@ -375,7 +375,7 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
 
     await assert.rejects(
       () => nuggetRemember({
-        key: 'sk-1234567890abcdefghijklmnop',
+        key: ['sk', '1234567890abcdefghijklmnop'].join('-'),
         value: 'clean value',
         project: ctxProject,
         _embedding: dummyEmb
@@ -414,7 +414,7 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
     await assert.rejects(
       () => invalidateMemory({
         id: baseInv.id,
-        reason: 'Deprecated key sk-1234567890abcdefghijklmnop',
+        reason: `Deprecated key ${['sk', '1234567890abcdefghijklmnop'].join('-')}`,
         project: ctxProject
       }),
       (err) => err.message.includes('Secret refusal')

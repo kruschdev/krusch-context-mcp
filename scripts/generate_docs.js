@@ -48,31 +48,20 @@ Decision to standardize on 5 canonical verbs.
 
 --- Budget: 412 / 4000 tokens used ---
 \`\`\``,
-    krusch_context_remember: `\`\`\`json
-{
-  "ok": true,
-  "id": 43,
-  "category": "decision",
-  "content": "Use node:sqlite exclusively without native C++ compilation.",
-  "warning": "near_duplicate (optional: if cosine >= 0.85)",
-  "candidate": {
-    "id": 12,
-    "similarity": 0.88,
-    "action": "Consider revise(action='supersede', target_id=12)"
-  }
-}
-\`\`\``,
-    krusch_context_revise: `\`\`\`json
-{
-  "ok": true,
-  "action": "supersede",
-  "target_id": 12,
-  "new_id": 43,
-  "lineage": {
-    "supersedes_id": 12,
-    "status": "SUPERSEDED"
-  }
-}
+    krusch_context_remember: `\`\`\`text
+[krusch-context] ✅ Successfully saved memory to SQLite project DB: my-project (decision) #43
+
+⚠️ Near-duplicate memory detected (88.0% match with Memory #12 [decision]: "Use SQLite without native addons.").
+If this memory supersedes or contradicts #12, call 'revise' with action: 'supersede', target_id: 12.
+\`\`\`
+_(When a near-duplicate with cosine >= 0.85 is found, the tool result also includes metadata fields \`warning: "near_duplicate"\`, \`candidate_id\`, \`candidate_content\`, \`similarity\`, and \`suggested_action\`.)_`,
+    krusch_context_revise: `\`\`\`text
+# action: "supersede"
+[krusch-context] ✅ Successfully saved memory to SQLite project DB: my-project (decision) #43 (supersedes ID 12)
+
+# action: "invalidate"
+[krusch-context] 🗑️ Memory #12 marked as INVALIDATED.
+Reason: "Superseded by SQLite WAL architecture."
 \`\`\``,
     krusch_context_nudge: `\`\`\`markdown
 🛡️ Pre-Commit Invariant Findings (2 active constraints checked):
@@ -97,7 +86,7 @@ Decision to standardize on 5 canonical verbs.
 function generateMarkdown() {
     let md = `# 📖 Krusch Context MCP Tool Reference (v${VERSION})\n\n`;
     md += `> Auto-generated from source definitions in \`src/index.js\`. Run \`npm run docs:generate\` to synchronize.\n\n`;
-    md += `Krusch Context MCP enforces a strict **5-verb public contract** (\`~950\` \`o200k_base\` schema tokens across the full \`tools/list\` JSON) to maximize host agent accuracy and eliminate tool hallucination.\n\n`;
+    md += `Krusch Context MCP enforces a strict **5-verb public contract** (\`<= 4,500 B\` / \`~900\` \`o200k_base\` schema tokens across the full \`tools/list\` JSON) to maximize host agent accuracy and eliminate tool hallucination.\n\n`;
 
     md += `## ⚡ The 5 Canonical Verbs\n\n`;
     md += `| Verb | Short Alias | Purpose |\n`;
@@ -119,14 +108,14 @@ function generateMarkdown() {
     md += `| \`health\` | \`krusch_context_health\` | Direct shorthand |\n`;
     md += `| \`krusch_context_add_memory\` | \`krusch_context_remember({ content, category })\` | Enforces closed taxonomy |\n`;
     md += `| \`krusch_context_nugget_remember\` | \`krusch_context_remember({ key, content })\` | Sets persistent steering nugget |\n`;
-    md += `| \`krusch_context_search_memory\` | \`krusch_context_retrieve({ query, mode: 'memory' })\` | Token budget packed |\n`;
+    md += `| \`krusch_context_search_memory\` | \`krusch_context_retrieve({ query, mode: 'memory' })\` | Legacy alias calls \`searchMemory\` directly |\n`;
     md += `| \`krusch_context_compile_state\` | \`krusch_context_retrieve({ query: '*', include_state: true })\` | Prepends state briefing |\n`;
     md += `| \`krusch_context_supersede_memory\` | \`krusch_context_revise({ action: 'supersede', target_id, content })\` | Preserves temporal lineage |\n`;
     md += `| \`krusch_context_invalidate_memory\` | \`krusch_context_revise({ action: 'invalidate', target_id, reason })\` | Mandatory reason required |\n`;
     md += `| \`krusch_context_nugget_forget\` | \`krusch_context_revise({ action: 'forget_nugget', key })\` | Retires persistent nugget |\n`;
     md += `| \`krusch_context_proactive_nudge\` | \`krusch_context_nudge({ trigger: 'pre_commit', code })\` | Capped at 3 findings |\n`;
     md += `| \`krusch_context_nudge_feedback\` | \`krusch_context_nudge({ action: 'feedback', rule_id, feedback })\` | Dynamic weight adjustment |\n`;
-    md += `| \`krusch_context_nugget_nudges\` | \`krusch_context_retrieve({ query, category: 'invariant' })\` | Unified retrieval |\n\n`;
+    md += `| \`krusch_context_nugget_nudges\` | \`krusch_context_retrieve({ query, category: 'invariant' })\` | Legacy alias queries \`ide_agent_nuggets\` |\n\n`;
 
     md += `---\n\n## 🛠️ Detailed Verb Specifications\n\n`;
 

@@ -1,6 +1,6 @@
 # 🚀 Going 100% Cloud-Native: Infinite Agent Working Memory with `krusch-context-mcp`, Polygres.com & OpenRouter
 
-> **Author**: Kevin (`kruschdev`)  
+> **Author**: Kevin (`@kruschdev`)  
 > **Date**: July 26, 2026  
 > **Tags**: `#AI` `#MCP` `#PostgreSQL` `#Polygres` `#OpenRouter` `#DeveloperTools` `#AgenticRAG`
 
@@ -71,7 +71,7 @@ DATABASE_URL="postgresql://username:password@app.polygres.com:5432/your_database
 
 # --- OpenRouter Cloud Embeddings (baai/bge-large-en-v1.5) ---
 EMBEDDING_URL="https://openrouter.ai/api/v1/embeddings"
-EMBEDDING_API_KEY="sk-or-v1-YOUR_OPENROUTER_API_KEY"
+EMBEDDING_API_KEY="YOUR_OPENROUTER_API_KEY"
 EMBED_MODEL="baai/bge-large-en-v1.5"
 ```
 
@@ -94,7 +94,7 @@ Title:
 Going 100% Cloud-Native: Infinite Agent Working Memory with krusch-context-mcp, Polygres.com & OpenRouter
 
 Subtitle:
-By Kevin Ruschman (kruschdev) • July 26, 2026
+By @kruschdev • July 26, 2026
 
 Overview & Motivation
 

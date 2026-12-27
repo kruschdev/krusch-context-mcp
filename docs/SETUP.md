@@ -1,4 +1,4 @@
-# ⚙️ Setup & Operations Guide (v1.9.0)
+# ⚙️ Setup & Operations Guide (v2.0.3)
 
 > Zero-Docker, SQLite-first setup for AI coding agents.
 > For the canonical tool reference, see [TOOL_REFERENCE.md](TOOL_REFERENCE.md).
@@ -111,7 +111,7 @@ EMBED_DIMS=1024
 ### Option B: Cloud OpenRouter (Zero Local VRAM)
 In `.env`:
 ```bash
-OPENROUTER_API_KEY="sk-or-v1-your-key-here"
+OPENROUTER_API_KEY="YOUR_OPENROUTER_API_KEY"
 EMBED_MODEL="baai/bge-large-en-v1.5"
 EMBED_DIMS=1024
 ```

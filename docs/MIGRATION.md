@@ -1,12 +1,12 @@
-# Migration Guide: v1.5 → v1.6 → v1.7 → v1.8 → v1.9.0
+# Migration Guide: v1.5 → v1.6 → v1.7 → v1.8 → v1.9.0 → v2.0.3
 
 This guide documents the architectural evolution, embedding upgrade, and tool deprecation map for `krusch-context-mcp`.
 
 ---
 
-## ⚡ Executive Summary of v1.8+ / v1.9.0
+## ⚡ Executive Summary of v1.8+ / v2.0.3
 
-| Dimension | v1.5 – v1.6 | v1.7 | v1.8+ / v1.9.0 (Current) |
+| Dimension | v1.5 – v1.6 | v1.7 | v1.8+ / v2.0.3 (Current) |
 |---|---|---|---|
 | **Primary Focus** | Multi-engine monolith (memory + code AST + research + cloud) | Sovereign Triad (13 core + 24 companion tools) | **Lean 5-Verb Project Memory & Steering** |
 | **Tool Count** | 26–61 tools | 13 core / 37 suite | **5 canonical verbs** (`retrieve`, `remember`, `revise`, `nudge`, `health`) |
@@ -53,9 +53,12 @@ In v1.8.0, legacy tool invocations are automatically intercepted, logged with a 
 - In v1.7, local cache was placed at `.agent/memory.db`.
 - In v1.8.0, the canonical zero-Docker SQLite database is located at `.agent/context.db`.
 - **How to migrate local data:**
+  > **WAL safety warning:** SQLite runs in WAL mode. Before copying a live database file, stop the server and run `PRAGMA wal_checkpoint(TRUNCATE);`, or copy the `.db`, `-wal`, and `-shm` sidecar files together so committed WAL transactions are not lost.
   ```bash
-  # If you have existing data in .agent/memory.db:
+  # Stop any running MCP process, then copy DB + WAL sidecars if present:
   cp .agent/memory.db .agent/context.db
+  [ -f .agent/memory.db-wal ] && cp .agent/memory.db-wal .agent/context.db-wal
+  [ -f .agent/memory.db-shm ] && cp .agent/memory.db-shm .agent/context.db-shm
   # Or run initialization:
   npx krusch-context-mcp init
   ```
@@ -104,7 +107,7 @@ Update your MCP configuration file (`mcp_config.json` or `claude_desktop_config.
 }
 ```
 
-### After (v1.8+ / v1.9.0, Zero-Docker Default):
+### After (v1.8+ / v2.0.3, Zero-Docker Default):
 ```json
 {
   "mcpServers": {

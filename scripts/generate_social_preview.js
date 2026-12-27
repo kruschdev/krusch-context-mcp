@@ -506,7 +506,7 @@ const HTML = `<!DOCTYPE html>
           </svg>
           <span class="brand-name">KRUSCH<span>.DEV</span></span>
         </div>
-        <span class="repo-slug">kruschdev/krusch-context-mcp</span>
+        <span class="repo-slug">@kruschdev/krusch-context-mcp</span>
       </div>
 
       <div class="top-pills">

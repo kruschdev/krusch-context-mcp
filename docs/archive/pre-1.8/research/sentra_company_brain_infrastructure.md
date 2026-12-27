@@ -11,7 +11,7 @@ I think the next layer is Company Brain. I do not mean a chatbot for the company
 
 This is what we are building at Sentra. The deeper I get into the problem, the more convinced I am that what people are calling “agent memory” is really the beginning of Company Brain. 
 
-Claude is making a telling move here. Its docs describe Memory as a way for Claude to store and retrieve information across conversations, build knowledge bases over time, maintain project context, and learn from past interactions (Claude API Docs). The Managed Agents memory docs describe memory stores as workspace-scoped collections of text documents that can be attached to a session, mounted under /mnt/memory/, and read or written by the agent with normal file tools (Claude API Docs).
+Claude is making a telling move here. Its docs describe Memory as a way for Claude to store and retrieve information across conversations, build knowledge bases over time, maintain project context, and learn from past interactions (Claude API Docs). The Managed Agents memory docs describe memory stores as workspace-scoped collections of text documents that can be attached to a session, mounted under `<memory-mount>/`, and read or written by the agent with normal file tools (Claude API Docs).
 
 That direction is right. But a knowledge base is not the same thing as Company Brain. A knowledge base stores useful information. Company Brain maintains operational state. It has to know what happened, why it mattered, who saw it, which source is trusted, what action followed, which permission applies, and what the company should learn from the outcome.
 

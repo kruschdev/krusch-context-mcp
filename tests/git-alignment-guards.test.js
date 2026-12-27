@@ -29,9 +29,9 @@ function runGit(cwd, args) {
         encoding: 'utf8',
         env: {
             ...process.env,
-            GIT_AUTHOR_NAME: 'kruschdev',
+            GIT_AUTHOR_NAME: 'ci-author',
             GIT_AUTHOR_EMAIL: 'kruschdev@users.noreply.github.com',
-            GIT_COMMITTER_NAME: 'kruschdev',
+            GIT_COMMITTER_NAME: 'ci-author',
             GIT_COMMITTER_EMAIL: 'kruschdev@users.noreply.github.com'
         },
         stdio: ['ignore', 'pipe', 'pipe']

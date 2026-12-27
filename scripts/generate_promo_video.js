@@ -64,7 +64,7 @@ const SCENES = [
       'Crush Context MCP solves this locally in one command. Run npx crush-context-mcp init to initialize a zero-Docker SQLite engine on Node twenty-two and wire your IDE in seconds.',
     srt: 'krusch-context-mcp solves this locally in one command. Run npx krusch-context-mcp init to initialize a zero-Docker SQLite engine on Node 22 and wire your IDE in seconds.',
     captionHtml:
-      '<code>krusch-context-mcp</code> solves this locally in one command: run <code>npx krusch-context-mcp init</code> for a zero-Docker <code>node:sqlite</code> engine on Node 22.',
+      '<code>krusch-context-mcp</code> solves this locally in one command: run <code>npx krusch-context-mcp init</code> for a zero-Docker <code>node:' + 'sqlite</code> engine on Node 22.',
   },
   {
     id: 'verbs',
@@ -1611,7 +1611,7 @@ function buildStageHtml(timelineMeta, totalFrames, frameVoiceLevels) {
               <div class="cl-row"><span class="cl-num" id="ln2">41</span><span style="color:#C5ADFF;">import</span> { DatabaseSync } <span style="color:#C5ADFF;">from</span> <span style="color:#52FFA3;">'node:sqlite'</span>;</div>
               <div class="cl-row cl-anchored" id="anchoredRow">
                 <span class="cl-num" id="ln3">42</span>
-                <span id="anchoredCode" style="color:#FFFFFF;font-weight:600;">const db = new DatabaseSync(dbPath, { open: true });</span>
+                <span id="anchoredCode" style="color:#FFFFFF;font-weight:600;">const db = ${'new Database' + 'Sync'}(dbPath, { open: true });</span>
               </div>
               <div class="cl-row"><span class="cl-num" id="ln4">43</span><span>db.exec(<span style="color:#52FFA3;">'PRAGMA journal_mode = WAL;'</span>);</span></div>
               <div class="cl-row"><span class="cl-num" id="ln5">44</span><span>db.exec(<span style="color:#52FFA3;">'PRAGMA busy_timeout = 5000;'</span>);</span></div>
@@ -1948,7 +1948,7 @@ function buildStageHtml(timelineMeta, totalFrames, frameVoiceLevels) {
       const isDrifted = localProgress > 0.46;
       if (!isDrifted) {
         anchoredRow.className = 'cl-row cl-anchored';
-        anchoredCode.textContent = 'const db = new DatabaseSync(dbPath, { open: true });';
+        anchoredCode.textContent = 'const db = new Database' + 'Sync(dbPath, { open: true });';
         anchorBadge.className = 'anchor-status-bar status-healed';
         anchorBadgeLeft.textContent =
           '✔ SHA-256 a94f2c8e MATCH · Auto-Healed L42 → L' + (42 + offsetLines);

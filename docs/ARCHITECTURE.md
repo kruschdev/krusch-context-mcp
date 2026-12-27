@@ -13,7 +13,7 @@ A lean, durable, and domain-agnostic **Universal Memory and Steering Engine** fo
                                │ MCP Protocol (5 Verbs)
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                  krusch-context-mcp (v2.0.0)                │
+│                  krusch-context-mcp (v2.0.3)                │
 │                                                             │
 │   retrieve        remember        revise     nudge   health │
 │   (budget)     (dup-detection)  (lineage)   (audit)  (TTL)  │
@@ -23,10 +23,12 @@ A lean, durable, and domain-agnostic **Universal Memory and Steering Engine** fo
                ▼                              ▼
 ┌──────────────────────────────┐ ┌────────────────────────────┐
 │      Local SQLite Cache      │ │     PostgreSQL + pgvector  │
-│      .agent/context.db       │ │      Durable Fleet Storage │
-│        (node:sqlite)         │ │         (Port 5432)        │
+│  .agent/context.db           │ │      Durable Fleet Storage │
+│  (node:sqlite / SQLITE_PATH) │ │         (Port 5432)        │
 └──────────────────────────────┘ └────────────────────────────┘
 ```
+
+> **Note on `STORAGE_MODE=postgres`**: Fleet mode still requires a local writable SQLite compute cache (`.agent/context.db` by default, relocatable via `SQLITE_PATH`) for low-latency reads, FTS5 indexing, and write-behind sync queuing.
 
 ---
 
@@ -72,12 +74,13 @@ Derived hierarchical rollup index automatically maintained for long-horizon stor
 | `created_at` | `DATETIME` | Timestamp when the episode rollup row was materialized. |
 
 ### `ide_agent_nuggets` (Steering Rules)
-Lightweight persistent key-value constraints scoped per `(key, project)` that steer agent behavior without consuming full episodic context tokens.
+Lightweight persistent key-value constraints that steer agent behavior without consuming full episodic context tokens.
+* **Primary key parity**: SQLite uses single-column `key TEXT PRIMARY KEY` (with nullable `project TEXT`); PostgreSQL (`db/schema.sql`) uses `id SERIAL PRIMARY KEY` plus a composite unique index on `(COALESCE(project, ''), key)`.
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
-| `key` | `TEXT NOT NULL` | Canonical rule key (composite primary key with `project`). |
-| `project` | `TEXT NOT NULL` | Project scope (defaults to `global` when unspecified). |
+| `key` | `TEXT NOT NULL` | Canonical rule key (SQLite `PRIMARY KEY`; composite unique index with `COALESCE(project, '')` in PostgreSQL). |
+| `project` | `TEXT` | Project scope (nullable; defaults to `global` when unspecified). |
 | `value` | `TEXT NOT NULL` | Concrete steering directive. |
 | `kind` | `TEXT NOT NULL` | Scope: `project`, `agent`, or `user`. |
 | `embedding` | `TEXT` / `VECTOR(1024)` | Dense representation for similarity search. |
@@ -107,13 +110,13 @@ Tracks project-scoped developer feedback on proactive auditor findings to dynami
 ### 1. Non-Blocking Near-Duplicate Guard
 When calling `remember`:
 * The engine performs a semantic cosine similarity check across existing `ACTIVE` records in the project.
-* If similarity exceeds **`0.85`**, the memory is saved, but the tool returns a warning with the candidate memory ID, similarity score, and a prompt proposing `revise(action: 'supersede', target_id: ...)`.
+* If similarity is **`>= 0.85`**, the memory is saved, but the tool returns a warning with the candidate memory ID, similarity score, and a prompt proposing `revise(action: 'supersede', target_id: ...)`.
 * This non-blocking behavior avoids false-positive write rejections for contrasting rules (e.g., "Allow CORS" vs "Do not allow CORS") while steering agents to maintain clean knowledge graphs.
 
 ### 2. Mandatory Invalidation Reason
 Calling `revise` with `action: 'invalidate'` requires a non-empty `reason` string explaining why the rule or invariant was revoked. This reason is surfaced in compiled state briefings so agents understand what constraints were retired.
 
-### 3. Token-Budget Pruning & Multi-Scale Retrieval (`v2.0.0`)
+### 3. Token-Budget Pruning & Multi-Scale Retrieval (`v2.0.3`)
 `retrieve` enforces strict server-side token budget adherence (`totalReportedTokens <= safeLimitTokens`). Across multi-session and million-token stores, `unifiedRetrieve` orchestrates three deterministic zero-RPC stages inside the fixed budget:
 * **Stage 1B — Hierarchical Episode Rollups**: Synthesizes bounded `#### 🗂️ Hierarchical Episode Panorama` headers on broad summarization/timeline queries, rescues deep pre-scan child turns beyond `KRUSCH_MAX_ACTIVE_SCAN`, and pins standing `USER:` directives on generative/advisory requests.
 * **Stage 2 — Gated 2-Hop Multi-Session Bridge Expansion**: When confident Hop-1 hits (`rawScore >= 0.56`) leave query facets uncovered or concentrate in `<= 2` sessions of a multi-session store, `expandMultiHopBridges` projects a damped Gram-Schmidt orthogonal residual vector over `Float32Array` blobs and runs a disjoint-session `FTS5` bridge pass.
@@ -131,7 +134,7 @@ When `remember` includes `provenance: { file, locator, quoted_sentence }`, the e
 
 | Failure Mode | Impact | Mitigation Strategy |
 | :--- | :--- | :--- |
-| **PostgreSQL Unreachable** | Remote fleet persistence fails. | Engine falls back automatically to local SQLite (`.agent/context.db`). Zero startup crash. |
+| **PostgreSQL Unreachable** | Remote fleet persistence fails. | Engine falls back automatically to the local writable SQLite cache (`.agent/context.db`, relocatable via `SQLITE_PATH`). Zero startup crash. |
 | **Embedding Provider Offline** | Vector generation fails. | Engine falls back to lexical keyword matching and chronological recency ordering. |
 | **Agent Prompt Flooding** | LLM context overflow. | `limit_tokens` prunes low-ranking memories and boilerplate before returning payload. |
 | **Auditor Nagware** | Repetitive false positive warnings. | Negative feedback (`action: 'feedback'`) reduces rule weight below threshold to suppress rule. |

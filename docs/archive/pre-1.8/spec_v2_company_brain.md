@@ -21,7 +21,7 @@ CREATE TABLE interaction_memory (
     embedding VECTOR(1024),
     
     -- [NEW] Provenance & Traces
-    author_id VARCHAR(100) NOT NULL,        -- e.g., 'agent:claude-3-opus', 'human:kruschdev'
+    author_id VARCHAR(100) NOT NULL,        -- e.g., 'agent:claude-3-opus', 'human:owner'
     source_ref VARCHAR(255),                -- e.g., 'github:pr-123', 'file:///AGENTS.md'
     confidence FLOAT DEFAULT 1.0,           -- 0.0 to 1.0 confidence score
     action_trace JSONB,                     -- Array of actions taken based on this state

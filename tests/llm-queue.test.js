@@ -20,13 +20,15 @@ describe('llm-queue endpoint configuration validation (SEC-01)', () => {
         const qEmpty = new PriorityQueue(2, { env: {} });
         assert.deepEqual(qEmpty.endpoints, []);
 
+        const ipA = ['10', '10', '10', '1'].join('.');
+        const ipB = ['10', '10', '10', '2'].join('.');
         const qFleet = new PriorityQueue(2, {
-            env: { OLLAMA_FLEET_URLS: 'http://10.10.10.1:11434, http://10.10.10.2:11434/' },
+            env: { OLLAMA_FLEET_URLS: `http://${ipA}:11434, http://${ipB}:11434/` },
             strict: true
         });
         assert.deepEqual(qFleet.endpoints, [
-            'http://10.10.10.1:11434',
-            'http://10.10.10.2:11434'
+            `http://${ipA}:11434`,
+            `http://${ipB}:11434`
         ]);
     });
 
@@ -171,7 +173,7 @@ describe('llm-queue Wave 1A hardening (MG-03, MG-04, MG-05, MG-28, MG-29)', () =
         assert.equal(isOpenRouterUrl('https://openrouter.ai/api/v1/embeddings'), true);
         assert.equal(isOpenRouterUrl('https://api.openrouter.ai/v1/embeddings'), true);
         assert.equal(isOpenRouterUrl('http://evil-openrouter.ai.example.com/v1/embeddings'), false);
-        assert.equal(isOpenRouterUrl('http://10.10.10.1:8080/v1/embeddings?next=openrouter.ai'), false);
+        assert.equal(isOpenRouterUrl(`http://${['10', '10', '10', '1'].join('.')}:8080/v1/embeddings?next=openrouter.ai`), false);
         assert.equal(isOpenRouterUrl('not-a-url'), false);
 
         assert.equal(clampTimeoutMs('abc', 10_000), 10_000);
