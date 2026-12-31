@@ -742,6 +742,7 @@ test('Pillar 1 — Two-Level Hierarchical Episode Rollups (src/episode-rollup.js
         wrongDimVec[0] = 0.8;
         wrongDimVec[1] = 0.6;
         const badDimSearch = searchEpisodeRollups(db, {
+            project: proj,
             queryEmbedding: wrongDimVec,
             evalTerms: ['semantic'],
             minRows: 30
@@ -999,6 +1000,64 @@ test('Pillar 1 — Two-Level Hierarchical Episode Rollups (src/episode-rollup.js
             { id: 2, content: 'USER: Which transfer instruction should execute first? | ASSISTANT: Transfer from Bob to Alice' }
         ], { similarityThreshold: 0.88 });
         assert.equal(dedupReversedDirection.length, 2, 'Opposite assistant instructions with identical word sets must not collapse');
+    });
+
+    await t.test('11. R01 Lens 3 regressions: project-isolated rollups, category bypass, nugget key dedup & reversed USER order', async () => {
+        const projA = makeProjectName('iso_a');
+        const projB = makeProjectName('iso_b');
+        const db = await getProjectDb(projA);
+        const ins = db.prepare(`
+            INSERT INTO ide_agent_memory (project, category, content, tags, status)
+            VALUES (?, 'decision', ?, '["session-1"]', 'ACTIVE')
+        `);
+        withTransaction(db, () => {
+            for (let i = 0; i < 10; i++) {
+                ins.run(projA, `[Session 1 | Date: 2026-09-01] USER: Project alpha note ${i} | ASSISTANT: ok`);
+                ins.run(projB, `[Session 1 | Date: 2026-09-01] USER: Project beta note ${i} | ASSISTANT: ok`);
+            }
+        });
+        assert.equal(ensureEpisodeRollups(db, { project: projA, minRows: 20 }).active, false, 'Mixed 10+10 rows must not trigger minRows=20 for projA');
+        assert.equal(ensureEpisodeRollups(db, { project: projB, minRows: 20 }).active, false, 'Mixed 10+10 rows must not trigger minRows=20 for projB');
+
+        withTransaction(db, () => {
+            for (let i = 10; i < 20; i++) {
+                ins.run(projA, `[Session 1 | Date: 2026-09-01] USER: Project alpha note ${i} | ASSISTANT: ok`);
+                ins.run(projB, `[Session 1 | Date: 2026-09-01] USER: Project beta note ${i} | ASSISTANT: ok`);
+            }
+        });
+        const builtA = ensureEpisodeRollups(db, { project: projA, minRows: 20 });
+        const builtB = ensureEpisodeRollups(db, { project: projB, minRows: 20 });
+        assert.equal(builtA.active, true);
+        assert.equal(builtB.active, true);
+        const rowsA = db.prepare(`SELECT child_ids_json FROM ide_episode_rollups WHERE project = ?`).all(projA);
+        const rowsB = db.prepare(`SELECT child_ids_json FROM ide_episode_rollups WHERE project = ?`).all(projB);
+        assert.equal(rowsA.length, 1, 'projB rebuild must not delete projA rollups');
+        assert.equal(rowsB.length, 1);
+        const idsA = new Set(JSON.parse(rowsA[0].child_ids_json));
+        const idsB = new Set(JSON.parse(rowsB[0].child_ids_json));
+        assert.equal(idsA.size, 20);
+        assert.equal(idsB.size, 20);
+        for (const id of idsA) assert.equal(idsB.has(id), false, 'Project rollups must contain disjoint child IDs');
+
+        // Category-restricted search must bypass unfiltered rollups
+        const catRes = searchEpisodeRollups(db, { project: projA, category: 'bug', evalTerms: ['alpha'], minRows: 20 });
+        assert.equal(catRes.active, false);
+        assert.equal(catRes.episodes.length, 0);
+
+        // Distinct nugget keys with identical values and cross-type items must never collapse
+        const keptNugs = prunePostRetrieval([
+            { type: 'nugget', key: 'aurora', content: 'enabled' },
+            { type: 'nugget', key: 'orion', content: 'enabled' },
+            { type: 'memory', id: 1, content: 'enabled' }
+        ]);
+        assert.equal(keptNugs.length, 3);
+
+        // Reversed directional USER instructions must not collapse
+        const keptUserDir = prunePostRetrieval([
+            { type: 'memory', id: 1, content: 'USER: Transfer the exact reserve balance from Alice to Bob today | ASSISTANT: Done.' },
+            { type: 'memory', id: 2, content: 'USER: Transfer the exact reserve balance from Bob to Alice today | ASSISTANT: Done.' }
+        ], { similarityThreshold: 0.88 });
+        assert.equal(keptUserDir.length, 2, 'Reversed directional USER instructions must not collapse');
     });
 });
 

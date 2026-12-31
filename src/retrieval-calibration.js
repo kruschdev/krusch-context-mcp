@@ -105,35 +105,7 @@ function projectBoundedSimplex(rawWeights, mins, maxs) {
             for (let i = 0; i < n; i++) {
                 if (!fixed[i]) w[i] *= scale;
             }
-        } else if (targetFree > 0) {
-            // Distribute remaining mass evenly across free components with available headroom
-            let remaining = targetFree;
-            const activeFree = [];
-            for (let i = 0; i < n; i++) {
-                if (!fixed[i] && w[i] < maxs[i] - 1e-12) activeFree.push(i);
-            }
-            while (remaining > 1e-12 && activeFree.length > 0) {
-                const share = remaining / activeFree.length;
-                let capped = false;
-                for (let k = activeFree.length - 1; k >= 0; k--) {
-                    const idx = activeFree[k];
-                    const headroom = maxs[idx] - w[idx];
-                    if (headroom <= share + 1e-12) {
-                        w[idx] = maxs[idx];
-                        remaining -= Math.max(0, headroom);
-                        fixed[idx] = true;
-                        activeFree.splice(k, 1);
-                        capped = true;
-                    }
-                }
-                if (!capped) {
-                    for (const idx of activeFree) {
-                        w[idx] += share;
-                    }
-                    remaining = 0;
-                }
-            }
-            clampedAny = false;
+        } else {
             break;
         }
         for (let i = 0; i < n; i++) {
@@ -151,23 +123,68 @@ function projectBoundedSimplex(rawWeights, mins, maxs) {
         if (!clampedAny) break;
     }
 
-    const rounded = w.map(v => Number(v.toFixed(6)));
-    // Absorb tiny 1e-6 rounding residual into the largest component with headroom so sum === 1.0 and normalization is strictly idempotent
-    const roundedSum = rounded.reduce((acc, v) => acc + v, 0);
-    const residual = Number((1 - roundedSum).toFixed(6));
-    if (residual !== 0 && Math.abs(residual) <= 1e-4) {
-        let bestIdx = -1;
-        let bestVal = -1;
+    // Water-fill any remaining mass deficit or surplus across ALL components with available headroom
+    // (including those previously clamped to a min or max bound) so sum(w) === 1.0 and projection is idempotent.
+    for (let pass = 0; pass < n * 2 + 4; pass++) {
+        const currentSum = w.reduce((acc, v) => acc + v, 0);
+        const delta = 1 - currentSum;
+        if (Math.abs(delta) <= 1e-12) break;
+        const increasing = delta > 0;
+        const eligible = [];
         for (let i = 0; i < n; i++) {
-            const candidate = Number((rounded[i] + residual).toFixed(6));
-            if (candidate >= mins[i] && candidate <= maxs[i] && rounded[i] > bestVal) {
+            if (increasing ? w[i] < maxs[i] - 1e-12 : w[i] > mins[i] + 1e-12) {
+                eligible.push(i);
+            }
+        }
+        if (eligible.length === 0) break;
+        let remaining = Math.abs(delta);
+        while (remaining > 1e-12 && eligible.length > 0) {
+            const share = remaining / eligible.length;
+            let capped = false;
+            for (let k = eligible.length - 1; k >= 0; k--) {
+                const idx = eligible[k];
+                const headroom = increasing ? (maxs[idx] - w[idx]) : (w[idx] - mins[idx]);
+                if (headroom <= share + 1e-12) {
+                    w[idx] = increasing ? maxs[idx] : mins[idx];
+                    remaining -= Math.max(0, headroom);
+                    eligible.splice(k, 1);
+                    capped = true;
+                }
+            }
+            if (!capped) {
+                for (const idx of eligible) {
+                    w[idx] += increasing ? share : -share;
+                }
+                remaining = 0;
+            }
+        }
+    }
+
+    const rounded = w.map(v => Number(v.toFixed(6)));
+    // Absorb rounding residual across components with headroom so sum === 1.0 strictly and idempotently
+    for (let rPass = 0; rPass < n + 4; rPass++) {
+        const roundedSum = rounded.reduce((acc, v) => acc + v, 0);
+        const residual = Number((1 - roundedSum).toFixed(6));
+        if (residual === 0) break;
+        const increasing = residual > 0;
+        let bestIdx = -1;
+        let bestHeadroom = 0;
+        let bestVal = -Infinity;
+        for (let i = 0; i < n; i++) {
+            const headroom = increasing
+                ? Number((maxs[i] - rounded[i]).toFixed(6))
+                : Number((rounded[i] - mins[i]).toFixed(6));
+            if (headroom > 1e-12 && (headroom > bestHeadroom + 1e-12 || (Math.abs(headroom - bestHeadroom) <= 1e-12 && rounded[i] > bestVal))) {
+                bestHeadroom = headroom;
                 bestVal = rounded[i];
                 bestIdx = i;
             }
         }
-        if (bestIdx >= 0) {
-            rounded[bestIdx] = Number((rounded[bestIdx] + residual).toFixed(6));
-        }
+        if (bestIdx < 0) break;
+        const step = increasing
+            ? Math.min(residual, bestHeadroom)
+            : -Math.min(Math.abs(residual), bestHeadroom);
+        rounded[bestIdx] = Number((rounded[bestIdx] + step).toFixed(6));
     }
     return rounded;
 }

@@ -709,6 +709,53 @@ test('Pillar 3: Compositional Attribute-Level Epistemic Grounding Suite (evaluat
         assert.deepEqual(lin.chain.map(c => c.id), [1, 2]);
         assert.equal(cache.get(1).embedding, '[0.1]');
     });
+
+    await t.test('16. R01 Lens 3 regressions: opaque string IDs, timestamp-first chronology, assistant-only 2-term grounding, port metrics & negated polarity', () => {
+        // Opaque non-numeric string IDs in detectActiveConflicts & detectTemporalUpdates
+        const strConflicts = detectActiveConflicts([
+            { type: 'memory', id: 'hydra-alpha', status: 'ACTIVE', created_at: '2026-01-10T00:00:00Z', content: 'Aurora ledger sync is enabled for production.' },
+            { type: 'memory', id: 'hydra-beta', status: 'ACTIVE', created_at: '2026-04-10T00:00:00Z', content: 'Aurora ledger sync is disabled for production.' }
+        ], ['aurora', 'ledger']);
+        assert.equal(strConflicts.length, 1);
+        assert.deepEqual(strConflicts[0].memory_ids, ['hydra-alpha', 'hydra-beta']);
+        assert.equal(strConflicts[0].older_id, 'hydra-alpha');
+        assert.equal(strConflicts[0].newer_id, 'hydra-beta');
+        assert.ok(!strConflicts[0].resolution_hint.includes('#NaN'));
+
+        // Timestamp-first chronology: #1 (April) is newer than #2 (January)
+        const chronoConflicts = detectActiveConflicts([
+            { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-04-01T00:00:00Z', content: 'Aurora caching is enabled across replicas.' },
+            { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora caching is not enabled across replicas.' }
+        ], ['aurora', 'caching']);
+        assert.equal(chronoConflicts.length, 1, 'Negated affirmative predicate "is not enabled" must trigger polarity contradiction');
+        assert.equal(chronoConflicts[0].older_id, 2);
+        assert.equal(chronoConflicts[0].newer_id, 1);
+
+        const chronoUpdates = detectTemporalUpdates([
+            { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-04-01T00:00:00Z', content: 'Aurora cluster now switched to region west.' },
+            { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora cluster uses region east.' }
+        ], ['aurora', 'cluster']);
+        assert.equal(chronoUpdates.length, 1);
+        assert.equal(chronoUpdates[0].older_id, 2);
+        assert.equal(chronoUpdates[0].newer_id, 1);
+
+        // Explicit metric label "port" contradiction
+        const portConflicts = detectActiveConflicts([
+            { type: 'memory', id: 10, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Set the Aurora gateway port to 8080.' },
+            { type: 'memory', id: 11, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Set the Aurora gateway port to 9090.' }
+        ], ['aurora', 'gateway', 'port']);
+        assert.equal(portConflicts.length, 1, 'Contradicting port numbers (8080 vs 9090) must be detected');
+        assert.equal(portConflicts[0].conflict_type, 'value_contradiction');
+
+        // Assistant-only 2-term grounding & unattested term preservation
+        const asstOnlyRow = [{ type: 'memory', id: 1, status: 'ACTIVE', content: 'USER: I use bare metal | ASSISTANT: Try quantum helm' }];
+        const unattestedAsst = computeUnattestedQueryTerms(['quantum', 'helm'], asstOnlyRow);
+        assert.deepEqual(unattestedAsst, ['quantum', 'helm'], 'Must preserve unattested terms when user vocabulary has no matching stems');
+        const pureAsstRow = [{ type: 'memory', id: 2, status: 'ACTIVE', content: 'USER: | ASSISTANT: Try quantum helm' }];
+        assert.deepEqual(computeUnattestedQueryTerms(['quantum', 'helm'], pureAsstRow), ['quantum', 'helm']);
+        const groundingAsst = evaluateAttributeGrounding(['quantum', 'helm'], asstOnlyRow, asstOnlyRow, { maxRawCosine: 0 });
+        assert.equal(groundingAsst.status, 'UNSUPPORTED', '2-term assistant-only evidence without semantic support must be UNSUPPORTED');
+    });
 });
 
 

@@ -39,6 +39,21 @@ const MAX_BRIDGE_CANDIDATE_TOKENS = 120;
 const MAX_SEED_USER_SCAN_CHARS = 8000;
 const rowFeatureCache = new WeakMap();
 const wordBoundaryRegexCache = new Map();
+const memoryProjectColCache = new WeakMap();
+
+function hasMemoryProjectColumn(db) {
+    if (!db || typeof db.prepare !== 'function') return false;
+    if (memoryProjectColCache.has(db)) return memoryProjectColCache.get(db);
+    let hasCol = false;
+    try {
+        const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
+        hasCol = Array.isArray(cols) && cols.some(c => c && c.name === 'project');
+    } catch {
+        hasCol = false;
+    }
+    memoryProjectColCache.set(db, hasCol);
+    return hasCol;
+}
 
 const ALLOWED_MEMORY_SELECT_COLS = new Set([
     'id',
@@ -598,10 +613,15 @@ export function expandMultiHopBridges(db, options = {}) {
         candidateMap = new Map(),
         allCandidateRows = [],
         normCategory = null,
+        project = null,
+        isRowEligible = null,
         selectCols = 'id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob'
     } = options || {};
 
     const safeSelectCols = validateSelectCols(selectCols);
+    const eligibilityFn = typeof isRowEligible === 'function' ? isRowEligible : null;
+    const scopeProject = (typeof project === 'string' && project.trim()) ? project.trim() : null;
+    const hasProjCol = Boolean(scopeProject && hasMemoryProjectColumn(db));
 
     const makeNonTriggered = (ok = true) => ({
         ok,
@@ -766,6 +786,7 @@ export function expandMultiHopBridges(db, options = {}) {
         includeSuperseded: false,
         includeAllActive: true,
         category: normCategory,
+        project: scopeProject,
         selectCols: safeSelectCols,
         limit: 80
     });
@@ -776,6 +797,7 @@ export function expandMultiHopBridges(db, options = {}) {
             if (!Number.isFinite(numId) || excludedHop1Ids.has(numId)) continue;
             const mergedRow = (candidateMap instanceof Map ? candidateMap.get(numId) : null) || ftsRow;
             if (normCategory && mergedRow.category !== normCategory) continue;
+            if (eligibilityFn && !eligibilityFn(mergedRow)) continue;
             const rowSessionId = getItemFeatures(mergedRow).sessionId;
             if (dominantSessionId !== null && rowSessionId === dominantSessionId) continue;
             hop2Pool.set(numId, mergedRow);
@@ -795,6 +817,10 @@ export function expandMultiHopBridges(db, options = {}) {
             if (likeClauses.length > 0) {
                 let sql = `SELECT ${safeSelectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
                 const sqlParams = [];
+                if (hasProjCol) {
+                    sql += ` AND (project = ? OR project IS NULL)`;
+                    sqlParams.push(scopeProject);
+                }
                 if (normCategory) {
                     sql += ` AND category = ?`;
                     sqlParams.push(normCategory);
@@ -806,6 +832,7 @@ export function expandMultiHopBridges(db, options = {}) {
                     if (!Number.isFinite(numId) || excludedHop1Ids.has(numId)) continue;
                     const mergedRow = (candidateMap instanceof Map ? candidateMap.get(numId) : null) || fallbackRow;
                     if (normCategory && mergedRow.category !== normCategory) continue;
+                    if (eligibilityFn && !eligibilityFn(mergedRow)) continue;
                     const rowSessionId = getItemFeatures(mergedRow).sessionId;
                     if (dominantSessionId !== null && rowSessionId === dominantSessionId) continue;
                     hop2Pool.set(numId, mergedRow);
@@ -827,6 +854,7 @@ export function expandMultiHopBridges(db, options = {}) {
         if (!Number.isFinite(numId) || excludedHop1Ids.has(numId) || hop2Pool.has(numId)) continue;
         if (row.status && row.status !== 'ACTIVE') continue;
         if (normCategory && row.category !== normCategory) continue;
+        if (eligibilityFn && !eligibilityFn(row)) continue;
 
         const feat = getItemFeatures(row);
         if (dominantSessionId !== null && feat.sessionId === dominantSessionId) {
@@ -842,6 +870,7 @@ export function expandMultiHopBridges(db, options = {}) {
     for (const [numId, row] of hop2Pool.entries()) {
         if (row.status && row.status !== 'ACTIVE') continue;
         if (normCategory && row.category !== normCategory) continue;
+        if (eligibilityFn && !eligibilityFn(row)) continue;
         const feat = getItemFeatures(row);
         const rowSessionId = feat.sessionId;
 

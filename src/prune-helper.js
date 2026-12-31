@@ -64,10 +64,38 @@ function assistantMatches(normA, normB) {
     return normA === normB;
 }
 
+function tokenizeOrderedWords(text = '') {
+    if (!text) return [];
+    return String(text)
+        .toLowerCase()
+        .split(/[^a-z0-9_]+/)
+        .filter(w => w.length > 0);
+}
+
+function sharedTokenOrderMatches(seqA, seqB) {
+    if (!Array.isArray(seqA) || !Array.isArray(seqB)) return true;
+    const freqA = new Map();
+    for (const w of seqA) freqA.set(w, (freqA.get(w) || 0) + 1);
+    const freqB = new Map();
+    for (const w of seqB) freqB.set(w, (freqB.get(w) || 0) + 1);
+    const shared = new Set();
+    for (const [w, cnt] of freqA) {
+        if (cnt === freqB.get(w)) shared.add(w);
+    }
+    const orderA = seqA.filter(w => shared.has(w));
+    const orderB = seqB.filter(w => shared.has(w));
+    if (orderA.length !== orderB.length) return false;
+    for (let i = 0; i < orderA.length; i++) {
+        if (orderA[i] !== orderB[i]) return false;
+    }
+    return true;
+}
+
 /**
  * Post-Retrieval Pruning: Suppresses near-duplicate context items.
  * Precomputes word sets in O(K * L) to avoid repeated regex splitting in the pair loop.
- * Preserves structured turns whose ASSISTANT responses diverge.
+ * Preserves structured turns whose ASSISTANT responses diverge, preserves distinct nugget
+ * keys / item types, and preserves directional/ordered token relationships.
  * @param {Array<object>} items - Retrieved context chunks
  * @param {object} [options={}]
  * @param {number} [options.similarityThreshold=0.88]
@@ -90,6 +118,8 @@ export function prunePostRetrieval(items = [], options = {}) {
     const resultMeta = [];
 
     for (const item of items) {
+        const itemType = typeof item?.type === 'string' ? item.type : null;
+        const itemKey = (item && item.key !== undefined && item.key !== null) ? String(item.key) : null;
         const itemText = String(item?.content || item?.text || JSON.stringify(item));
         const userMatch = itemText.match(/\bUSER:\s*([\s\S]*?)(?:(?:\||\r?\n)\s*ASSISTANT:\s*([\s\S]*)|$)/i);
         const primaryText = userMatch ? userMatch[1] : itemText;
@@ -97,11 +127,27 @@ export function prunePostRetrieval(items = [], options = {}) {
             ? userMatch[2].replace(/\s+/g, ' ').trim().toLowerCase()
             : '';
         const setA = tokenizeWordSet(primaryText);
+        const orderedSeqA = tokenizeOrderedWords(primaryText);
         let isDuplicate = false;
-        if (setA.size >= (userMatch ? 6 : 1)) {
+        if (itemType === 'nugget') {
+            if (itemKey !== null) {
+                for (let i = 0; i < resultMeta.length; i++) {
+                    const prev = resultMeta[i];
+                    if (prev.itemType === 'nugget' && prev.itemKey === itemKey) {
+                        isDuplicate = true;
+                        break;
+                    }
+                }
+            }
+        } else if (setA.size >= (userMatch ? 6 : 1)) {
             for (let i = 0; i < resultMeta.length; i++) {
                 const prev = resultMeta[i];
+                if (prev.itemType === 'nugget') continue;
+                if (itemType && prev.itemType && itemType !== prev.itemType) continue;
                 if (jaccardSimilaritySets(setA, prev.set) > threshold) {
+                    if (!sharedTokenOrderMatches(orderedSeqA, prev.orderedSeq)) {
+                        continue;
+                    }
                     if (userMatch || prev.isStructured) {
                         if (assistantMatches(assistantNorm, prev.assistantNorm)) {
                             isDuplicate = true;
@@ -118,6 +164,9 @@ export function prunePostRetrieval(items = [], options = {}) {
             result.push(item);
             resultMeta.push({
                 set: setA,
+                orderedSeq: orderedSeqA,
+                itemType,
+                itemKey,
                 isStructured: Boolean(userMatch),
                 assistantNorm
             });

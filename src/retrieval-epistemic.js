@@ -15,6 +15,47 @@ import {
     extractDialogueTurns
 } from './retrieval-lexical.js';
 import { sliceUtf16Safe, parseSessionId } from './text-utils.js';
+import { parseUtcTimestamp } from './sqlite-engine.js';
+
+function normalizeEpistemicIdKey(rawId) {
+    if (typeof rawId === 'number' && Number.isFinite(rawId)) return rawId;
+    if (typeof rawId === 'string') {
+        const trimmed = rawId.trim();
+        if (trimmed !== '') {
+            const n = Number(trimmed);
+            if (Number.isFinite(n)) return n;
+            return trimmed;
+        }
+        return rawId;
+    }
+    return String(rawId ?? '');
+}
+
+function compareEpistemicIds(idA, idB) {
+    const aNum = typeof idA === 'number' && Number.isFinite(idA);
+    const bNum = typeof idB === 'number' && Number.isFinite(idB);
+    if (aNum && bNum) return idA - idB;
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    return String(idA ?? '').localeCompare(String(idB ?? ''), undefined, { numeric: true });
+}
+
+function compareEpistemicChronology(a, b) {
+    const ta = parseUtcTimestamp(a?.created_at)?.getTime();
+    const tb = parseUtcTimestamp(b?.created_at)?.getTime();
+    const aValid = typeof ta === 'number' && Number.isFinite(ta);
+    const bValid = typeof tb === 'number' && Number.isFinite(tb);
+    if (aValid !== bValid) return aValid ? -1 : 1;
+    if (aValid && bValid && ta !== tb) return ta - tb;
+    return compareEpistemicIds(a?.id, b?.id);
+}
+
+const EXPLICIT_METRIC_LABELS = new Set([
+    'port', 'ports', 'timeout', 'limit', 'limits', 'quota', 'threshold',
+    'retries', 'retry', 'ttl', 'replicas', 'replica', 'workers', 'worker',
+    'threads', 'thread', 'connections', 'latency', 'interval', 'capacity',
+    'shards', 'shard', 'nodes', 'node', 'instances', 'instance', 'rate',
+    'budget', 'size', 'count', 'version', 'weight', 'batch', 'concurrency'
+]);
 
 const lineageStmtCache = new WeakMap();
 
@@ -190,7 +231,7 @@ function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
             effectivePrevWord &&
             effectivePrevWord.length >= 3 &&
             !STOP_WORDS.has(effectivePrevWord) &&
-            !GENERIC_INFRA_WORDS.has(effectivePrevWord) &&
+            (!GENERIC_INFRA_WORDS.has(effectivePrevWord) || EXPLICIT_METRIC_LABELS.has(effectivePrevWord)) &&
             !METRIC_LABEL_LINK_WORDS.has(effectivePrevWord) &&
             !ordinalWords.has(effectivePrevWord)
         )
@@ -200,7 +241,7 @@ function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
             nextWord &&
             nextWord.length >= 3 &&
             !STOP_WORDS.has(nextWord) &&
-            !GENERIC_INFRA_WORDS.has(nextWord) &&
+            (!GENERIC_INFRA_WORDS.has(nextWord) || EXPLICIT_METRIC_LABELS.has(nextWord)) &&
             !METRIC_LABEL_LINK_WORDS.has(nextWord) &&
             !ordinalWords.has(nextWord)
         )
@@ -276,7 +317,8 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
     const memoryItems = activeItems.filter(it => it.type === 'memory' && (it.status || 'ACTIVE') === 'ACTIVE');
     if (memoryItems.length < 2) return conflicts;
 
-    const NEGATIVE_REGEX = /\b(never|must\s+not|do\s+not|don't|forbid|forbidden|prohibit|prohibited|disabled|disable|false|disallow|ban|banned|reject|deprecated)\b/i;
+    const NEGATED_AFFIRMATIVE_REGEX = /\b(?:(?:is|are|was|were|be|been|being)\s+not|isn't|aren't|wasn't|weren't|not)\s+(?:always|required|mandatory|enabled|enable|true|allow|allowed|permitted|supported|recommended|standard|active)\b/gi;
+    const NEGATIVE_REGEX = /\b(never|must\s+not|do\s+not|don't|does\s+not|doesn't|did\s+not|didn't|cannot|can't|won't|will\s+not|should\s+not|shouldn't|forbid|forbidden|prohibit|prohibited|disabled|disable|false|disallow|ban|banned|reject|deprecated)\b/i;
     const STRONG_EXPERIENCE_NEG_REGEX = /\b(never\s+(?:(?:actually|really|previously|personally|ever|even|yet)\s+)?[a-z]{2,}(?:ed|en|t|d|ne)\b|starting\s+from\s+scratch|(?:have\s+not|haven't)\s+(?:(?:ever|yet|actually|personally)\s+)?[a-z]{2,}(?:ed|en|t|d|ne)\b)\b/i;
     const AFFIRMATIVE_REGEX = /\b(always|must|required|mandatory|enabled|enable|true|allow|allowed|standard|active)\b/i;
     const ORDINAL_CONTEXT_WORDS = new Set([
@@ -321,17 +363,23 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
             }
             negTokens = extractSubjectTokens(windows.join(' '), false);
         }
+        const hasNegatedAff = !isLongDialogueItem && NEGATED_AFFIRMATIVE_REGEX.test(userSegment);
+        NEGATED_AFFIRMATIVE_REGEX.lastIndex = 0;
+        const affScrubbedSegment = !isLongDialogueItem
+            ? userSegment.replace(NEGATED_AFFIRMATIVE_REGEX, ' ')
+            : '';
         return {
-            id: Number(item.id),
-            lineageIds: new Set((item.lineage || []).map(l => Number(l.id))),
+            id: normalizeEpistemicIdKey(item.id),
+            created_at: item.created_at || null,
+            lineageIds: new Set((item.lineage || []).map(l => normalizeEpistemicIdKey(l.id))),
             tokens: extractSubjectTokens(content, isDialogue),
             negTokens,
             userExcerpt: sliceUtf16Safe(String(userSegment || '').replace(/\s+/g, ' ').trim(), 140),
             isDialogue,
             isLong: isLongDialogueItem,
             negStrong,
-            negShort: !isLongDialogueItem && NEGATIVE_REGEX.test(userSegment),
-            affShort: !isLongDialogueItem && AFFIRMATIVE_REGEX.test(userSegment),
+            negShort: !isLongDialogueItem && (hasNegatedAff || NEGATIVE_REGEX.test(userSegment)),
+            affShort: !isLongDialogueItem && AFFIRMATIVE_REGEX.test(affScrubbedSegment),
             nums: !isLongDialogueItem ? extractNormalizedMetrics(userSegment, ORDINAL_CONTEXT_WORDS, false) : []
         };
     });
@@ -403,8 +451,9 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
             }
 
             if (polarityConflict || numericConflict) {
-                const newerId = Math.max(a.id, b.id);
-                const olderId = Math.min(a.id, b.id);
+                const [olderItem, newerItem] = compareEpistemicChronology(a, b) <= 0 ? [a, b] : [b, a];
+                const newerId = newerItem.id;
+                const olderId = olderItem.id;
                 if (isLongDialogue) {
                     const negItem = negA ? a : b;
                     const affItem = negA ? b : a;
@@ -413,6 +462,7 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
                     if (!prev || strength > prev._strength) {
                         bestLongConflictByNegId.set(negItem.id, {
                             _strength: strength,
+                            _newerItem: newerItem,
                             entry: {
                                 memory_ids: [olderId, newerId],
                                 newer_id: newerId,
@@ -427,6 +477,7 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
                     const strength = (polarityConflict ? 0.5 : 0.35) + (subjectJaccard * 2.0) + (sharedSubjects.length * 0.15);
                     shortConflicts.push({
                         _strength: strength,
+                        _newerItem: newerItem,
                         entry: {
                             memory_ids: [olderId, newerId],
                             newer_id: newerId,
@@ -451,7 +502,7 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
 
     if (shortConflicts.length > 0) {
         const cappedShort = shortConflicts
-            .sort((x, y) => (y._strength - x._strength) || (y.entry.newer_id - x.entry.newer_id))
+            .sort((x, y) => (y._strength - x._strength) || compareEpistemicChronology(y._newerItem, x._newerItem))
             .slice(0, MAX_SHORT_CONFLICTS)
             .map(x => x.entry);
         conflicts.push(...cappedShort);
@@ -504,21 +555,23 @@ export function computeUnattestedQueryTerms(distinctiveTerms = [], packedItems =
         return [];
     }
     const packedUserStems = new Set();
+    let hasMemoryItem = false;
     for (const r of packedItems) {
         if (!r || (r.type !== undefined && r.type !== 'memory')) continue;
+        hasMemoryItem = true;
         if (r._userStems instanceof Set && (r._userStems.size > 0 || r._hasDialogueTurn === true)) {
             for (const s of r._userStems) packedUserStems.add(s);
         } else {
             addTokenizedStems(extractUserSegmentOnly(r.content || ''), packedUserStems);
         }
     }
-    if (packedUserStems.size === 0) return [];
+    if (!hasMemoryItem) return [];
     return distinctiveTerms.filter(t => {
         const clean = String(t || '').trim().toLowerCase();
         if (!isAttrTermEligible(clean)) return false;
         const stems = expandQueryTermStems(clean);
         if (stems.length === 0) return false;
-        return !stems.every(s => packedUserStems.has(s));
+        return packedUserStems.size === 0 ? true : !stems.every(s => packedUserStems.has(s));
     });
 }
 
@@ -578,8 +631,8 @@ export function computeCorpusUnattestedTerms(distinctiveTerms = [], allCandidate
 export function detectTemporalUpdates(activeItems = [], domainTerms = []) {
     const memoryItems = activeItems
         .filter(it => it.type === 'memory' && (it.status || 'ACTIVE') === 'ACTIVE')
-        .slice()
-        .sort((a, b) => Number(a.id) - Number(b.id));
+        .map(it => ({ ...it, _normId: normalizeEpistemicIdKey(it.id) }))
+        .sort((a, b) => compareEpistemicChronology({ id: a._normId, created_at: a.created_at }, { id: b._normId, created_at: b.created_at }));
     if (memoryItems.length < 2) return [];
 
     const ORDINAL_WORDS = new Set([
@@ -614,8 +667,9 @@ export function detectTemporalUpdates(activeItems = [], domainTerms = []) {
     const prepared = memoryItems.map(it => {
         const userText = extractUserClause(it.content);
         return {
-            id: Number(it.id),
-            lineageIds: new Set((it.lineage || []).map(l => Number(l.id))),
+            id: it._normId,
+            created_at: it.created_at || null,
+            lineageIds: new Set((it.lineage || []).map(l => normalizeEpistemicIdKey(l.id))),
             stems: extractStems(userText),
             hasTransition: STATE_TRANSITION_REGEX.test(userText),
             metrics: extractNormalizedMetrics(userText, ORDINAL_WORDS, true),
@@ -676,6 +730,7 @@ export function detectTemporalUpdates(activeItems = [], domainTerms = []) {
             if (!prev || strength > prev._strength) {
                 bestByNewerId.set(newer.id, {
                     _strength: strength,
+                    _newerItem: newer,
                     entry: {
                         older_id: older.id,
                         newer_id: newer.id,
@@ -689,7 +744,7 @@ export function detectTemporalUpdates(activeItems = [], domainTerms = []) {
     }
 
     return [...bestByNewerId.values()]
-        .sort((a, b) => (b.entry.newer_id - a.entry.newer_id) || (b._strength - a._strength))
+        .sort((a, b) => compareEpistemicChronology(b._newerItem, a._newerItem) || (b._strength - a._strength))
         .slice(0, 3)
         .map(x => x.entry);
 }
@@ -1133,12 +1188,16 @@ export function evaluateAttributeGrounding(
     const unattestedAttrCosCeiling = 0.50 + 0.045 * extremeLogScale;
 
     let status = 'GROUNDED';
+    const hasZeroUserEvidence = packedUserStems.size === 0 && queryStemSet.size >= 1;
     if (
-        queryStemSet.size >= 3 &&
-        rawCos < unsupportedCosCeiling &&
+        (hasZeroUserEvidence && rawCos < unsupportedCosCeiling) ||
         (
-            (uniqueAnchorStemCount === 0 && maxJointCoverage <= 0.25) ||
-            (uniqueUnattestedStemCount >= 2 && maxJointCoverage <= 0.34)
+            queryStemSet.size >= 3 &&
+            rawCos < unsupportedCosCeiling &&
+            (
+                (uniqueAnchorStemCount === 0 && maxJointCoverage <= 0.25) ||
+                (uniqueUnattestedStemCount >= 2 && maxJointCoverage <= 0.34)
+            )
         )
     ) {
         status = 'UNSUPPORTED';

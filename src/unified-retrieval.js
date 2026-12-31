@@ -26,7 +26,9 @@ import {
     cosineSimilarity,
     getParsedEmbedding,
     searchMemoryFts,
+    selectScopedNuggets,
     isHydraEnabled,
+    isHydraTestPushAllowed,
     queryHydraProjectContext,
     parseUtcTimestamp
 } from './sqlite-engine.js';
@@ -232,7 +234,7 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
                     if (cand.score < 0.50) continue;
                     const textLower = `${cand.content || ''} ${cand.lineageText || ''}`.toLowerCase();
                     const candStems = cand._stems || new Set(textLower.split(/[^a-z0-9_]+/).filter(w => w.length >= 2).map(stemToken));
-                    const newlyCovered = [...uncovered].filter(t => candStems.has(t) || textLower.includes(t));
+                    const newlyCovered = [...uncovered].filter(t => candStems.has(t) || hasBoundaryMatch(textLower, t));
                     if (newlyCovered.length === 0) continue;
                     const sessionMatch = textLower.match(/\bsession\s+(\d+)\b/);
                     const sessionTag = sessionMatch ? sessionMatch[1] : null;
@@ -351,7 +353,9 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
         let bodyText = prunePreSynthesis(item.content || '', {
             maxChars: maxBodyChars
         }).trim();
-        if (item.lineage && item.lineage.length > 1) {
+        const rawBodyBeforeLineage = bodyText;
+        const allowItemLineage = Boolean(item._temporalMode && item.lineage && item.lineage.length > 1);
+        if (allowItemLineage) {
             const chainSummary = item.lineage
                 .map(step => {
                     const stepBody = prunePreSynthesis(String(step.content || ''), { maxChars: 240 }).trim();
@@ -362,6 +366,7 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
         }
         let entryText = `### [${item.type.toUpperCase()}] ${item.title} (Score: ${(item.score * 100).toFixed(1)}%)\n${bodyText}\n\n---\n`;
         let itemTokens = estimateTokens(entryText);
+        let retainedBodyForGrounding = rawBodyBeforeLineage;
 
         if (currentTokens + itemTokens > effectiveLimitTokens) {
             if (packed.length > 0) {
@@ -374,11 +379,14 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
             if (remainingBodyChars >= 8) {
                 bodyText = sliceUtf16Safe(bodyText, remainingBodyChars).trimEnd();
                 entryText = `${entryPrefix}${bodyText}${entrySuffix}`;
+                retainedBodyForGrounding = bodyText;
             } else {
                 entryText = clampTextToTokenBudget(entryText, effectiveLimitTokens);
+                retainedBodyForGrounding = extractBodyFromPackedEntry(entryText);
             }
             if (estimateTokens(entryText) > effectiveLimitTokens) {
                 entryText = clampTextToTokenBudget(entryText, effectiveLimitTokens);
+                retainedBodyForGrounding = extractBodyFromPackedEntry(entryText);
             }
             itemTokens = estimateTokens(entryText);
             if (!entryText || itemTokens > effectiveLimitTokens) {
@@ -393,9 +401,12 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
             break;
         }
 
+        const packedItem = item.type === 'memory'
+            ? buildRetainedEvidenceItem(item, retainedBodyForGrounding)
+            : item;
         packed.push(entryText);
         currentTokens += itemTokens;
-        packedItems.push(item);
+        packedItems.push(packedItem);
         citations.push({
             type: item.type,
             id: item.id || null,
@@ -404,7 +415,7 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
             title: item.title,
             score: Number(item.score.toFixed(3)),
             status: item.status || 'ACTIVE',
-            ...(item.lineage && item.lineage.length > 1 ? { lineage: item.lineage } : {})
+            ...(allowItemLineage ? { lineage: item.lineage } : {})
         });
     }
 
@@ -452,6 +463,66 @@ function addCompoundTokens(text, targetSet) {
         targetSet.add(m[0]);
         targetSet.add(stemToken(m[0]));
     }
+}
+
+function escapeRegExp(s) {
+    return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const boundaryRegexCache = new Map();
+
+function hasBoundaryMatch(haystack, needle) {
+    if (!haystack || !needle) return false;
+    const h = typeof haystack === 'string' ? haystack : String(haystack);
+    const n = String(needle).toLowerCase();
+    if (!n) return false;
+    if (!h.includes(n)) return false;
+    let re = boundaryRegexCache.get(n);
+    if (!re) {
+        const startB = /^[a-z0-9_]/i.test(n) ? '(?<![a-z0-9_])' : '';
+        const endB = /[a-z0-9_]$/i.test(n) ? '(?![a-z0-9_])' : '';
+        re = new RegExp(`${startB}${escapeRegExp(n)}${endB}`, 'i');
+        if (boundaryRegexCache.size < 2000) boundaryRegexCache.set(n, re);
+    }
+    return re.test(h);
+}
+
+const memoryProjectColCache = new WeakMap();
+
+function hasMemoryProjectColumn(db) {
+    if (!db || typeof db.prepare !== 'function') return false;
+    if (memoryProjectColCache.has(db)) return memoryProjectColCache.get(db);
+    let hasCol = false;
+    try {
+        const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
+        hasCol = Array.isArray(cols) && cols.some(c => c && c.name === 'project');
+    } catch {
+        hasCol = false;
+    }
+    memoryProjectColCache.set(db, hasCol);
+    return hasCol;
+}
+
+function buildRetainedEvidenceItem(item, retainedBody) {
+    const cleanBody = String(retainedBody ?? '');
+    const origContent = String(item?.content ?? '').trim();
+    if (cleanBody === origContent) return item;
+    const parsed = extractDialogueTurns(cleanBody);
+    return {
+        ...item,
+        content: cleanBody,
+        _stems: undefined,
+        _userStems: undefined,
+        _userRaw: undefined,
+        _hasDialogueTurn: parsed.hasDialogue
+    };
+}
+
+function extractBodyFromPackedEntry(entryText) {
+    const str = String(entryText || '');
+    const nlIdx = str.indexOf('\n');
+    if (nlIdx < 0) return '';
+    return str.slice(nlIdx + 1).replace(/\n\n---\n?\s*$/, '').trimEnd();
 }
 
 function normalizeMemoryItemIdKey(rawId) {
@@ -544,7 +615,8 @@ function formatCluePackedEntry(item, isLargeEpisodic, rankIdx) {
         ? (rankIdx < 8 ? 680 : (rankIdx < 20 ? 440 : 320))
         : 4000;
     let bodyText = prunePreSynthesis(item.content || '', { maxChars: maxBodyChars }).trim();
-    if (item.lineage && item.lineage.length > 1) {
+    const rawBodyBeforeLineage = bodyText;
+    if (item._temporalMode && item.lineage && item.lineage.length > 1) {
         const chainSummary = item.lineage
             .map(step => {
                 const stepBody = prunePreSynthesis(String(step.content || ''), { maxChars: 240 }).trim();
@@ -554,7 +626,7 @@ function formatCluePackedEntry(item, isLargeEpisodic, rankIdx) {
         bodyText += `\n> **Lineage History (${item.lineage.length} versions)**: ${chainSummary}`;
     }
     const entryText = `### [${item.type.toUpperCase()}] ${item.title} (Score: ${(item.score * 100).toFixed(1)}%)\n${bodyText}\n\n---\n`;
-    return { entryText, tokens: estimateTokens(entryText) };
+    return { entryText, tokens: estimateTokens(entryText), retainedBody: rawBodyBeforeLineage };
 }
 
 /**
@@ -588,10 +660,14 @@ export function executeBathysConditionalClueRetry({
     isWildcard = false,
     sequenceOrderMode = false,
     normCategory = null,
+    project = null,
     queryEmbedding = null,
     hasRealQueryEmbedding = false,
     rowApprovalFilter = null,
-    snapshotIds = null
+    snapshotIds = null,
+    lockedRowMap = null,
+    hop1MetaById = null,
+    temporalMode = false
 } = {}) {
     const safeLimitTokens = (Number.isFinite(Number(limitTokens)) && Number(limitTokens) > 0)
         ? Math.floor(Number(limitTokens))
@@ -806,10 +882,58 @@ export function executeBathysConditionalClueRetry({
         }
     }
 
-    if (db) {
+    const scopeProject = (typeof project === 'string' && project.trim()) ? project.trim() : null;
+    const hasLockedSnapshot = lockedRowMap instanceof Map;
+    if (hasLockedSnapshot) {
+        for (const [lid, row] of lockedRowMap.entries()) {
+            const numId = Number(lid);
+            if (!Number.isFinite(numId) || packedIdSet.has(numId) || unpackedPool.has(numId)) continue;
+            if (!isAllowedBySnapshot(numId)) continue;
+            if (normCategory && row.category !== normCategory) continue;
+            if (typeof rowApprovalFilter === 'function' && !rowApprovalFilter(row)) continue;
+            const hop1Meta = hop1MetaById instanceof Map ? hop1MetaById.get(numId) : null;
+            if (hop1Meta && hop1Meta._rejectedInHop1) continue;
+            let rawCos = null;
+            let semSim = 0.42;
+            let usedRealSim = false;
+            if (hasRealQueryEmbedding && queryEmbedding) {
+                const rVec = getParsedEmbedding(row.embedding, row.embedding_blob);
+                if (rVec && rVec.length === queryEmbedding.length && !isSyntheticConstantVector(rVec)) {
+                    rawCos = cosineSimilarity(queryEmbedding, rVec);
+                    semSim = calibrateQuerySimilarity(rawCos, { queryVec: queryEmbedding });
+                    usedRealSim = true;
+                }
+            }
+            const effectiveScore = hop1Meta
+                ? Number(hop1Meta.score ?? 0)
+                : Math.max(0, Math.min(0.84, semSim));
+            const effectiveRawScore = hop1Meta
+                ? Number(hop1Meta.rawScore ?? hop1Meta.score ?? 0)
+                : Math.max(0, Math.min(0.84, semSim));
+            rowById.set(numId, row);
+            unpackedPool.set(numId, {
+                type: 'memory',
+                id: numId,
+                category: row.category || 'decision',
+                status: row.status || 'ACTIVE',
+                created_at: row.created_at || null,
+                provenance: row.provenance || null,
+                title: `Memory #${numId} (${row.category || 'decision'})`,
+                content: row.content || '',
+                tags: row.tags || null,
+                score: effectiveScore,
+                rawScore: effectiveRawScore,
+                rawSemanticScore: hop1Meta ? hop1Meta.rawSemanticScore : rawCos,
+                _isEntityOnlyIsotropicNeighbor: Boolean(hop1Meta?._isEntityOnlyIsotropicNeighbor),
+                _clueFtsFallback: !hop1Meta && !usedRealSim,
+                _temporalMode: Boolean(temporalMode)
+            });
+        }
+    } else if (db) {
         try {
             const ftsTerms = [...new Set(subClues.flatMap(c => c.terms))].slice(0, 8);
             if (ftsTerms.length > 0 && (!hasSnapScope || snapIdList.length > 0)) {
+                const hasProjCol = Boolean(scopeProject && hasMemoryProjectColumn(db));
                 const clueProvCol = hasProvenanceColumn(db) ? ', provenance' : '';
                 const clueSelectCols = `id, category, content, tags, status, created_at${clueProvCol}, embedding, embedding_blob`;
                 let ftsRows = null;
@@ -820,6 +944,10 @@ export function executeBathysConditionalClueRetry({
                         const ph = batch.map(() => '?').join(',');
                         let snapSql = `SELECT ${clueSelectCols} FROM ide_agent_memory WHERE status = 'ACTIVE' AND id IN (${ph})`;
                         const snapParams = [...batch];
+                        if (hasProjCol) {
+                            snapSql += ` AND (project = ? OR project IS NULL)`;
+                            snapParams.push(scopeProject);
+                        }
                         if (normCategory) {
                             snapSql += ` AND category = ?`;
                             snapParams.push(normCategory);
@@ -832,6 +960,7 @@ export function executeBathysConditionalClueRetry({
                         includeSuperseded: false,
                         includeAllActive: true,
                         category: normCategory,
+                        project: scopeProject,
                         selectCols: clueSelectCols,
                         limit: 48
                     });
@@ -845,15 +974,27 @@ export function executeBathysConditionalClueRetry({
                         if (typeof rowApprovalFilter === 'function' && !rowApprovalFilter(row)) {
                             continue;
                         }
+                        const hop1Meta = hop1MetaById instanceof Map ? hop1MetaById.get(numId) : null;
+                        if (hop1Meta && hop1Meta._rejectedInHop1) {
+                            continue;
+                        }
                         let rawCos = null;
                         let semSim = 0.42;
+                        let usedRealSim = false;
                         if (hasRealQueryEmbedding && queryEmbedding) {
                             const rVec = getParsedEmbedding(row.embedding, row.embedding_blob);
                             if (rVec && rVec.length === queryEmbedding.length && !isSyntheticConstantVector(rVec)) {
                                 rawCos = cosineSimilarity(queryEmbedding, rVec);
                                 semSim = calibrateQuerySimilarity(rawCos, { queryVec: queryEmbedding });
+                                usedRealSim = true;
                             }
                         }
+                        const effectiveScore = hop1Meta
+                            ? Number(hop1Meta.score ?? 0)
+                            : Math.max(0, Math.min(0.84, semSim));
+                        const effectiveRawScore = hop1Meta
+                            ? Number(hop1Meta.rawScore ?? hop1Meta.score ?? 0)
+                            : Math.max(0, Math.min(0.84, semSim));
                         rowById.set(numId, row);
                         unpackedPool.set(numId, {
                             type: 'memory',
@@ -865,9 +1006,12 @@ export function executeBathysConditionalClueRetry({
                             title: `Memory #${numId} (${row.category || 'decision'})`,
                             content: row.content || '',
                             tags: row.tags || null,
-                            score: Math.max(0, Math.min(0.84, semSim)),
-                            rawScore: Math.max(0, Math.min(0.84, semSim)),
-                            rawSemanticScore: rawCos
+                            score: effectiveScore,
+                            rawScore: effectiveRawScore,
+                            rawSemanticScore: hop1Meta ? hop1Meta.rawSemanticScore : rawCos,
+                            _isEntityOnlyIsotropicNeighbor: Boolean(hop1Meta?._isEntityOnlyIsotropicNeighbor),
+                            _clueFtsFallback: !hop1Meta && !usedRealSim,
+                            _temporalMode: Boolean(temporalMode)
                         });
                     }
                 }
@@ -1069,8 +1213,15 @@ export function executeBathysConditionalClueRetry({
                 if (conflictedIdSet.has(existingKey)) continue;
                 if (rescuedIds.includes(existingKey)) continue;
                 const exScore = Number(existing.score || 0);
-                // Pareto eviction floor: never displace an item unless verified joint support score exceeds its score
-                if (vc.supportScore < exScore) continue;
+                // Pareto eviction floor: unembedded synthetic fallback rows (0.42) or low-base/isotropic rows
+                // may fill slack budget but must never displace higher-scored Hop-1 items.
+                const canEvictExisting =
+                    !vc.cand._clueFtsFallback &&
+                    !vc.cand._isEntityOnlyIsotropicNeighbor &&
+                    Number.isFinite(immutableBase) &&
+                    immutableBase >= 0.46 &&
+                    vc.supportScore >= exScore;
+                if (!canEvictExisting) continue;
                 const exFeat = extractClueItemStems(existing);
                 // Protect items that share a bridge entity with incoming `vc` or across >= 2 packed items
                 const isActiveBridgePartner = [...bridgeStemSet].some(
@@ -1136,7 +1287,8 @@ export function executeBathysConditionalClueRetry({
 
         // Append at tail so pinned top-ranked precision (Hit@1 on small packs, top-5 on >=6 items) never degrades
         const safeInsertIdx = packed.packedItems.length;
-        packed.packedItems.splice(safeInsertIdx, 0, boostedItem);
+        const retainedBoostedItem = buildRetainedEvidenceItem(boostedItem, finalFormatted.retainedBody);
+        packed.packedItems.splice(safeInsertIdx, 0, retainedBoostedItem);
         packed.packedEntries.splice(safeInsertIdx, 0, finalFormatted.entryText);
         packed.citations.splice(safeInsertIdx, 0, {
             type: boostedItem.type,
@@ -1146,7 +1298,7 @@ export function executeBathysConditionalClueRetry({
             title: boostedItem.title,
             score: Number(boostedItem.score.toFixed(3)),
             status: boostedItem.status || 'ACTIVE',
-            ...(boostedItem.lineage && boostedItem.lineage.length > 1 ? { lineage: boostedItem.lineage } : {})
+            ...(boostedItem._temporalMode && boostedItem.lineage && boostedItem.lineage.length > 1 ? { lineage: boostedItem.lineage } : {})
         });
         packed.packedCount = packed.packedEntries.length;
         packed.contextText = exactPostContextText;
@@ -1753,6 +1905,16 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
     };
 
     const readFtsCountStrict = () => {
+        const docsizeCheck = db.prepare(
+            `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_memory_fts_docsize' LIMIT 1`
+        ).get();
+        if (docsizeCheck) {
+            const ftsRow = db.prepare(`SELECT COUNT(*) AS cnt FROM ide_agent_memory_fts_docsize`).get();
+            if (!ftsRow || !Number.isFinite(Number(ftsRow.cnt))) {
+                throw new Error('FTS5 docsize index count returned a non-finite value');
+            }
+            return Number(ftsRow.cnt);
+        }
         const tableCheck = db.prepare(
             `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_memory_fts' LIMIT 1`
         ).get();
@@ -1765,8 +1927,9 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
     };
 
     try {
+        const hasProjCol = Boolean(targetProject && hasMemoryProjectColumn(db));
         const changeStamp = !inTx ? readDbChangeStamp(db) : null;
-        const cacheKey = changeStamp ? `${changeStamp}|dim:${configuredDim}` : null;
+        const cacheKey = changeStamp ? `${changeStamp}|dim:${configuredDim}|proj:${targetProject || ''}` : null;
         const useTargetedSnapshotLoad = !normGov.lockCorpusIndex && normGov.hasSnapshotIds;
         let cachedStore = cacheKey ? manifestDbDigestCache.get(db) : null;
         const provCol = hasProvenanceColumn(db) ? ', provenance' : '';
@@ -1774,6 +1937,10 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
         if (useTargetedSnapshotLoad && (!cachedStore || cachedStore.cacheKey !== cacheKey)) {
             let countSql = `SELECT COUNT(*) AS cnt FROM ide_agent_memory WHERE status = 'ACTIVE'`;
             const countParams = [];
+            if (hasProjCol) {
+                countSql += ` AND (project = ? OR project IS NULL)`;
+                countParams.push(targetProject);
+            }
             if (normCategory) {
                 countSql += ` AND category = ?`;
                 countParams.push(normCategory);
@@ -1806,6 +1973,10 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
                     WHERE status = 'ACTIVE' AND id IN (${ph})
                 `;
                 const snapParams = [expectedBlobBytes, expectedBlobBytes, ...batch];
+                if (hasProjCol) {
+                    snapSql += ` AND (project = ? OR project IS NULL)`;
+                    snapParams.push(targetProject);
+                }
                 if (normCategory) {
                     snapSql += ` AND category = ?`;
                     snapParams.push(normCategory);
@@ -1827,6 +1998,10 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
 
             let oosSql = `SELECT id FROM ide_agent_memory WHERE status = 'ACTIVE'`;
             const oosParams = [];
+            if (hasProjCol) {
+                oosSql += ` AND (project = ? OR project IS NULL)`;
+                oosParams.push(targetProject);
+            }
             if (normCategory) {
                 oosSql += ` AND category = ?`;
                 oosParams.push(normCategory);
@@ -1837,7 +2012,7 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
             }
         } else {
             if (!cachedStore || cachedStore.cacheKey !== cacheKey) {
-                const allRows = db.prepare(`
+                let allSql = `
                     SELECT
                         id,
                         category,
@@ -1855,8 +2030,14 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
                         END AS embedding
                     FROM ide_agent_memory
                     WHERE status = 'ACTIVE'
-                    ORDER BY id ASC
-                `).all(expectedBlobBytes, expectedBlobBytes);
+                `;
+                const allParams = [expectedBlobBytes, expectedBlobBytes];
+                if (hasProjCol) {
+                    allSql += ` AND (project = ? OR project IS NULL)`;
+                    allParams.push(targetProject);
+                }
+                allSql += ` ORDER BY id ASC`;
+                const allRows = db.prepare(allSql).all(...allParams);
 
                 const measuredFtsCount = readFtsCountStrict();
                 const rowDigests = allRows.map((r) => ({
@@ -1899,15 +2080,11 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
                     `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_nuggets' LIMIT 1`
                 ).get();
                 if (nugTable) {
-                    const nugRows = db.prepare(
-                        `SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at ASC`
-                    ).all();
-                    const nugMap = new Map();
-                    for (const n of nugRows) nugMap.set(String(n.key), n);
-                    const sortedKeys = [...nugMap.keys()].sort();
-                    for (const k of sortedKeys) {
+                    const scopedNugs = selectScopedNuggets(db, targetProject);
+                    const sortedNugs = scopedNugs.slice().sort((a, b) => String(a.key).localeCompare(String(b.key)));
+                    for (const n of sortedNugs) {
+                        const k = String(n.key);
                         if (normGov.hasSnapshotNuggets && !normGov.snapshotNuggetSet.has(k)) continue;
-                        const n = nugMap.get(k);
                         nuggetDigests.push({
                             key: k,
                             kind: String(n.kind || 'project'),
@@ -2077,10 +2254,10 @@ export async function unifiedRetrieve({
             if (!trimmed) return 4000;
             const parsed = Number(trimmed);
             if (!Number.isFinite(parsed)) return 4000;
-            return Math.min(Math.max(100, Math.floor(parsed)), 32000);
+            return Math.min(Math.max(1, Math.floor(parsed)), 32000);
         }
         if (typeof raw === 'number' && Number.isFinite(raw)) {
-            return Math.min(Math.max(100, Math.floor(raw)), 32000);
+            return Math.min(Math.max(1, Math.floor(raw)), 32000);
         }
         return 4000;
     };
@@ -2096,7 +2273,8 @@ export async function unifiedRetrieve({
         ? extractQueryTokens(lowerQuery)
         : { queryTerms: [], domainTerms: [], distinctiveTerms: [] };
 
-    const temporalMode = include_lineage === true || (include_lineage !== false && !isWildcard && isTemporalOrLineageQuery(rawQuery));
+    const sequenceOrderAllowed = include_lineage !== false && !isWildcard && isSequenceOrderQuery(rawQuery);
+    const temporalMode = include_lineage === true || (include_lineage !== false && !isWildcard && (isTemporalOrLineageQuery(rawQuery) || sequenceOrderAllowed));
     const gov = normalizeGovernanceContract(
         governance,
         process.env.KRUSCH_EXCLUDE_DRIFTED === 'true'
@@ -2175,7 +2353,7 @@ export async function unifiedRetrieve({
                 `No SQLite database handle available for governed project '${targetProject}'.`
             );
         }
-        if (gov.expectedManifestHash !== null) {
+        if (gov.expectedManifestHash !== null && !(mode === 'state' || include_state)) {
             let liveManifest;
             try {
                 liveManifest = computeKnowledgeScopeManifest(preOpenedDb, {
@@ -2223,10 +2401,18 @@ export async function unifiedRetrieve({
     if (mode === 'state' || include_state) {
         const stateMaxTokens = mode === 'state'
             ? safeLimitTokens
-            : Math.max(36, Math.min(2400, Math.floor(safeLimitTokens * 0.44)));
+            : Math.max(1, Math.min(2400, Math.floor(safeLimitTokens * 0.44)));
         if (gov.active) {
-            let scopedManifest;
+            let scopedManifest = null;
+            const approvedMemRows = [];
+            const allowedNuggetRows = [];
+            let stateGovBlock = null;
+            let stateTxStarted = false;
             try {
+                if (!preOpenedDb.isTransaction) {
+                    preOpenedDb.exec('BEGIN');
+                    stateTxStarted = true;
+                }
                 scopedManifest = computeKnowledgeScopeManifest(preOpenedDb, {
                     project: targetProject,
                     category: normCategory,
@@ -2240,14 +2426,85 @@ export async function unifiedRetrieve({
                     lock_corpus_index: gov.lockCorpusIndex,
                     verify_live_file_hashes: gov.verifyLiveFileHashes
                 });
-            } catch (stateManErr) {
-                return buildGovernanceBlockResponse(
+                if (gov.expectedManifestHash !== null) {
+                    const expBuf = Buffer.from(gov.expectedManifestHash, 'hex');
+                    const actBuf = Buffer.from(scopedManifest.manifest_hash, 'hex');
+                    const hashesMatch = expBuf.length === actBuf.length && crypto.timingSafeEqual(expBuf, actBuf);
+                    if (!hashesMatch) {
+                        stateGovBlock = buildGovernanceBlockResponse(
+                            'MANIFEST_MISMATCH',
+                            `Knowledge-Scope Manifest hash mismatch for project \`${targetProject}\` (source fingerprint, index count, or approved chunk set drifted; human re-approval required).`,
+                            {
+                                actual_manifest_hash: scopedManifest.manifest_hash,
+                                drifted_ids: scopedManifest.drifted_ids,
+                                missing_snapshot_ids: scopedManifest.missing_snapshot_ids
+                            }
+                        );
+                    }
+                }
+                if (!stateGovBlock) {
+                    verifiedManifestHash = verifiedManifestHash || scopedManifest.manifest_hash;
+                    verifiedManifestApprovedIds = verifiedManifestApprovedIds || new Set(scopedManifest.approved_ids.map(Number));
+                    const hasProjColState = Boolean(targetProject && hasMemoryProjectColumn(preOpenedDb));
+                    if (scopedManifest.approved_ids.length > 0) {
+                        const sortedApprovedIds = [...scopedManifest.approved_ids].sort((a, b) => b - a);
+                        const provColState = hasProvenanceColumn(preOpenedDb) ? ', provenance' : '';
+                        for (let i = 0; i < sortedApprovedIds.length; i += 500) {
+                            const batch = sortedApprovedIds.slice(i, i + 500);
+                            const ph = batch.map(() => '?').join(',');
+                            let memStateSql = `SELECT id, category, content, status, created_at${provColState} FROM ide_agent_memory WHERE status = 'ACTIVE' AND id IN (${ph})`;
+                            const memStateParams = [...batch];
+                            if (hasProjColState) {
+                                memStateSql += ` AND (project = ? OR project IS NULL)`;
+                                memStateParams.push(targetProject);
+                            }
+                            if (normCategory) {
+                                memStateSql += ` AND category = ?`;
+                                memStateParams.push(normCategory);
+                            }
+                            approvedMemRows.push(...preOpenedDb.prepare(memStateSql).all(...memStateParams));
+                        }
+                    }
+                    approvedMemRows.sort((a, b) => Number(b.id) - Number(a.id));
+
+                    if (!normCategory && gov.allowNuggets) {
+                        const nugTable = preOpenedDb.prepare(
+                            `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_nuggets' LIMIT 1`
+                        ).get();
+                        if (nugTable) {
+                            const scopedNugs = selectScopedNuggets(preOpenedDb, targetProject);
+                            for (const n of scopedNugs) {
+                                if (gov.hasSnapshotNuggets && !gov.snapshotNuggetSet.has(String(n.key))) continue;
+                                allowedNuggetRows.push(n);
+                            }
+                            allowedNuggetRows.sort((a, b) => {
+                                const aHandoff = a.kind === 'handoff' ? 0 : 1;
+                                const bHandoff = b.kind === 'handoff' ? 0 : 1;
+                                if (aHandoff !== bHandoff) return aHandoff - bHandoff;
+                                const updCmp = String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+                                if (updCmp !== 0) return updCmp;
+                                return String(a.key).localeCompare(String(b.key));
+                            });
+                        }
+                    }
+                }
+            } catch (stateMatErr) {
+                stateGovBlock = buildGovernanceBlockResponse(
                     'MANIFEST_EVALUATION_ERROR',
-                    `Failed to evaluate governed project state manifest: ${stateManErr.message}`
+                    `Failed to evaluate and materialize governed project state: ${stateMatErr.message}`
                 );
+            } finally {
+                if (stateTxStarted) {
+                    try {
+                        preOpenedDb.exec('COMMIT');
+                    } catch {
+                        try { preOpenedDb.exec('ROLLBACK'); } catch {}
+                    }
+                }
             }
-            verifiedManifestHash = verifiedManifestHash || scopedManifest.manifest_hash;
-            verifiedManifestApprovedIds = verifiedManifestApprovedIds || new Set(scopedManifest.approved_ids.map(Number));
+            if (stateGovBlock) {
+                return stateGovBlock;
+            }
             const outOfScopeIds = Array.isArray(scopedManifest.out_of_scope_ids) ? scopedManifest.out_of_scope_ids : [];
             const govHeaderLine =
                 `# 🛡️ Knowledge-Scope Governed State: ${targetProject}\n` +
@@ -2255,57 +2512,6 @@ export async function unifiedRetrieve({
                 ` | **Filtered Drifted**: ${scopedManifest.drifted_ids.length}` +
                 ` | **Out-of-Scope**: ${outOfScopeIds.length}` +
                 ` | **Manifest**: \`${scopedManifest.manifest_hash.slice(0, 16)}...\`\n`;
-
-            const approvedMemRows = [];
-            if (scopedManifest.approved_ids.length > 0) {
-                const sortedApprovedIds = [...scopedManifest.approved_ids].sort((a, b) => b - a);
-                const provColState = hasProvenanceColumn(preOpenedDb) ? ', provenance' : '';
-                for (let i = 0; i < sortedApprovedIds.length; i += 500) {
-                    const batch = sortedApprovedIds.slice(i, i + 500);
-                    const ph = batch.map(() => '?').join(',');
-                    let memStateSql = `SELECT id, category, content, status, created_at${provColState} FROM ide_agent_memory WHERE status = 'ACTIVE' AND id IN (${ph})`;
-                    const memStateParams = [...batch];
-                    if (normCategory) {
-                        memStateSql += ` AND category = ?`;
-                        memStateParams.push(normCategory);
-                    }
-                    approvedMemRows.push(...preOpenedDb.prepare(memStateSql).all(...memStateParams));
-                }
-            }
-            approvedMemRows.sort((a, b) => Number(b.id) - Number(a.id));
-
-            const allowedNuggetRows = [];
-            if (!normCategory && gov.allowNuggets) {
-                try {
-                    const nugTable = preOpenedDb.prepare(
-                        `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_nuggets' LIMIT 1`
-                    ).get();
-                    if (nugTable) {
-                        let rawNugs = [];
-                        if (gov.hasSnapshotNuggets) {
-                            const reqKeys = [...gov.snapshotNuggetSet];
-                            for (let i = 0; i < reqKeys.length; i += 500) {
-                                const batch = reqKeys.slice(i, i + 500);
-                                const ph = batch.map(() => '?').join(',');
-                                rawNugs.push(...preOpenedDb.prepare(
-                                    `SELECT key, value, kind, updated_at FROM ide_agent_nuggets WHERE key IN (${ph}) ORDER BY updated_at ASC`
-                                ).all(...batch));
-                            }
-                            rawNugs.sort((a, b) => String(a.updated_at || '').localeCompare(String(b.updated_at || '')));
-                        } else {
-                            rawNugs = preOpenedDb.prepare(
-                                `SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at ASC LIMIT 250`
-                            ).all();
-                        }
-                        const nMap = new Map();
-                        for (const n of rawNugs) nMap.set(String(n.key), n);
-                        for (const [k, n] of [...nMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-                            if (gov.hasSnapshotNuggets && !gov.snapshotNuggetSet.has(k)) continue;
-                            allowedNuggetRows.push(n);
-                        }
-                    }
-                } catch {}
-            }
 
             const catOrder = ['invariant', 'decision', 'blocker', 'bug', 'lesson'];
             const catLabels = {
@@ -2422,6 +2628,7 @@ export async function unifiedRetrieve({
             try {
                 const stateRes = await compileProjectState({
                     project: targetProject,
+                    category: normCategory || undefined,
                     max_tokens: stateMaxTokens,
                     reserve_chars: mode === 'state' ? 0 : 7
                 });
@@ -2550,12 +2757,15 @@ export async function unifiedRetrieve({
     let activeDbRef = null;
     let checkCandidateRowApproval = null;
     let manifestRevalidateMismatch = null;
+    let lockedGovRowMap = null;
+    let hop1MetaById = null;
     if (targetProject) {
         let govSnapshotTxStarted = false;
         let govSnapshotDb = null;
         try {
             const db = preOpenedDb || await getProjectDb(targetProject);
             activeDbRef = db || null;
+            const hasProjCol = Boolean(db && targetProject && hasMemoryProjectColumn(db));
             if (db) {
                 if (gov.active && !db.isTransaction) {
                     try {
@@ -2564,7 +2774,7 @@ export async function unifiedRetrieve({
                         govSnapshotDb = db;
                     } catch {}
                 }
-                if (gov.active && gov.expectedManifestHash !== null) {
+                if (gov.active && (gov.expectedManifestHash !== null || !verifiedManifestHash)) {
                     let revalidatedManifest;
                     try {
                         revalidatedManifest = computeKnowledgeScopeManifest(db, {
@@ -2586,7 +2796,7 @@ export async function unifiedRetrieve({
                             `Failed to revalidate live Knowledge-Scope Manifest inside read snapshot: ${revalErr.message}`
                         );
                     }
-                    if (!manifestRevalidateMismatch) {
+                    if (!manifestRevalidateMismatch && gov.expectedManifestHash !== null) {
                         const expBuf = Buffer.from(gov.expectedManifestHash, 'hex');
                         const actBuf = Buffer.from(revalidatedManifest.manifest_hash, 'hex');
                         const hashesMatch = expBuf.length === actBuf.length && crypto.timingSafeEqual(expBuf, actBuf);
@@ -2604,6 +2814,9 @@ export async function unifiedRetrieve({
                             verifiedManifestHash = revalidatedManifest.manifest_hash;
                             verifiedManifestApprovedIds = new Set(revalidatedManifest.approved_ids.map(Number));
                         }
+                    } else if (!manifestRevalidateMismatch && revalidatedManifest) {
+                        verifiedManifestHash = revalidatedManifest.manifest_hash;
+                        verifiedManifestApprovedIds = new Set(revalidatedManifest.approved_ids.map(Number));
                     }
                 }
             }
@@ -2622,6 +2835,14 @@ export async function unifiedRetrieve({
                     if (!gov.active) return true;
                     const numId = Number(row?.id);
                     if (!Number.isFinite(numId) || numId <= 0) return false;
+                    if (String(row?.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') {
+                        filteredOutOfScopeIds.add(numId);
+                        return false;
+                    }
+                    if (verifiedManifestApprovedIds !== null && !verifiedManifestApprovedIds.has(numId)) {
+                        filteredOutOfScopeIds.add(numId);
+                        return false;
+                    }
                     if (rowApprovalMemo.has(numId)) {
                         return rowApprovalMemo.get(numId);
                     }
@@ -2639,9 +2860,13 @@ export async function unifiedRetrieve({
                             } else {
                                 try {
                                     if (!provLookupStmt) {
-                                        provLookupStmt = db.prepare(`SELECT id, provenance FROM ide_agent_memory WHERE id = ?`);
+                                        provLookupStmt = hasProjCol
+                                            ? db.prepare(`SELECT id, provenance FROM ide_agent_memory WHERE id = ? AND (project = ? OR project IS NULL)`)
+                                            : db.prepare(`SELECT id, provenance FROM ide_agent_memory WHERE id = ?`);
                                     }
-                                    const fetched = provLookupStmt.get(numId);
+                                    const fetched = hasProjCol
+                                        ? provLookupStmt.get(numId, targetProject)
+                                        : provLookupStmt.get(numId);
                                     if (fetched) {
                                         targetRow = { ...row, provenance: fetched.provenance };
                                     }
@@ -2665,14 +2890,20 @@ export async function unifiedRetrieve({
                 };
 
                 const sanitizeLineageChain = (chain) => {
-                    if (!gov.active || !Array.isArray(chain) || chain.length === 0) return chain;
-                    const kept = chain.filter(step => {
-                        if (String(step?.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') return false;
-                        if (verifiedManifestApprovedIds !== null && !verifiedManifestApprovedIds.has(Number(step?.id))) {
-                            return false;
-                        }
-                        return checkCandidateRowApproval(step);
-                    });
+                    if (!Array.isArray(chain) || chain.length === 0) return chain;
+                    let kept = chain;
+                    if (normCategory) {
+                        kept = kept.filter(step => !step?.category || step.category === normCategory);
+                    }
+                    if (gov.active) {
+                        kept = kept.filter(step => {
+                            if (String(step?.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') return false;
+                            if (verifiedManifestApprovedIds !== null && !verifiedManifestApprovedIds.has(Number(step?.id))) {
+                                return false;
+                            }
+                            return checkCandidateRowApproval(step);
+                        });
+                    }
                     return kept.map((step, idx) => ({ ...step, step: idx + 1 }));
                 };
 
@@ -2688,6 +2919,10 @@ export async function unifiedRetrieve({
                         const ph = batch.map(() => '?').join(',');
                         let sql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE' AND id IN (${ph})`;
                         const params = [...batch];
+                        if (hasProjCol) {
+                            sql += ` AND (project = ? OR project IS NULL)`;
+                            params.push(targetProject);
+                        }
                         if (normCategory) {
                             sql += ` AND category = ?`;
                             params.push(normCategory);
@@ -2706,6 +2941,10 @@ export async function unifiedRetrieve({
                     while (candidateMap.size < targetCount) {
                         let sql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
                         const params = [];
+                        if (hasProjCol) {
+                            sql += ` AND (project = ? OR project IS NULL)`;
+                            params.push(targetProject);
+                        }
                         if (normCategory) {
                             sql += ` AND category = ?`;
                             params.push(normCategory);
@@ -2770,6 +3009,10 @@ export async function unifiedRetrieve({
                     } else {
                         let memSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
                         const params = [];
+                        if (hasProjCol) {
+                            memSql += ` AND (project = ? OR project IS NULL)`;
+                            params.push(targetProject);
+                        }
                         if (normCategory) {
                             memSql += ` AND category = ?`;
                             params.push(normCategory);
@@ -2815,6 +3058,10 @@ export async function unifiedRetrieve({
                     } else {
                         let vecSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
                         const vecParams = [];
+                        if (hasProjCol) {
+                            vecSql += ` AND (project = ? OR project IS NULL)`;
+                            vecParams.push(targetProject);
+                        }
                         if (normCategory) {
                             vecSql += ` AND category = ?`;
                             vecParams.push(normCategory);
@@ -2835,7 +3082,9 @@ export async function unifiedRetrieve({
 
                     // 3b. Full-store lexical scan across SUPERSEDED rows and any deep ACTIVE rows beyond maxActiveVecScan
                     // Uses Porter-stemmed SQLite FTS5 BM25 index first (O(log N) at 1M+ token scale), with LIKE fallback
-                    const hasSuperseded = db.prepare(`SELECT 1 FROM ide_agent_memory WHERE status = 'SUPERSEDED' LIMIT 1`).get();
+                    const hasSuperseded = hasProjCol
+                        ? db.prepare(`SELECT 1 FROM ide_agent_memory WHERE status = 'SUPERSEDED' AND (project = ? OR project IS NULL) LIMIT 1`).get(targetProject)
+                        : db.prepare(`SELECT 1 FROM ide_agent_memory WHERE status = 'SUPERSEDED' LIMIT 1`).get();
                     const searchTerms = domainTerms.length > 0 ? domainTerms : queryTerms;
                     if (searchTerms.length > 0 && (hasSuperseded || hasMoreActiveBeyondScan)) {
                         let lexRows = null;
@@ -2848,6 +3097,10 @@ export async function unifiedRetrieve({
                                     const ph = batch.map(() => '?').join(',');
                                     let supSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE status = 'SUPERSEDED' AND id IN (${ph})`;
                                     const supParams = [...batch];
+                                    if (hasProjCol) {
+                                        supSql += ` AND (project = ? OR project IS NULL)`;
+                                        supParams.push(targetProject);
+                                    }
                                     if (normCategory) {
                                         supSql += ` AND category = ?`;
                                         supParams.push(normCategory);
@@ -2863,6 +3116,7 @@ export async function unifiedRetrieve({
                                 includeSuperseded: Boolean(hasSuperseded),
                                 includeActiveBeforeId: (hasMoreActiveBeyondScan && Number.isFinite(minVecId)) ? minVecId : null,
                                 category: normCategory,
+                                project: targetProject,
                                 selectCols,
                                 limit: 300
                             });
@@ -2893,6 +3147,10 @@ export async function unifiedRetrieve({
                                     WHERE ${scopeClause}
                                 `;
                                 const sqlParams = [...matchParams];
+                                if (hasProjCol) {
+                                    lexSql += ` AND (project = ? OR project IS NULL)`;
+                                    sqlParams.push(targetProject);
+                                }
                                 if (normCategory) {
                                     lexSql += ` AND category = ?`;
                                     sqlParams.push(normCategory);
@@ -2917,9 +3175,13 @@ export async function unifiedRetrieve({
                                     const existing = candidateMap.get(Number(terminalActiveRow.id));
                                     const mergedTarget = existing || terminalActiveRow;
                                     if (!checkCandidateRowApproval(mergedTarget)) continue;
-                                    mergedTarget._lineageChain = sanitizeLineageChain(chain);
+                                    if (temporalMode) {
+                                        mergedTarget._lineageChain = sanitizeLineageChain(chain);
+                                    } else {
+                                        mergedTarget._lineageChain = null;
+                                    }
                                     candidateMap.set(Number(terminalActiveRow.id), mergedTarget);
-                                } else if (temporalMode && checkCandidateRowApproval(row)) {
+                                } else if (!gov.active && temporalMode && checkCandidateRowApproval(row)) {
                                     row._lineageChain = sanitizeLineageChain(chain);
                                     candidateMap.set(Number(row.id), row);
                                 }
@@ -2928,10 +3190,11 @@ export async function unifiedRetrieve({
                     }
 
                     // 3c. Stage 1B (v2.0): Two-Level Hierarchical Episode Rollups (O(E) panorama, deep pre-scan child rescue & directive pinning)
-                    // Bypassed strictly when gov.active === true so governed retrieval stays read-only & scope-isolated (C5-04).
-                    if (!gov.active) {
+                    // Bypassed strictly when gov.active === true or category filter is active so governed/restricted retrieval stays scope-isolated (C5-04).
+                    if (!gov.active && !normCategory) {
                         rollupSearchResult = searchEpisodeRollups(db, {
                             project: targetProject,
+                            category: normCategory,
                             queryEmbedding: hasRealQueryEmbedding ? embeddingArray : null,
                             evalTerms,
                             evalStems,
@@ -2955,6 +3218,10 @@ export async function unifiedRetrieve({
                                 const placeholders = rescueIds.map(() => '?').join(',');
                                 let rescueSql = `SELECT ${selectCols} FROM ide_agent_memory WHERE id IN (${placeholders}) AND status = 'ACTIVE'`;
                                 const rescueParams = [...rescueIds];
+                                if (hasProjCol) {
+                                    rescueSql += ` AND (project = ? OR project IS NULL)`;
+                                    rescueParams.push(targetProject);
+                                }
                                 if (normCategory) {
                                     rescueSql += ` AND category = ?`;
                                     rescueParams.push(normCategory);
@@ -3037,13 +3304,21 @@ export async function unifiedRetrieve({
                                 }
                             }
                         } else {
-                            const lightRows = db.prepare(`
-                                SELECT id, content, tags
-                                FROM ide_agent_memory
-                                WHERE status = 'ACTIVE'
-                                ORDER BY id ASC
-                                LIMIT 5000
-                            `).all();
+                            const lightRows = hasProjCol
+                                ? db.prepare(`
+                                    SELECT id, content, tags
+                                    FROM ide_agent_memory
+                                    WHERE status = 'ACTIVE' AND (project = ? OR project IS NULL)
+                                    ORDER BY id ASC
+                                    LIMIT 5000
+                                `).all(targetProject)
+                                : db.prepare(`
+                                    SELECT id, content, tags
+                                    FROM ide_agent_memory
+                                    WHERE status = 'ACTIVE'
+                                    ORDER BY id ASC
+                                    LIMIT 5000
+                                `).all();
                             const perSessSeen = new Map();
                             for (const lr of lightRows) {
                                 const sid = parseSessionId(lr.content, null) ?? parseSessionId(lr.tags, null);
@@ -3060,15 +3335,19 @@ export async function unifiedRetrieve({
                 const dfMap = new Map();
 
                 const populateRowFeatures = (r) => {
-                    let lineage = r._lineageChain || null;
-                    if (!lineage && (r.supersedes_id || r.superseded_by)) {
-                        lineage = sanitizeLineageChain(buildMemoryLineageChain(db, r, rowCache).chain);
-                        r._lineageChain = lineage;
-                    } else if (lineage && gov.active) {
-                        lineage = sanitizeLineageChain(lineage);
-                        r._lineageChain = lineage;
+                    let lineage = temporalMode ? (r._lineageChain || null) : null;
+                    if (temporalMode) {
+                        if (!lineage && (r.supersedes_id || r.superseded_by)) {
+                            lineage = sanitizeLineageChain(buildMemoryLineageChain(db, r, rowCache).chain);
+                            r._lineageChain = lineage;
+                        } else if (lineage && (gov.active || normCategory)) {
+                            lineage = sanitizeLineageChain(lineage);
+                            r._lineageChain = lineage;
+                        }
+                    } else {
+                        r._lineageChain = null;
                     }
-                    r._lineageText = lineage && lineage.length > 1
+                    r._lineageText = (temporalMode && lineage && lineage.length > 1)
                         ? lineage.map(step => step.content).join(' ')
                         : '';
 
@@ -3144,7 +3423,7 @@ export async function unifiedRetrieve({
                     }
 
                     for (const s of evalStems) {
-                        if (cachedFeat.rowStems.has(s) || cachedFeat.combinedText.includes(s)) {
+                        if (cachedFeat.rowStems.has(s) || hasBoundaryMatch(cachedFeat.combinedText, s)) {
                             dfMap.set(s, (dfMap.get(s) || 0) + 1);
                         }
                     }
@@ -3218,16 +3497,16 @@ export async function unifiedRetrieve({
                         const userStems = r._userStems;
 
                         const matchesTerm = (term, stem) =>
-                            rowStems.has(stem) || combinedHaystack.includes(term);
+                            rowStems.has(stem) || hasBoundaryMatch(combinedHaystack, term);
 
                         let directMatches = evalTerms.filter((t, idx) =>
-                            rowStems.has(evalTermStems[idx]) || lowerContent.includes(t) || lowerTags.includes(t)
+                            rowStems.has(evalTermStems[idx]) || hasBoundaryMatch(lowerContent, t) || hasBoundaryMatch(lowerTags, t)
                         ).length;
-                        if (lineage && lineage.length > 1) {
+                        if (temporalMode && lineage && lineage.length > 1) {
                             for (const step of lineage) {
                                 const stepLower = String(step.content || '').toLowerCase();
                                 const stepMatches = evalTerms.filter((t, idx) =>
-                                    stepLower.includes(t) || (evalTermStems[idx] && stepLower.includes(evalTermStems[idx]))
+                                    hasBoundaryMatch(stepLower, t) || (evalTermStems[idx] && hasBoundaryMatch(stepLower, evalTermStems[idx]))
                                 ).length;
                                 if (stepMatches > directMatches) directMatches = stepMatches;
                             }
@@ -3241,7 +3520,7 @@ export async function unifiedRetrieve({
                             if (st && matchesTerm(t, st)) {
                                 matchedDistinctiveStemSet.add(st);
                             }
-                            if (st && ((userStems && userStems.has(st)) || (r._userRaw && r._userRaw.includes(t)))) {
+                            if (st && ((userStems && userStems.has(st)) || (r._userRaw && hasBoundaryMatch(r._userRaw, t)))) {
                                 matchedUserDistinctiveStemSet.add(st);
                             }
                         }
@@ -3252,7 +3531,7 @@ export async function unifiedRetrieve({
                         let matchedUserIdf = 0;
                         for (const s of evalStems) {
                             const w = idfWeights.get(s) || 0;
-                            if (rowStems.has(s) || combinedHaystack.includes(s)) {
+                            if (rowStems.has(s) || hasBoundaryMatch(combinedHaystack, s)) {
                                 matchedIdf += w;
                             }
                             if (userStems && userStems.has(s)) {
@@ -3284,7 +3563,7 @@ export async function unifiedRetrieve({
 
                         const exactSubstringHaystack = r._hasDialogueTurn ? (r._userRaw || '') : lowerContent;
                         const allowExactSubstringFloor = evalTerms.length >= 1 && lowerQuery.length >= 3;
-                        if (allowExactSubstringFloor && exactSubstringHaystack.includes(lowerQuery)) {
+                        if (allowExactSubstringFloor && hasBoundaryMatch(exactSubstringHaystack, lowerQuery)) {
                             score = Math.max(semanticScore, 0.92);
                         } else if (totalMatches > 0 && evalTerms.length > 0) {
                             const directOverlap = directMatches / evalTerms.length;
@@ -3558,6 +3837,8 @@ export async function unifiedRetrieve({
                         candidateMap,
                         allCandidateRows,
                         normCategory,
+                        project: targetProject,
+                        isRowEligible: gov.active ? checkCandidateRowApproval : null,
                         selectCols
                     });
                     if (bridgeExpansion.triggered && bridgeExpansion.rescuedRows.length > 0) {
@@ -3770,9 +4051,21 @@ export async function unifiedRetrieve({
                     }
                 }
 
+                hop1MetaById = new Map();
                 for (const mItem of rawScoredMemoryItems) {
-                    if (mItem.score > (mItem._hasDialogueTurn ? 0.25 : 0.4)) {
-                        if (skipStatePacked && statePackedIds.has(Number(mItem.id))) {
+                    const mId = Number(mItem.id);
+                    const passesFloor = mItem.score > (mItem._hasDialogueTurn ? 0.25 : 0.4);
+                    if (Number.isFinite(mId)) {
+                        hop1MetaById.set(mId, {
+                            score: mItem.score,
+                            rawScore: mItem.rawScore,
+                            rawSemanticScore: mItem.rawSemanticScore,
+                            _isEntityOnlyIsotropicNeighbor: Boolean(mItem._isEntityOnlyIsotropicNeighbor),
+                            _rejectedInHop1: !passesFloor
+                        });
+                    }
+                    if (passesFloor) {
+                        if (skipStatePacked && statePackedIds.has(mId)) {
                             if (mItem.score >= 0.50) {
                                 stateMatchedItems.push(mItem);
                             }
@@ -3781,41 +4074,36 @@ export async function unifiedRetrieve({
                         items.push(mItem);
                     }
                 }
+                if (gov.active) {
+                    lockedGovRowMap = new Map();
+                    for (const row of allCandidateRows) {
+                        const nid = Number(row?.id);
+                        if (Number.isFinite(nid)) lockedGovRowMap.set(nid, row);
+                    }
+                }
 
-                // Search steering nuggets (deduplicated by key) only when not restricted to episodic memory or a specific category
+                // Search steering nuggets (scoped deterministically with project-over-global precedence)
+                // only when not restricted to episodic memory or a specific category
                 if (mode !== 'memory' && !normCategory && gov.allowNuggets) {
                     const nugLimit = isWildcard ? 250 : 2000;
-                    let nugRows = [];
-                    if (gov.hasSnapshotNuggets) {
-                        const reqKeys = [...gov.snapshotNuggetSet];
-                        for (let i = 0; i < reqKeys.length; i += 500) {
-                            const batch = reqKeys.slice(i, i + 500);
-                            const ph = batch.map(() => '?').join(',');
-                            nugRows.push(...db.prepare(
-                                `SELECT key, value, kind, updated_at FROM ide_agent_nuggets WHERE key IN (${ph}) ORDER BY updated_at DESC`
-                            ).all(...batch));
-                        }
-                        nugRows.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
-                        nugRows = nugRows.slice(0, nugLimit);
-                    } else {
-                        nugRows = db.prepare(`SELECT key, value, kind FROM ide_agent_nuggets ORDER BY updated_at DESC LIMIT ?`).all(nugLimit);
-                    }
-                    const nugMap = new Map();
-                    for (const n of nugRows) {
-                        if (!nugMap.has(n.key)) nugMap.set(n.key, n);
-                    }
-                    const allowExactNuggetSubstr = evalTerms.length >= 1 && lowerQuery.length >= 3;
-                    for (const n of nugMap.values()) {
+                    const scopedNugs = selectScopedNuggets(db, targetProject);
+                    const nugRows = [];
+                    for (const n of scopedNugs) {
                         if (gov.hasSnapshotNuggets && !gov.snapshotNuggetSet.has(n.key)) {
                             continue;
                         }
+                        nugRows.push(n);
+                        if (nugRows.length >= nugLimit) break;
+                    }
+                    const allowExactNuggetSubstr = evalTerms.length >= 1 && lowerQuery.length >= 3;
+                    for (const n of nugRows) {
                         evaluatedNuggets.push(n);
                         let score = isWildcard ? 0.85 : 0;
                         if (!isWildcard) {
                             const nugHaystack = `${n.key} ${n.value}`.toLowerCase();
                             const nugStems = new Set(nugHaystack.split(/[^a-z0-9_]+/).filter(w => w.length >= 2).map(stemToken));
-                            const nugMatches = evalTerms.filter(t => nugStems.has(stemToken(t)) || nugHaystack.includes(t)).length;
-                            if (allowExactNuggetSubstr && nugHaystack.includes(lowerQuery)) {
+                            const nugMatches = evalTerms.filter(t => nugStems.has(stemToken(t)) || hasBoundaryMatch(nugHaystack, t)).length;
+                            if (allowExactNuggetSubstr && hasBoundaryMatch(nugHaystack, lowerQuery)) {
                                 score = 0.88;
                             } else if (nugMatches > 0 && evalTerms.length > 0) {
                                 const overlap = nugMatches / evalTerms.length;
@@ -3863,7 +4151,7 @@ export async function unifiedRetrieve({
         }
 
         // 3b. Optional HydraDB v2 remote hybrid + knowledge-graph retrieval (road/travel sync mode)
-        if (!isWildcard && gov.allowRemoteHydra && isHydraEnabled() && (!/^(test_|smoke_)/i.test(String(targetProject || '')) || process.env.HYDRADB_ALLOW_TEST_PUSH)) {
+        if (!isWildcard && gov.allowRemoteHydra && isHydraEnabled() && (!/^(test_|smoke_)/i.test(String(targetProject || '')) || isHydraTestPushAllowed())) {
             const hydraResult = await queryHydraProjectContext(targetProject, rawQuery, {
                 maxResults: 6,
                 mode: 'thinking'
@@ -3873,14 +4161,21 @@ export async function unifiedRetrieve({
                 const localKnownIds = new Set();
                 const localKnownSyncUuids = new Set();
                 if (activeDbRef) {
+                    const hydraProjCol = Boolean(targetProject && hasMemoryProjectColumn(activeDbRef));
                     try {
-                        for (const kr of activeDbRef.prepare(`SELECT id, sync_uuid FROM ide_agent_memory`).all()) {
+                        const knowRows = hydraProjCol
+                            ? activeDbRef.prepare(`SELECT id, sync_uuid FROM ide_agent_memory WHERE (project = ? OR project IS NULL)`).all(targetProject)
+                            : activeDbRef.prepare(`SELECT id, sync_uuid FROM ide_agent_memory`).all();
+                        for (const kr of knowRows) {
                             localKnownIds.add(Number(kr.id));
                             if (kr.sync_uuid) localKnownSyncUuids.add(String(kr.sync_uuid));
                         }
                     } catch {
                         try {
-                            for (const kr of activeDbRef.prepare(`SELECT id FROM ide_agent_memory`).all()) {
+                            const knowRows = hydraProjCol
+                                ? activeDbRef.prepare(`SELECT id FROM ide_agent_memory WHERE (project = ? OR project IS NULL)`).all(targetProject)
+                                : activeDbRef.prepare(`SELECT id FROM ide_agent_memory`).all();
+                            for (const kr of knowRows) {
                                 localKnownIds.add(Number(kr.id));
                             }
                         } catch {}
@@ -3995,19 +4290,19 @@ export async function unifiedRetrieve({
     }
 
     // 4. Pack token budget strictly within bounded limits using submodular query-facet coverage
-    if (isPureDialogueTranscript && stateHeader) {
-        stateHeader = `# 🧠 Compiled Project State: ${targetProject} (Active Invariants & Preferences inline below)\n`;
-    }
-    let stateHeaderActive = Boolean(stateHeader) && !isPureDialogueTranscript;
+    let stateHeaderActive = Boolean(stateHeader);
     const stateDeduction = estimateTokens(stateHeader);
-    const remainingAfterState = Math.max(40, safeLimitTokens - stateDeduction);
+    const remainingAfterState = Math.max(0, safeLimitTokens - stateDeduction);
     const hasActivePanorama = Boolean(
         !gov.active &&
+        !normCategory &&
         rollupSearchResult?.active &&
         rollupSearchResult?.panoramaMarkdown &&
         isBroadQuery
     );
-    const minChromeReserve = Math.min(Math.max(42, Math.floor(remainingAfterState * 0.36)), 180);
+    const minChromeReserve = safeLimitTokens < 100
+        ? Math.min(remainingAfterState, Math.floor(remainingAfterState * 0.36))
+        : Math.min(Math.max(42, Math.floor(remainingAfterState * 0.36)), 180);
     let headerAndTimelineReserve = minChromeReserve;
     if (!isWildcard && safeLimitTokens >= 2000 && allCandidateRows.length >= 30) {
         const baseReserve = temporalMode ? 980 : (hasActivePanorama ? 400 : 280);
@@ -4106,9 +4401,7 @@ export async function unifiedRetrieve({
         hasStrongNuggetSupport = evidenceItems.some(it => it.type === 'nugget' && it.score >= 0.50);
         const packedIdSet = new Set(packedMemoryItems.map(it => normalizeMemoryItemIdKey(it.id)));
         conflicts = !isWildcard
-            ? (activeStateEvidence.length > 0
-                ? detectActiveConflicts(evidenceItems, domainTerms.length > 0 ? domainTerms : queryTerms)
-                : (packed.conflicts || []).filter(c => c.memory_ids.every(id => packedIdSet.has(normalizeMemoryItemIdKey(id)))))
+            ? detectActiveConflicts(evidenceItems, domainTerms.length > 0 ? domainTerms : queryTerms)
             : [];
         const maxScore = evidenceItems.length > 0
             ? Math.max(...evidenceItems.map(it => it.score))
@@ -4279,10 +4572,14 @@ export async function unifiedRetrieve({
             isWildcard,
             sequenceOrderMode,
             normCategory,
+            project: targetProject,
             queryEmbedding: embeddingArray,
             hasRealQueryEmbedding,
             rowApprovalFilter: gov.active ? checkCandidateRowApproval : null,
-            snapshotIds: gov.hasSnapshotIds ? gov.snapshotSet : null
+            snapshotIds: gov.hasSnapshotIds ? gov.snapshotSet : null,
+            lockedRowMap: gov.active ? lockedGovRowMap : null,
+            hop1MetaById,
+            temporalMode
         });
         if (clueRetrySummary.rescued_ids.length > 0) {
             remainingTimelineTokens = recomputePackedDerivedState();
@@ -4515,7 +4812,13 @@ export async function unifiedRetrieve({
             : [];
         if (targetEntryTokens >= 10 && bodyLinesAfterHeading.length > 0) {
             packed.packedEntries[0] = clampedEntry;
-            syncPoppedCollections({ itemsChanged: false });
+            if (packed.packedItems[0] && packed.packedItems[0].type === 'memory') {
+                const retainedBody = extractBodyFromPackedEntry(clampedEntry);
+                packed.packedItems[0] = buildRetainedEvidenceItem(packed.packedItems[0], retainedBody);
+                syncPoppedCollections({ itemsChanged: true });
+            } else {
+                syncPoppedCollections({ itemsChanged: false });
+            }
         } else {
             packed.packedEntries.pop();
             packed.packedItems.pop();

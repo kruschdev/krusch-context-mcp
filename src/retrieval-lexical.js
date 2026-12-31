@@ -108,7 +108,7 @@ export function stemToken(word) {
  */
 export function isTemporalOrLineageQuery(query) {
     if (!query || typeof query !== 'string') return false;
-    return /\b(before|prior|previous|previously|original|originally|initial|initially|first|history|historical|timeline|chronological|chronologically|order|sequence|evolution|supersede|superseded|used\s+to|formerly|migrated\s+from|changed\s+from|when\s+did|what\s+was|over\s+time|across\s+sessions|across\s+my|throughout\s+our|summary|summarize|progressed|evolved)\b/i.test(query);
+    return isSequenceOrderQuery(query) || /\b(before|prior|previous|previously|original|originally|initial|initially|first|history|historical|timeline|chronological|chronologically|order|sequence|evolution|supersede|superseded|used\s+to|formerly|migrated\s+from|changed\s+from|when\s+did|what\s+was|over\s+time|across\s+sessions|across\s+my|throughout\s+our|summary|summarize|progressed|evolved)\b/i.test(query);
 }
 
 /**

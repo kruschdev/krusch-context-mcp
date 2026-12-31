@@ -804,4 +804,52 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
         });
         assert.equal(closedRes.ok, false, 'Closed DB handle must report ok: false');
     });
+
+    await t.test('10. R01 Lens 3 regression: isRowEligible filters out unapproved bridge candidates before top-12 truncation', () => {
+        const db = new DatabaseSync(':memory:');
+        db.exec(`CREATE TABLE ide_agent_memory (id INTEGER PRIMARY KEY, project TEXT, category TEXT, content TEXT, tags TEXT, status TEXT, supersedes_id INTEGER, superseded_by INTEGER, invalidated_reason TEXT, created_at TEXT, updated_at TEXT, embedding TEXT, embedding_blob BLOB);`);
+        const qVec = makeAxisVec([[0, 1.0]], { dense: true, seed: 71 });
+        const hop1Vec = makeAxisVec([[0, 0.90], [1, 0.43]], { dense: true, seed: 72 });
+        const bridgeVec = makeAxisVec([[0, 0.72], [2, 0.69]], { dense: true, seed: 73 });
+        const ins = db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, embedding_blob) VALUES (?, 'test_bridge_elig', 'decision', ?, ?, 'ACTIVE', ?)`);
+        ins.run(1, '[Session 1] USER: aurora uses zephyrcode routing | ASSISTANT: ok', '["session-1"]', encodeEmbeddingBlob(hop1Vec));
+        // 35 filler rows in distinct sessions so store >= 40
+        for (let i = 2; i <= 36; i++) {
+            ins.run(i, `[Session ${i}] USER: routine unrelated note ${i} | ASSISTANT: ok`, `["session-${i}"]`, encodeEmbeddingBlob(makeAxisVec([[10 + (i % 50), 1.0]], { dense: true, seed: i })));
+        }
+        // 12 strong unapproved bridge rows (IDs 100..111) + 1 approved bridge row (ID 50)
+        const approvedIds = new Set([1, 50]);
+        for (let i = 100; i <= 111; i++) {
+            ins.run(i, `[Session ${i}] USER: compare zephyrcode bridge details | ASSISTANT: ok`, `["session-${i}"]`, encodeEmbeddingBlob(bridgeVec));
+        }
+        ins.run(50, '[Session 50] USER: compare zephyrcode bridge details | ASSISTANT: ok', '["session-50"]', encodeEmbeddingBlob(bridgeVec));
+
+        const allRows = db.prepare(`SELECT * FROM ide_agent_memory ORDER BY id ASC`).all();
+        const candidateMap = new Map([[1, allRows[0]]]);
+        const hop1Items = [{
+            id: 1,
+            type: 'memory',
+            category: 'decision',
+            content: allRows[0].content,
+            tags: allRows[0].tags,
+            rawScore: 0.78,
+            score: 0.78,
+            _sessionId: 1
+        }];
+        const res = expandMultiHopBridges(db, {
+            rawQuery: 'compare aurora across sessions',
+            queryEmbedding: qVec,
+            hasRealQueryEmbedding: true,
+            distinctiveTerms: ['aurora', 'compare'],
+            distinctiveStems: ['aurora', 'compar'],
+            hop1Items,
+            candidateMap,
+            allCandidateRows: allRows,
+            project: 'test_bridge_elig',
+            isRowEligible: (row) => approvedIds.has(Number(row.id))
+        });
+        assert.equal(res.triggered, true);
+        assert.deepEqual([...res.bridgeBoostById.keys()], [50], 'Unapproved bridge rows must not displace approved row #50 before top-12 cutoff');
+        db.close();
+    });
 });

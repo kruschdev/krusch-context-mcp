@@ -45,8 +45,39 @@ const DIALOGUE_MARKER_WORDS = new Set(['user', 'assistant', 'date', 'turn']);
 /** @type {WeakSet<object>} */
 const initializedRollupDbs = new WeakSet();
 
-/** @type {WeakMap<object, { counterKey: string|null, cnt: number, active: boolean, maxWindow: number, watermark: string, rollupCount: number, directiveCount: number }>} */
+/** @type {WeakMap<object, Map<string, { counterKey: string|null, cnt: number, active: boolean, maxWindow: number, watermark: string, rollupCount: number, directiveCount: number, project: string|null }>>} */
 const rollupWatermarkCache = new WeakMap();
+
+/** @type {WeakMap<object, boolean>} */
+const memoryProjectColCache = new WeakMap();
+
+function hasMemoryProjectColumn(db) {
+    if (!db || typeof db.prepare !== 'function') return false;
+    if (memoryProjectColCache.has(db)) return memoryProjectColCache.get(db);
+    let hasCol = false;
+    try {
+        const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
+        hasCol = Array.isArray(cols) && cols.some(c => c && c.name === 'project');
+    } catch {
+        hasCol = false;
+    }
+    memoryProjectColCache.set(db, hasCol);
+    return hasCol;
+}
+
+function getWatermarkCacheEntry(db, projectKey) {
+    const map = rollupWatermarkCache.get(db);
+    return map ? map.get(projectKey) || null : null;
+}
+
+function setWatermarkCacheEntry(db, projectKey, entry) {
+    let map = rollupWatermarkCache.get(db);
+    if (!map) {
+        map = new Map();
+        rollupWatermarkCache.set(db, map);
+    }
+    map.set(projectKey, entry);
+}
 
 /** @type {WeakMap<object, { changeCounters?: object, activeStats?: object, rollupTotals?: object }>} */
 const preparedStmtCache = new WeakMap();
@@ -590,35 +621,54 @@ function computeWindowTimeRange(windowRows) {
     return stripTurnCitations(`${firstLabel} -> ${lastLabel}`);
 }
 
-function purgeStaleRollupsIfPresent(db, { readOnly = false } = {}) {
+function purgeStaleRollupsIfPresent(db, { readOnly = false, project = null } = {}) {
     try {
         const hasTable = db
             .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ide_episode_rollups'`)
             .get();
         if (!hasTable) return true;
         if (readOnly) return false;
-        db.prepare(`DELETE FROM ide_episode_rollups`).run();
+        if (project) {
+            db.prepare(`DELETE FROM ide_episode_rollups WHERE project = ?`).run(project);
+        } else {
+            db.prepare(`DELETE FROM ide_episode_rollups WHERE project IS NULL`).run();
+        }
         return true;
     } catch {
         return false;
     }
 }
 
-function computeActiveStoreFingerprint(db) {
+function computeActiveStoreFingerprint(db, project = null) {
     try {
-        const rows = db.prepare(`
-            SELECT id,
-                   category,
-                   content,
-                   COALESCE(tags, '') AS tags,
-                   COALESCE(created_at, '') AS created_at,
-                   COALESCE(updated_at, '') AS updated_at,
-                   embedding_blob,
-                   embedding
-            FROM ide_agent_memory
-            WHERE status = 'ACTIVE'
-            ORDER BY id ASC
-        `).all();
+        const useProjectScope = Boolean(project && hasMemoryProjectColumn(db));
+        const rows = useProjectScope
+            ? db.prepare(`
+                SELECT id,
+                       category,
+                       content,
+                       COALESCE(tags, '') AS tags,
+                       COALESCE(created_at, '') AS created_at,
+                       COALESCE(updated_at, '') AS updated_at,
+                       embedding_blob,
+                       embedding
+                FROM ide_agent_memory
+                WHERE status = 'ACTIVE' AND (project = ? OR project IS NULL)
+                ORDER BY id ASC
+            `).all(project)
+            : db.prepare(`
+                SELECT id,
+                       category,
+                       content,
+                       COALESCE(tags, '') AS tags,
+                       COALESCE(created_at, '') AS created_at,
+                       COALESCE(updated_at, '') AS updated_at,
+                       embedding_blob,
+                       embedding
+                FROM ide_agent_memory
+                WHERE status = 'ACTIVE'
+                ORDER BY id ASC
+            `).all();
         const hash = crypto.createHash('sha256');
         hash.update('v201|');
         for (let i = 0; i < rows.length; i++) {
@@ -693,14 +743,16 @@ export function ensureEpisodeRollups(db, options = {}) {
     const isCallerTx = txState.isTx;
     const canCacheWatermark = txState.known && !txState.isTx;
     const project = options.project ?? null;
+    const projectKey = project ?? '__null__';
+    const useProjectScope = Boolean(project && hasMemoryProjectColumn(db));
 
     if (readOnly && forceRebuild) {
         return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
     }
 
     const stmts = getCachedStatements(db);
-    const cached = canCacheWatermark ? rollupWatermarkCache.get(db) : null;
-    const projectCompatible = !project || !cached?.project || cached.project === project;
+    const cached = canCacheWatermark ? getWatermarkCacheEntry(db, projectKey) : null;
+    const projectCompatible = cached ? (cached.project ?? null) === project : false;
     const schemaReadyForHit = readOnly || cached?.active === false || initializedRollupDbs.has(db);
     if (!forceRebuild && cached && projectCompatible && schemaReadyForHit) {
         const counterKey = readChangeCounters(db, stmts);
@@ -710,7 +762,7 @@ export function ensureEpisodeRollups(db, options = {}) {
                     if (readOnly) {
                         return { ok: true, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
                     }
-                    const purged = purgeStaleRollupsIfPresent(db, { readOnly });
+                    const purged = purgeStaleRollupsIfPresent(db, { readOnly, project });
                     if (!purged) {
                         return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
                     }
@@ -723,11 +775,6 @@ export function ensureEpisodeRollups(db, options = {}) {
                 return { ok: true, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
             }
             if (cached.active && cached.maxWindow === resolvedMaxWindow) {
-                if (project && cached.project === null && !readOnly) {
-                    backfillRollupProjectIfNeeded(db, project, { readOnly, isCallerTx });
-                    cached.project = project;
-                    cached.counterKey = readChangeCounters(db, stmts);
-                }
                 return {
                     ok: true,
                     active: true,
@@ -739,8 +786,20 @@ export function ensureEpisodeRollups(db, options = {}) {
         }
     }
 
-    let stats;
-    try {
+    const readActiveStats = () => {
+        if (useProjectScope) {
+            if (!stmts.activeStatsScoped) {
+                stmts.activeStatsScoped = db.prepare(`
+                    SELECT COUNT(*) AS cnt,
+                           MIN(id) AS min_id,
+                           MAX(id) AS max_id,
+                           MAX(updated_at) AS max_upd
+                    FROM ide_agent_memory
+                    WHERE status = 'ACTIVE' AND (project = ? OR project IS NULL)
+                `);
+            }
+            return stmts.activeStatsScoped.get(project);
+        }
         if (!stmts.activeStats) {
             stmts.activeStats = db.prepare(`
                 SELECT COUNT(*) AS cnt,
@@ -751,7 +810,12 @@ export function ensureEpisodeRollups(db, options = {}) {
                 WHERE status = 'ACTIVE'
             `);
         }
-        stats = stmts.activeStats.get();
+        return stmts.activeStats.get();
+    };
+
+    let stats;
+    try {
+        stats = readActiveStats();
     } catch {
         return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
     }
@@ -759,13 +823,13 @@ export function ensureEpisodeRollups(db, options = {}) {
     const cnt = Number(stats?.cnt || 0);
     if (cnt < resolvedMinRows) {
         if (!readOnly) {
-            const purged = purgeStaleRollupsIfPresent(db, { readOnly });
+            const purged = purgeStaleRollupsIfPresent(db, { readOnly, project });
             if (!purged) {
                 return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
             }
         }
         if (canCacheWatermark && !readOnly) {
-            rollupWatermarkCache.set(db, {
+            setWatermarkCacheEntry(db, projectKey, {
                 counterKey: readChangeCounters(db, stmts),
                 cnt,
                 active: false,
@@ -782,7 +846,7 @@ export function ensureEpisodeRollups(db, options = {}) {
     const minId = Number(stats.min_id || 0);
     const maxId = Number(stats.max_id || 0);
     const maxUpd = String(stats.max_upd || '');
-    const storeFingerprint = computeActiveStoreFingerprint(db);
+    const storeFingerprint = computeActiveStoreFingerprint(db, project);
     const expectedHashSuffix = `:w${resolvedMaxWindow}:${storeFingerprint}`;
     const watermark = `${cnt}:${minId}:${maxId}:${maxUpd}:${resolvedMaxWindow}:${project || ''}:${storeFingerprint}`;
 
@@ -804,8 +868,8 @@ export function ensureEpisodeRollups(db, options = {}) {
 
     if (!forceRebuild) {
         try {
-            if (!stmts.rollupTotals) {
-                stmts.rollupTotals = db.prepare(`
+            const totals = project
+                ? db.prepare(`
                     SELECT COUNT(*) AS rc,
                            MIN(start_memory_id) AS smin,
                            MAX(end_memory_id) AS emax,
@@ -813,39 +877,39 @@ export function ensureEpisodeRollups(db, options = {}) {
                            MAX(turn_count) AS tmax,
                            MIN(created_at) AS rcreated
                     FROM ide_episode_rollups
-                `);
-            }
-            const totals = stmts.rollupTotals.get();
+                    WHERE project = ?
+                `).get(project)
+                : db.prepare(`
+                    SELECT COUNT(*) AS rc,
+                           MIN(start_memory_id) AS smin,
+                           MAX(end_memory_id) AS emax,
+                           COALESCE(SUM(turn_count), 0) AS tsum,
+                           MAX(turn_count) AS tmax,
+                           MIN(created_at) AS rcreated
+                    FROM ide_episode_rollups
+                    WHERE project IS NULL
+                `).get();
             const rc = Number(totals?.rc || 0);
             const firstHashRow = rc > 0
-                ? db.prepare(`SELECT source_hash, project FROM ide_episode_rollups ORDER BY id ASC LIMIT 1`).get()
+                ? (project
+                    ? db.prepare(`SELECT source_hash, project FROM ide_episode_rollups WHERE project = ? ORDER BY id ASC LIMIT 1`).get(project)
+                    : db.prepare(`SELECT source_hash, project FROM ide_episode_rollups WHERE project IS NULL ORDER BY id ASC LIMIT 1`).get())
                 : null;
             const fingerprintMatches = Boolean(
                 firstHashRow?.source_hash &&
                 String(firstHashRow.source_hash).endsWith(expectedHashSuffix)
             );
-            let rowProjectMatches = true;
-            if (rc > 0 && project) {
-                const distinctProjects = db.prepare(
-                    `SELECT DISTINCT project FROM ide_episode_rollups WHERE project IS NOT NULL`
-                ).all();
-                rowProjectMatches = distinctProjects.every(pr => pr.project === project);
-            }
             const boundsMatch =
                 rc > 0 &&
                 fingerprintMatches &&
-                rowProjectMatches &&
                 Number(totals.smin) === minId &&
                 Number(totals.emax) === maxId &&
                 Number(totals.tsum) === cnt &&
                 Number(totals.tmax) <= resolvedMaxWindow;
 
             if (cached && cached.watermark === watermark && boundsMatch && rc === cached.rollupCount) {
-                if (!readOnly && canCacheWatermark && project && firstHashRow?.project === null) {
-                    backfillRollupProjectIfNeeded(db, project, { readOnly, isCallerTx });
-                }
                 if (canCacheWatermark && !readOnly) {
-                    rollupWatermarkCache.set(db, {
+                    setWatermarkCacheEntry(db, projectKey, {
                         counterKey: readChangeCounters(db, stmts),
                         cnt,
                         active: true,
@@ -853,7 +917,7 @@ export function ensureEpisodeRollups(db, options = {}) {
                         watermark,
                         rollupCount: cached.rollupCount,
                         directiveCount: cached.directiveCount,
-                        project: project ?? cached.project ?? null
+                        project
                     });
                 }
                 return {
@@ -866,16 +930,15 @@ export function ensureEpisodeRollups(db, options = {}) {
             }
 
             if (boundsMatch) {
-                if (!readOnly && canCacheWatermark && project && firstHashRow?.project === null) {
-                    backfillRollupProjectIfNeeded(db, project, { readOnly, isCallerTx });
-                }
-                const dirRows = db.prepare(`SELECT directive_ids_json FROM ide_episode_rollups`).all();
+                const dirRows = project
+                    ? db.prepare(`SELECT directive_ids_json FROM ide_episode_rollups WHERE project = ?`).all(project)
+                    : db.prepare(`SELECT directive_ids_json FROM ide_episode_rollups WHERE project IS NULL`).all();
                 let directiveCount = 0;
                 for (const dr of dirRows) {
                     directiveCount += safeParseIntArray(dr.directive_ids_json).length;
                 }
                 if (canCacheWatermark && !readOnly) {
-                    rollupWatermarkCache.set(db, {
+                    setWatermarkCacheEntry(db, projectKey, {
                         counterKey: readChangeCounters(db, stmts),
                         cnt,
                         active: true,
@@ -883,7 +946,7 @@ export function ensureEpisodeRollups(db, options = {}) {
                         watermark,
                         rollupCount: rc,
                         directiveCount,
-                        project: project ?? firstHashRow?.project ?? null
+                        project
                     });
                 }
                 return {
@@ -906,23 +969,30 @@ export function ensureEpisodeRollups(db, options = {}) {
     let rebuildOutcome;
     try {
         rebuildOutcome = runInTxOrSavepoint(db, isCallerTx, () => {
-            const rawRows = db.prepare(`
-                SELECT id, category, content, tags, embedding, embedding_blob, created_at
-                FROM ide_agent_memory
-                WHERE status = 'ACTIVE'
-                ORDER BY id ASC
-            `).all();
+            const rawRows = useProjectScope
+                ? db.prepare(`
+                    SELECT id, category, content, tags, embedding, embedding_blob, created_at
+                    FROM ide_agent_memory
+                    WHERE status = 'ACTIVE' AND (project = ? OR project IS NULL)
+                    ORDER BY id ASC
+                `).all(project)
+                : db.prepare(`
+                    SELECT id, category, content, tags, embedding, embedding_blob, created_at
+                    FROM ide_agent_memory
+                    WHERE status = 'ACTIVE'
+                    ORDER BY id ASC
+                `).all();
 
             if (rawRows.length < resolvedMinRows) {
-                const purged = purgeStaleRollupsIfPresent(db, { readOnly: false });
+                const purged = purgeStaleRollupsIfPresent(db, { readOnly: false, project });
                 if (!purged) {
                     return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false, commitWatermark: '' };
                 }
                 return { ok: true, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false, commitCnt: rawRows.length, commitWatermark: '' };
             }
 
-            const txStats = stmts.activeStats.get();
-            const txFingerprint = computeActiveStoreFingerprint(db);
+            const txStats = readActiveStats();
+            const txFingerprint = computeActiveStoreFingerprint(db, project);
             const txWatermark = `${Number(txStats?.cnt || rawRows.length)}:${Number(txStats?.min_id || 0)}:${Number(txStats?.max_id || 0)}:${String(txStats?.max_upd || '')}:${resolvedMaxWindow}:${project || ''}:${txFingerprint}`;
 
             const parsedRows = new Array(rawRows.length);
@@ -1041,7 +1111,9 @@ export function ensureEpisodeRollups(db, options = {}) {
                 });
             }
 
-            const clearStmt = db.prepare(`DELETE FROM ide_episode_rollups`);
+            const clearStmt = project
+                ? db.prepare(`DELETE FROM ide_episode_rollups WHERE project = ?`)
+                : db.prepare(`DELETE FROM ide_episode_rollups WHERE project IS NULL`);
             const insertStmt = db.prepare(`
                 INSERT INTO ide_episode_rollups (
                     project, session_id, window_index, start_memory_id, end_memory_id,
@@ -1051,7 +1123,11 @@ export function ensureEpisodeRollups(db, options = {}) {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `);
 
-            clearStmt.run();
+            if (project) {
+                clearStmt.run(project);
+            } else {
+                clearStmt.run();
+            }
             for (const rec of rollupRecords) {
                 insertStmt.run(
                     rec.project,
@@ -1091,7 +1167,7 @@ export function ensureEpisodeRollups(db, options = {}) {
     }
 
     if (canCacheWatermark && rebuildOutcome.commitCounterKey !== undefined) {
-        rollupWatermarkCache.set(db, {
+        setWatermarkCacheEntry(db, projectKey, {
             counterKey: rebuildOutcome.commitCounterKey,
             cnt: rebuildOutcome.commitCnt,
             active: rebuildOutcome.active,
@@ -1236,6 +1312,7 @@ export function searchEpisodeRollups(db, options = {}) {
 
     const {
         project = null,
+        category = null,
         queryEmbedding = null,
         evalTerms = [],
         evalStems = [],
@@ -1247,6 +1324,10 @@ export function searchEpisodeRollups(db, options = {}) {
         readOnly = false
     } = options;
 
+    if (category) {
+        return emptyResult(true);
+    }
+
     const ensured = ensureEpisodeRollups(db, { minRows, project, readOnly: Boolean(readOnly) });
     if (!ensured.active) {
         return emptyResult(ensured.ok);
@@ -1254,13 +1335,23 @@ export function searchEpisodeRollups(db, options = {}) {
 
     let rollupRows;
     try {
-        rollupRows = db.prepare(`
-            SELECT id, session_id, window_index, start_memory_id, end_memory_id,
-                   turn_count, child_ids_json, directive_ids_json, time_range,
-                   summary, top_stems_json, embedding_blob
-            FROM ide_episode_rollups
-            ORDER BY start_memory_id ASC, id ASC
-        `).all();
+        rollupRows = project
+            ? db.prepare(`
+                SELECT id, session_id, window_index, start_memory_id, end_memory_id,
+                       turn_count, child_ids_json, directive_ids_json, time_range,
+                       summary, top_stems_json, embedding_blob
+                FROM ide_episode_rollups
+                WHERE project = ?
+                ORDER BY start_memory_id ASC, id ASC
+            `).all(project)
+            : db.prepare(`
+                SELECT id, session_id, window_index, start_memory_id, end_memory_id,
+                       turn_count, child_ids_json, directive_ids_json, time_range,
+                       summary, top_stems_json, embedding_blob
+                FROM ide_episode_rollups
+                WHERE project IS NULL
+                ORDER BY start_memory_id ASC, id ASC
+            `).all();
     } catch {
         return emptyResult(false);
     }

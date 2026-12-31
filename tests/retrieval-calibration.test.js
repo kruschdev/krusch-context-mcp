@@ -1297,4 +1297,32 @@ test('Pillar 4 (INV-V2-09): Zero-LLM Calibrated Feature Fusion (FERN) & Relation
         const epsCand = { hit_at_1_pct: 51, hit_at_5_pct: 89.85, mrr_pct: 50, packed_recall_pct: 50, abstention_rate_pct: 0 };
         assert.equal(evaluateMemRsiKeepGate(epsBase, epsCand, { maxHit5DropPct: 0.15 }).keep, true);
     });
+
+    await t.test('8. R01 Lens 3 regression: projectBoundedSimplex water-fill guarantees unit sum and strict idempotency', () => {
+        const cfg = normalizeRetrievalHarnessConfig({
+            rrfWeight: 0,
+            semZWeight: 0,
+            idfZWeight: 0,
+            spanWeight: 0,
+            concordanceWeight: 0,
+            priorWeight: 1
+        });
+        const weights = [
+            cfg.rrfWeight,
+            cfg.semZWeight,
+            cfg.idfZWeight,
+            cfg.spanWeight,
+            cfg.concordanceWeight,
+            cfg.priorWeight
+        ];
+        const sum = weights.reduce((a, b) => a + b, 0);
+        assert.ok(Math.abs(sum - 1.0) <= 1e-6, `Expected unit sum 1.0, got ${sum} (${JSON.stringify(weights)})`);
+        assert.deepEqual(normalizeRetrievalHarnessConfig(cfg), cfg, 'Projection must be strictly idempotent');
+        assert.equal(cfg.priorWeight, 0.30);
+        assert.ok(cfg.rrfWeight >= 0.02 && cfg.rrfWeight <= 0.70);
+        assert.ok(cfg.semZWeight >= 0.02 && cfg.semZWeight <= 0.70);
+        assert.ok(cfg.idfZWeight >= 0.02 && cfg.idfZWeight <= 0.70);
+        assert.ok(cfg.spanWeight >= 0.02 && cfg.spanWeight <= 0.70);
+        assert.ok(cfg.concordanceWeight >= 0.0 && cfg.concordanceWeight <= 0.50);
+    });
 });

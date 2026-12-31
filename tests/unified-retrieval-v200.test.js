@@ -8,7 +8,8 @@ import {
     encodeEmbeddingBlob,
     withTransaction
 } from '../src/sqlite-engine.js';
-import { unifiedRetrieve, estimateTokens, packTokenBudget } from '../src/unified-retrieval.js';
+import { unifiedRetrieve, estimateTokens, packTokenBudget, computeKnowledgeScopeManifest } from '../src/unified-retrieval.js';
+import { isSequenceOrderQuery, isTemporalOrLineageQuery } from '../src/retrieval-lexical.js';
 import { ensureEpisodeRollups } from '../src/episode-rollup.js';
 import { calibrateMultiArmFusion } from '../src/retrieval-calibration.js';
 import { getHealthStats, consolidateMemories } from '../src/memory-engine.js';
@@ -747,6 +748,268 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
                 preRawById.get(c.id),
                 `Candidate #${c.id} rawScore must remain strictly immutable after calibration`
             );
+        }
+    });
+
+    await t.test('8. R01 Lens 3 regressions: shared DB isolation, FTS docsize, governed temporal/state tx, clue retry, lineage, budget, truncation, boundary & sequence', async () => {
+        const isoProjA = `test_v200_iso_a_${runId}`;
+        const isoProjB = `test_v200_iso_b_${runId}`;
+        const sharedDbPath = resolveProjectPath(isoProjA);
+        const prevSqlitePath = process.env.SQLITE_PATH;
+        const prevHydraUrl = process.env.HYDRADB_BASE_URL;
+        const prevHydraKey = process.env.HYDRADB_API_KEY;
+        const prevHydraTest = process.env.HYDRADB_ALLOW_TEST_PUSH;
+        const origFetch = globalThis.fetch;
+        process.env.SQLITE_PATH = sharedDbPath;
+
+        try {
+            const db = await getProjectDb(isoProjA);
+            const insMem = db.prepare(`
+                INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            `);
+            const insNug = db.prepare(`
+                INSERT INTO ide_agent_nuggets (project, key, value, kind, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+            `);
+
+            // Item 1 & Item 6: shared SQLite isolation + project-over-global nugget precedence at identical updated_at
+            const memA = Number(insMem.run(isoProjA, 'decision', 'Orion primary retention rule alpha only', '[]', 'ACTIVE', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z').lastInsertRowid);
+            const memB = Number(insMem.run(isoProjB, 'decision', 'Orion primary retention rule beta only', '[]', 'ACTIVE', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z').lastInsertRowid);
+            const fixedTs = '2026-02-01T00:00:00Z';
+            insNug.run(null, 'tier', 'global-tier-value', 'preference', fixedTs);
+            insNug.run(isoProjA, 'tier', 'project-a-tier-value', 'preference', fixedTs);
+            insNug.run(isoProjB, 'foreign_key', 'foreign-secret-nugget', 'preference', fixedTs);
+
+            const manA = computeKnowledgeScopeManifest(db, { project: isoProjA });
+            assert.deepEqual(manA.approved_ids, [memA], 'Manifest for projA must approve only projA memory (not projB)');
+            assert.ok(!manA.approved_ids.includes(memB));
+
+            const retA = await unifiedRetrieve({ query: 'Orion retention', project: isoProjA, limit_tokens: 1000 });
+            assert.ok(retA.content[0].text.includes('alpha only'));
+            assert.ok(!retA.content[0].text.includes('beta only'), 'projA retrieval must not leak projB memory');
+            assert.ok(!retA.content[0].text.includes('foreign-secret-nugget'), 'projA retrieval must not leak projB nugget');
+
+            const nugRetA = await unifiedRetrieve({ query: 'tier', project: isoProjA, limit_tokens: 1000 });
+            assert.ok(nugRetA.content[0].text.includes('project-a-tier-value'), 'Project nugget must beat global nugget with identical updated_at');
+            assert.ok(!nugRetA.content[0].text.includes('global-tier-value'));
+
+            // Item 18: distinct nugget keys with identical values must both be packed
+            insNug.run(isoProjA, 'aurora', 'enabled', 'preference', '2026-02-02T00:00:00Z');
+            insNug.run(isoProjA, 'orion', 'enabled', 'preference', '2026-02-02T00:00:00Z');
+            const sameValNugs = await unifiedRetrieve({ query: 'aurora orion', project: isoProjA, limit_tokens: 1000 });
+            const sameValKeys = sameValNugs.citations.filter(c => c.type === 'nugget').map(c => c.key);
+            assert.ok(sameValKeys.includes('aurora') && sameValKeys.includes('orion'), `Expected both aurora and orion nuggets packed, got ${JSON.stringify(sameValKeys)}`);
+
+            // Item 6 (>250 nuggets): current handoff nugget must be retained in governed state
+            withTransaction(db, () => {
+                for (let i = 0; i < 260; i++) {
+                    insNug.run(isoProjA, `pad_${String(i).padStart(3, '0')}`, `val_${i}`, 'preference', '2025-01-01T00:00:00Z');
+                }
+                insNug.run(isoProjA, 'handoff', 'Active handoff note survives 260 older nuggets', 'handoff', '2026-05-01T00:00:00Z');
+            });
+            const govStateNug = await unifiedRetrieve({
+                mode: 'state',
+                project: isoProjA,
+                limit_tokens: 1200,
+                governance: { active: true }
+            });
+            assert.ok(govStateNug.content[0].text.includes('Active handoff note survives 260 older nuggets'), 'Current handoff nugget must not be dropped by ASC LIMIT 250');
+
+            // Item 7: manifest FTS count uses ide_agent_memory_fts_docsize
+            const ftsBefore = computeKnowledgeScopeManifest(db, { project: isoProjA });
+            db.exec(`INSERT INTO ide_agent_memory_fts(ide_agent_memory_fts) VALUES ('delete-all')`);
+            const ftsAfter = computeKnowledgeScopeManifest(db, { project: isoProjA });
+            assert.equal(ftsAfter.fts_indexed_count, 0, 'FTS count must reflect cleared _docsize table');
+            assert.notEqual(ftsAfter.manifest_hash, ftsBefore.manifest_hash, 'Clearing FTS index must change manifest hash');
+            db.exec(`INSERT INTO ide_agent_memory_fts(ide_agent_memory_fts) VALUES ('rebuild')`);
+
+            // Item 3: governed temporal retrieval rejects unapproved SUPERSEDED rows
+            const supOld = Number(insMem.run(isoProjA, 'decision', 'History aurora superseded old blue replica', '[]', 'SUPERSEDED', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z').lastInsertRowid);
+            const supNew = Number(insMem.run(isoProjA, 'decision', 'History aurora replacement green replica', '[]', 'INVALIDATED', '2026-01-05T00:00:00Z', '2026-01-05T00:00:00Z').lastInsertRowid);
+            db.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(supNew, supOld);
+            db.prepare(`UPDATE ide_agent_memory SET supersedes_id = ? WHERE id = ?`).run(supOld, supNew);
+            const supMan = computeKnowledgeScopeManifest(db, { project: isoProjA, snapshot_ids: [supOld] });
+            assert.deepEqual(supMan.approved_ids, []);
+            const govSupRes = await unifiedRetrieve({
+                query: 'history aurora blue replica',
+                project: isoProjA,
+                include_lineage: true,
+                governance: { active: true, snapshot_ids: [supOld], expected_manifest_hash: supMan.manifest_hash }
+            });
+            assert.equal(govSupRes.epistemic_status, 'NO_KNOWN_SUPPORT');
+            assert.equal(govSupRes.citations.length, 0, 'Governed temporal retrieval must never admit unapproved SUPERSEDED row');
+
+            // Item 10: lineage suppression on default retrieval, include_lineage:false & cross-category filter
+            const linOld = Number(insMem.run(isoProjA, 'lesson', 'Use blue database replica cluster', '[]', 'SUPERSEDED', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z').lastInsertRowid);
+            const linNew = Number(insMem.run(isoProjA, 'decision', 'Use green database replica cluster', '[]', 'ACTIVE', '2026-01-10T00:00:00Z', '2026-01-10T00:00:00Z').lastInsertRowid);
+            db.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(linNew, linOld);
+            db.prepare(`UPDATE ide_agent_memory SET supersedes_id = ? WHERE id = ?`).run(linOld, linNew);
+            const defaultLinRes = await unifiedRetrieve({ query: 'database replica cluster', project: isoProjA, limit_tokens: 1000 });
+            assert.ok(!defaultLinRes.content[0].text.includes('blue database replica'), 'Default non-temporal retrieval must not expose superseded ancestor text');
+            const suppressedLinRes = await unifiedRetrieve({ query: 'history database replica cluster', project: isoProjA, include_lineage: false, limit_tokens: 1000 });
+            assert.ok(!suppressedLinRes.content[0].text.includes('blue database replica'), 'include_lineage:false must suppress superseded ancestor text');
+            const catLinRes = await unifiedRetrieve({ query: 'history database replica cluster', project: isoProjA, category: 'decision', include_lineage: true, limit_tokens: 1000 });
+            assert.ok(!catLinRes.content[0].text.includes('blue database replica'), 'Category-filtered lineage must exclude old-category ancestor');
+
+            // Item 4: governed state fail-closed on nugget SQLite read error
+            const origPrepare = db.prepare.bind(db);
+            db.prepare = (sql) => {
+                if (typeof sql === 'string' && sql.includes('ide_agent_nuggets') && !sql.includes('sqlite_master')) {
+                    const origStmt = origPrepare(sql);
+                    return {
+                        ...origStmt,
+                        all: () => { throw new Error('Simulated SQLITE_BUSY on nuggets'); },
+                        get: () => { throw new Error('Simulated SQLITE_BUSY on nuggets'); }
+                    };
+                }
+                return origPrepare(sql);
+            };
+            const busyStateRes = await unifiedRetrieve({
+                mode: 'state',
+                project: isoProjA,
+                governance: { active: true }
+            });
+            db.prepare = origPrepare;
+            assert.equal(busyStateRes.epistemic_status, 'GOVERNANCE_BLOCKED', 'Governed state nugget DB error must fail closed');
+            assert.equal(busyStateRes.governance.block_reason, 'MANIFEST_EVALUATION_ERROR');
+
+            // Item 9: ordinary state retrieval propagates category filter
+            insMem.run(isoProjA, 'bug', 'Critical parser panic bug', '[]', 'ACTIVE', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z');
+            insMem.run(isoProjA, 'invariant', 'Unrelated standing invariant sentinel', '[]', 'ACTIVE', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z');
+            const bugState = await unifiedRetrieve({ mode: 'state', category: 'bug', project: isoProjA, limit_tokens: 1000 });
+            assert.ok(bugState.content[0].text.includes('Critical parser panic bug'));
+            assert.ok(!bugState.content[0].text.includes('Unrelated standing invariant sentinel'), 'Ordinary mode=state must respect category filter');
+
+            // Item 12: small positive limit_tokens < 100 honored
+            const tinyRes = await unifiedRetrieve({ query: 'nonexistenttopicxyz', project: isoProjA, limit_tokens: 5 });
+            assert.ok(estimateTokens(tinyRes.content[0].text) <= 5, `Expected <= 5 tokens, got ${estimateTokens(tinyRes.content[0].text)}`);
+
+            // Item 13: truncated evidence grounding accuracy
+            const truncProj = `test_v200_trunc_${runId}`;
+            const truncDb = await getProjectDb(truncProj);
+            const truncRowId = Number(truncDb.prepare(`
+                INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at)
+                VALUES (?, 'decision', ?, '[]', 'ACTIVE', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')
+            `).run(truncProj, `${'Background filler prose. '.repeat(35)}Orion quartz deployment`).lastInsertRowid);
+            const truncRes = await unifiedRetrieve({ query: 'Orion quartz deployment', project: truncProj, limit_tokens: 120 });
+            const truncBodyIdx = truncRes.content[0].text.indexOf('### [MEMORY]');
+            const truncBody = truncBodyIdx >= 0 ? truncRes.content[0].text.slice(truncBodyIdx) : '';
+            assert.ok(!truncBody.includes('quartz'), 'Sanity: quartz must be truncated out of packed memory body at 120 tokens');
+            assert.ok(
+                truncRes.attribute_grounding.unattested_user_terms.includes('quartz') || truncRes.attribute_grounding.max_joint_user_coverage < 1,
+                `Truncated tail terms must not remain fully grounded: ${JSON.stringify(truncRes.attribute_grounding)}`
+            );
+            assert.ok(truncRowId > 0);
+            ephemeralProjects.push(truncProj);
+
+            // Item 15: boundary lexical floor (api must not match capital)
+            const bndProj = `test_v200_bnd_${runId}`;
+            const bndDb = await getProjectDb(bndProj);
+            bndDb.prepare(`
+                INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at)
+                VALUES (?, 'decision', 'The capital is Lisbon', '[]', 'ACTIVE', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')
+            `).run(bndProj);
+            const bndRes = await unifiedRetrieve({ query: 'api', project: bndProj, limit_tokens: 500 });
+            assert.equal(bndRes.epistemic_status, 'NO_KNOWN_SUPPORT', 'Substring "api" inside "capital" must not produce SUPPORTED');
+            ephemeralProjects.push(bndProj);
+
+            // Item 16: sequence-order earliest-to-latest renders chronological timeline
+            assert.equal(isSequenceOrderQuery('Aurora launch from earliest to latest'), true);
+            assert.equal(isTemporalOrLineageQuery('Aurora launch from earliest to latest'), true);
+            const seqProj = `test_v200_seq_${runId}`;
+            const seqDb = await getProjectDb(seqProj);
+            seqDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at) VALUES (?, 'decision', 'Aurora launch phase one completed', '[]', 'ACTIVE', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run(seqProj);
+            seqDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at) VALUES (?, 'decision', 'Aurora launch phase two completed', '[]', 'ACTIVE', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')`).run(seqProj);
+            const seqRes = await unifiedRetrieve({ query: 'Aurora launch from earliest to latest', project: seqProj, limit_tokens: 1000 });
+            assert.ok(seqRes.content[0].text.includes('Chronological Event Sequence'), 'earliest-to-latest query must render chronological timeline');
+            ephemeralProjects.push(seqProj);
+
+            // Item 11: large dialogue store preserves requested state briefing when include_state:true
+            const dlgProj = `test_v200_dlg_${runId}`;
+            const dlgDb = await getProjectDb(dlgProj);
+            const insDlg = dlgDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'ACTIVE', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')`);
+            withTransaction(dlgDb, () => {
+                for (let i = 1; i <= 30; i++) {
+                    insDlg.run(dlgProj, 'decision', `[Session ${i}] USER: Orion status update ${i} | ASSISTANT: Logged.`, `["session-${i}"]`);
+                }
+                insDlg.run(dlgProj, 'invariant', '[Session 31] USER: Always deploy using Jasper | ASSISTANT: Noted.', '["session-31"]');
+            });
+            const dlgStateRes = await unifiedRetrieve({ query: 'Orion', project: dlgProj, include_state: true, limit_tokens: 2000 });
+            assert.ok(dlgStateRes.content[0].text.includes('Always deploy using Jasper'), 'include_state:true must retain invariant briefing on large dialogue stores');
+            ephemeralProjects.push(dlgProj);
+
+            // Item 5: final conflict recomputation beats pre-packing top-10 cap
+            const confProj = `test_v200_conf_${runId}`;
+            const confDb = await getProjectDb(confProj);
+            const insConf = confDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at) VALUES (?, 'decision', ?, '[]', 'ACTIVE', ?, ?)`);
+            insConf.run(confProj, 'Aurora ledger policy is enabled always.', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            insConf.run(confProj, 'Aurora ledger policy is disabled never.', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z');
+            for (let i = 0; i < 12; i++) {
+                insConf.run(confProj, `Zephyr unrelated topic${i} mode is enabled always.`, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                insConf.run(confProj, `Zephyr unrelated topic${i} mode is disabled never.`, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');
+            }
+            const confRes = await unifiedRetrieve({ query: 'Aurora ledger policy', project: confProj, limit_tokens: 260 });
+            assert.equal(confRes.epistemic_status, 'CONFLICTED', 'Final packed opposing pair must report CONFLICTED');
+            assert.ok(confRes.conflicts.length >= 1);
+            ephemeralProjects.push(confProj);
+
+            // Item 19: strict HYDRADB_ALLOW_TEST_PUSH='false' disables remote HydraDB retrieval for test_* projects
+            process.env.HYDRADB_BASE_URL = 'http://127.0.0.1:1';
+            process.env.HYDRADB_API_KEY = 'dummy-key';
+            process.env.HYDRADB_ALLOW_TEST_PUSH = 'false';
+            let hydraFetchCalled = false;
+            globalThis.fetch = async (url, opts) => {
+                if (String(url).includes('127.0.0.1:1')) hydraFetchCalled = true;
+                return origFetch(url, opts);
+            };
+            await unifiedRetrieve({ query: 'Orion retention', project: isoProjA, limit_tokens: 500 });
+            assert.equal(hydraFetchCalled, false, 'HYDRADB_ALLOW_TEST_PUSH=false must block remote HydraDB fetch for test_* projects');
+
+            // Item 5: governed clue retry cannot escape verified snapshot during remote HydraDB await
+            const snapProj = `test_v200_snap_clue_${runId}`;
+            const snapDb = await getProjectDb(snapProj);
+            const snapRow1 = Number(snapDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at) VALUES (?, 'decision', 'Orion retention quota confirmed', '[]', 'ACTIVE', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run(snapProj).lastInsertRowid);
+            const snapRow2 = Number(snapDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at) VALUES (?, 'decision', 'Unrelated office supplies note', '[]', 'ACTIVE', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')`).run(snapProj).lastInsertRowid);
+            const snapMan = computeKnowledgeScopeManifest(snapDb, { project: snapProj, snapshot_ids: [snapRow1, snapRow2], allow_remote_hydra: true });
+            process.env.HYDRADB_ALLOW_TEST_PUSH = 'true';
+            let mutatedDuringAwait = false;
+            globalThis.fetch = async (url, opts) => {
+                if (String(url).includes('127.0.0.1:1')) {
+                    // Simulate concurrent mutation during remote await
+                    snapDb.prepare(`UPDATE ide_agent_memory SET content = 'Orion ledger changed AFTER approval' WHERE id = ?`).run(snapRow2);
+                    mutatedDuringAwait = true;
+                    return new Response(JSON.stringify({ chunks: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return origFetch(url, opts);
+            };
+            const snapRetryRes = await unifiedRetrieve({
+                query: 'Orion retention quota ledger',
+                project: snapProj,
+                limit_tokens: 900,
+                enable_conditional_clue_retry: true,
+                governance: {
+                    active: true,
+                    snapshot_ids: [snapRow1, snapRow2],
+                    allow_remote_hydra: true,
+                    expected_manifest_hash: snapMan.manifest_hash
+                }
+            });
+            assert.equal(mutatedDuringAwait, true, 'Mocked HydraDB fetch must fire and mutate row #2 during await');
+            assert.ok(!snapRetryRes.content[0].text.includes('changed AFTER approval'), 'Governed clue retry must never rescue post-approval mutated rows');
+            ephemeralProjects.push(snapProj);
+
+            ephemeralProjects.push(isoProjA, isoProjB);
+        } finally {
+            globalThis.fetch = origFetch;
+            if (prevSqlitePath === undefined) delete process.env.SQLITE_PATH;
+            else process.env.SQLITE_PATH = prevSqlitePath;
+            if (prevHydraUrl === undefined) delete process.env.HYDRADB_BASE_URL;
+            else process.env.HYDRADB_BASE_URL = prevHydraUrl;
+            if (prevHydraKey === undefined) delete process.env.HYDRADB_API_KEY;
+            else process.env.HYDRADB_API_KEY = prevHydraKey;
+            if (prevHydraTest === undefined) delete process.env.HYDRADB_ALLOW_TEST_PUSH;
+            else process.env.HYDRADB_ALLOW_TEST_PUSH = prevHydraTest;
         }
     });
 });
