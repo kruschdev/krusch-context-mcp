@@ -949,7 +949,10 @@ function findTopLevelColon(maskedEntry) {
     return -1;
 }
 
-function findBalancedTsGenericClose(masked, openIdx) {
+const TS_PAREN_PREFIX_KEYWORDS = new Set(['new', 'readonly', 'keyof', 'typeof', 'extends', 'infer']);
+const SSE_SWALLOW_TOKEN_RE = /['"`]\s*(?:content-type|cache-control|x-accel-buffering|text\/event-stream)\b/i;
+
+function findBalancedTsGenericClose(masked, clean, openIdx) {
     if (openIdx <= 0) return -1;
     const isAdjacentIdent = /[\w$]/.test(masked[openIdx - 1]);
     const preSlice = masked.slice(Math.max(0, openIdx - 96), openIdx);
@@ -958,6 +961,8 @@ function findBalancedTsGenericClose(masked, openIdx) {
     const isSpacedTsTypeAssert = !isAdjacentIdent && !isOptionalGenericCall && /\s/.test(masked[openIdx - 1]) &&
         /\b(?:as|satisfies)\s+(?:(?:readonly|keyof|typeof|infer|unique|new|abstract)\s+)*[A-Za-z_$][\w$.]*\s+$/.test(preSlice);
     if (!isAdjacentIdent && !isOptionalGenericCall && !isSpacedTsTypeAssert) return -1;
+    const isInTsTypeContext = isSpacedTsTypeAssert ||
+        /\b(?:as|satisfies)\s+(?:(?:readonly|keyof|typeof|infer|unique|new|abstract)\s+)*[A-Za-z_$][\w$.]*$/.test(preTrimmed);
 
     let aDepth = 1;
     let pDepth = 0;
@@ -972,6 +977,10 @@ function findBalancedTsGenericClose(masked, openIdx) {
     for (let i = openIdx + 1; i < masked.length; i++) {
         const ch = masked[i];
         if (/\s/.test(ch)) continue;
+        if (!isOptionalGenericCall && cDepth > 0 && pDepth === 0 && bDepth === 0 &&
+            ch === '.' && masked[i + 1] === '.' && masked[i + 2] === '.') {
+            return -1;
+        }
         if (aDepth === 1 && pDepth === 0 && bDepth === 0 && cDepth === 0) {
             if (ch === ';' || ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '%') return -1;
             if ((ch === '&' && masked[i + 1] === '&') || (ch === '|' && masked[i + 1] === '|')) return -1;
@@ -998,7 +1007,17 @@ function findBalancedTsGenericClose(masked, openIdx) {
                 hasCondQuestionAtTop = false;
             }
         }
-        if (ch === '(') pDepth += 1;
+        if (ch === '(') {
+            if (!isOptionalGenericCall && cDepth === 0 && /[\w$]/.test(prevNonWs)) {
+                let wEnd = i - 1;
+                while (wEnd > openIdx && /\s/.test(masked[wEnd])) wEnd -= 1;
+                let wStart = wEnd;
+                while (wStart > openIdx && /[\w$]/.test(masked[wStart])) wStart -= 1;
+                const prevWord = masked.slice(wStart + 1, wEnd + 1);
+                if (prevWord && !TS_PAREN_PREFIX_KEYWORDS.has(prevWord)) return -1;
+            }
+            pDepth += 1;
+        }
         else if (ch === ')') {
             if (pDepth === 0) return -1;
             pDepth -= 1;
@@ -1023,28 +1042,26 @@ function findBalancedTsGenericClose(masked, openIdx) {
                     if (pDepth !== 0 || bDepth !== 0 || cDepth !== 0) return -1;
                     let nextIdx = i + 1;
                     while (nextIdx < masked.length && /\s/.test(masked[nextIdx])) nextIdx += 1;
-                    if (nextIdx >= masked.length) return isOptionalGenericCall ? -1 : i;
+                    if (isOptionalGenericCall) {
+                        return (nextIdx < masked.length && masked[nextIdx] === '(') ? i : -1;
+                    }
+                    if (!isInTsTypeContext) {
+                        const cleanInner = clean.slice(openIdx + 1, i);
+                        const isQuotedArg = (arg) => /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/.test(arg);
+                        const lastIsQuoted = topArgs.length > 0 && isQuotedArg(topArgs[topArgs.length - 1]);
+                        if (
+                            SSE_SWALLOW_TOKEN_RE.test(cleanInner) &&
+                            (topArgs.length >= 3 || !lastIsQuoted || /[\[{]/.test(cleanInner))
+                        ) {
+                            return -1;
+                        }
+                    }
+                    if (nextIdx >= masked.length) return i;
                     const nextCh = masked[nextIdx];
                     const tail = masked.slice(nextIdx);
-                    const isValidCallSuffix = () => {
-                        if (masked[i + 1] !== '(') return false;
-                        const isQuotedArg = (arg) => /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/.test(arg);
-                        const quotedArgCount = topArgs.filter(isQuotedArg).length;
-                        const firstIsQuoted = topArgs.length > 0 && isQuotedArg(topArgs[0]);
-                        const lastIsQuoted = topArgs.length > 0 && isQuotedArg(topArgs[topArgs.length - 1]);
-                        const hasQuotedKvObjectArg = topArgs.some((arg) => /^\{\s*["'][^"']*["']\s*:\s*["']/.test(arg));
-                        if (topArgs.length >= 3 && quotedArgCount >= 2 && !firstIsQuoted && !lastIsQuoted) return false;
-                        if (hasQuotedKvObjectArg) return false;
-                        return true;
-                    };
-                    if (isOptionalGenericCall) {
-                        return (nextCh === '(' && isValidCallSuffix()) ? i : -1;
-                    }
-                    if (nextCh === '(') {
-                        return isValidCallSuffix() ? i : -1;
-                    }
+                    if (nextCh === '(') return i;
                     if (nextCh === '[') {
-                        return masked[nextIdx + 1] === ']' ? i : -1;
+                        return (isInTsTypeContext && masked[nextIdx + 1] === ']') ? i : -1;
                     }
                     if (',)]}|&?:;'.includes(nextCh)) return i;
                     if (tail.startsWith('=>') || /^(?:as|satisfies)\b/.test(tail)) return i;
@@ -1072,7 +1089,7 @@ function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList, allowTsGeneri
         else if (ch === '{') cDepth += 1;
         else if (ch === '}' && cDepth > 0) cDepth -= 1;
         else if (allowTsGenerics && ch === '<' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
-            const closeGeneric = findBalancedTsGenericClose(maskedArgList, i);
+            const closeGeneric = findBalancedTsGenericClose(maskedArgList, cleanArgList, i);
             if (closeGeneric > i) {
                 i = closeGeneric;
                 continue;

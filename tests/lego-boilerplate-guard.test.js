@@ -1125,6 +1125,53 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         const conditionalGenericAs = 'new Headers([["Content-Type", "text/event-stream"] as Cond<T extends U ? Pair<string, string> : never>, ["Cache-Control", "no-cache"]]);';
         assert.equal(detectHandRolledBoilerplate(conditionalGenericAs, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
     });
+
+    await t.test('16. R09-L1 regressions: runtime calls, object/array args, c>[] comparisons, and optional/spaced/quoted TS generic calls', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        // Astra #1, Carbon #1, Carbon #2: comparison shapes that must NOT swallow SSE headers
+        const comparisonSnippets = [
+            'res.writeHead(200, ["X", a<min(), "Content-Type", c>(0)?"text/event-stream":"text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X-A", a<"1", "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "X-B", c>(0)]);',
+            'res.writeHead(a<b, { ...base, "Content-Type": "text/event-stream", "Cache-Control": "no-cache" }, c>(0));',
+            'res.writeHead(a<b, { x: 1, "Content-Type": "text/event-stream", "Cache-Control": "no-cache" }, c>(0));',
+            'res.writeHead(a<b, ["Content-Type", "text/event-stream", "Cache-Control", "no-cache"], c>(0));',
+            'new Headers(a<b, [["Content-Type", "text/event-stream"], ["Cache-Control", "no-cache"]], c>(0));',
+            'res.writeHead(200, ["X-A", a<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "X-B", c>[]]);',
+            'res.writeHead(200, ["X-A", a<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "X-B", c> []]);'
+        ];
+        for (const snippet of comparisonSnippets) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE', `.js failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff failed: ${snippet}`);
+        }
+
+        // Astra #2/#3, Carbon #3: valid TS generic calls (optional, spaced, multiline, quoted literals, inline object types)
+        const tsGenericSnippets = [
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<Config, "cache"> (cfg, "cache")]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read?.<Config, "cache">\\n(cfg, "cache") ?? "no-cache"]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read?.<Config, "cache"> (cfg, "cache") ?? "no-cache"]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read?.<Config, "a", "b", Other>(cfg) ?? "no-cache"]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read?.<{ "k": "v" }, string>(cfg) ?? "no-cache"]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<Config, "a", "b", Other>(cfg) ?? "no-cache"]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<{"cache":"no-cache"}, "cache">(cfg, "cache")]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<{ "k": "v" }, string>(cfg) ?? "no-cache"]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<Config, "Cache-Control">(cfg, "Cache-Control")]]);'
+        ];
+        // Note: test actual newline in multiline optional generic call too
+        tsGenericSnippets[1] = 'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read?.<Config, "cache">\n(cfg, "cache") ?? "no-cache"]]);';
+        for (const snippet of tsGenericSnippets) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw ts generic failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts generic failed: ${snippet}`);
+        }
+    });
 });
 
 
