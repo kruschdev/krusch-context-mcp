@@ -1322,6 +1322,55 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff postParen failed: ${snippet}`);
         }
     });
+
+    await t.test('19. R12-L1 regressions: optional tuple ?], bracket ternaries, ?? double-?, &&/? promotion, paren TS types, and definite TS type args', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        const falseNegativeFixes = [
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<(args: [string, number?]) => void, string>(cfg)]]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", Limits[fast ? 0 : 1]>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", retries[fast ? 0 : 1]>(0) && policy || fallback, "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", retries[fast ? 0 : 1]>(0) ? getMime<X,Y>(cfg) : "text/event-stream", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", c>(0) ? getMime<X,Y>(cfg) : "text/event-stream", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", c>(0) && ready ? "custom" : "other", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", c>(0) || ready ? "custom" : "other", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (flags | mask)>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (flags & 1)>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", flags | mask>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", CacheMap[key]>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of falseNegativeFixes) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R12 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R12 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R12 FN failed: ${snippet}`);
+        }
+
+        const falsePositiveFixes = [
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Other>(cfg) as string | undefined ?? "default", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Other>(cfg) as string ?? "default", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Other>(cfg) satisfies string ?? "default", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Other>(cfg) === undefined ?? "default", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Content-Type", Other>(cfg) satisfies string ?? "text/event-stream", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["Content-Type", "text/event-stream", "X", read<Config, "Cache-Control", (Config["Cache-Control"] | null), Other>(cfg)]);',
+            'res.writeHead(200, ["Content-Type", "text/event-stream", "X", read<Config, "Cache-Control", ("no-cache" | "no-store"), Other>(cfg)]);',
+            'res.writeHead(200, ["Content-Type", "text/event-stream", "X", read<Config, "Cache-Control", (Config extends { a: 1 } ? "no-cache" : "public"), Other>(cfg)]);',
+            'res.writeHead(200, ["Content-Type", "text/event-stream", "X", read<Config, "Cache-Control", (keyof { "no-cache": 1 }), Other>(cfg)]);',
+            'res.writeHead(200, ["Content-Type", "text/event-stream", "X", read<Config, "Cache-Control", (Extract<H, "no-cache">), Other>(cfg)]);',
+            'res.writeHead(200, ["X", read<Config, "Content-Type", keyof Config>(cfg) === "text/event-stream" ? "yes" : "no", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", read<keyof Config, "Cache-Control", Other>(cfg) === true ? "a" : "b", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of falsePositiveFixes) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R12 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R12 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R12 FP failed: ${snippet}`);
+        }
+    });
 });
 
 

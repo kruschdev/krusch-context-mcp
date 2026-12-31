@@ -953,25 +953,33 @@ const TS_PAREN_PREFIX_KEYWORDS = new Set(['new', 'readonly', 'keyof', 'typeof', 
 const TS_PRIMITIVE_TYPE_RE = /^(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)$/;
 const TS_DEFINITE_TYPE_PREFIX_RE = /^(?:keyof|readonly|infer|unique|abstract|import)\b/;
 const TS_UTILITY_GENERIC_RE = /^(?:Record|Partial|Required|Readonly|Pick|Omit|Exclude|Extract|ReturnType|Parameters|Awaited|NonNullable|Promise|Array|Map|Set)\s*</;
-const TS_PASCAL_INDEXED_TYPE_RE = /^[A-Z][\w$]*\s*\[/;
-const SSE_CACHE_DIRECTIVE_RE = /['"`][^'"`]*(?:no-cache|no-store|no-transform|must-revalidate|private|public|max-age|s-maxage|\bno\b|\byes\b)/i;
+const TS_QUOTED_INDEXED_TYPE_RE = /^[A-Z][\w$]*\s*\[\s*(?:"[^"]*"|'[^']*'|`[^`]*`)\s*\]$/;
+const TS_UNION_INTERSECT_TYPE_RE = /(?:\b(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)\b|["'`])\s*[|&](?![|&])|(?<![|&])[|&]\s*(?:\b(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)\b|["'`])/;
 const QUOTED_LITERAL_RE = /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/;
+const PAREN_QUOTED_LITERAL_RE = /^\(\s*(?:"[^"]*"|'[^']*'|`[^`]*`)\s*\)$/;
 
 function isDefinitelyTsTypeArg(arg) {
-    const clean = arg.clean;
-    const masked = arg.masked;
+    let m = arg.masked.trim();
+    let c = arg.clean.trim();
+    while (m.startsWith('(') && m.endsWith(')') && findMatchingDelim(m, 0, '(', ')') === m.length - 1) {
+        m = m.slice(1, -1).trim();
+        if (c.startsWith('(') && c.endsWith(')')) {
+            c = c.slice(1, -1).trim();
+        }
+    }
+    if (m.startsWith('{') || m.startsWith('[')) return false;
     return (
-        TS_PRIMITIVE_TYPE_RE.test(clean) ||
-        TS_DEFINITE_TYPE_PREFIX_RE.test(masked) ||
-        TS_UTILITY_GENERIC_RE.test(masked) ||
-        TS_PASCAL_INDEXED_TYPE_RE.test(masked) ||
-        masked.includes('=>') ||
-        masked.includes('|') ||
-        masked.includes('&')
+        TS_PRIMITIVE_TYPE_RE.test(c) ||
+        TS_DEFINITE_TYPE_PREFIX_RE.test(m) ||
+        TS_UTILITY_GENERIC_RE.test(m) ||
+        TS_QUOTED_INDEXED_TYPE_RE.test(c) ||
+        /\bextends\b/.test(m) ||
+        m.includes('=>') ||
+        TS_UNION_INTERSECT_TYPE_RE.test(c)
     );
 }
 
-function findCurrentTopLevelElementEnd(masked, startIdx) {
+function findCurrentTopLevelElementEnd(masked, clean, startIdx) {
     let pDepth = 0;
     let bDepth = 0;
     let cDepth = 0;
@@ -983,7 +991,13 @@ function findCurrentTopLevelElementEnd(masked, startIdx) {
         else if (ch === ']' && bDepth > 0) bDepth -= 1;
         else if (ch === '{') cDepth += 1;
         else if (ch === '}' && cDepth > 0) cDepth -= 1;
-        else if (ch === ',' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+        else if (ch === '<' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            const closeG = findBalancedTsGenericClose(masked, clean, i, 'call');
+            if (closeG > i) {
+                i = closeG;
+                continue;
+            }
+        } else if (ch === ',' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
             return i;
         }
     }
@@ -1042,6 +1056,10 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
             }
         }
 
+        if (topArgs.some(isDefinitelyTsTypeArg)) {
+            return false;
+        }
+
         let postParenKind = '';
         let elemCleanTail = '';
         if (nextIdx < masked.length && masked[nextIdx] === '(') {
@@ -1049,17 +1067,20 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
             if (closeP > nextIdx && masked[closeP] === ')') {
                 let p = closeP + 1;
                 while (p < masked.length && /\s/.test(masked[p])) p += 1;
-                const elemEnd = findCurrentTopLevelElementEnd(masked, closeP + 1);
+                const elemEnd = findCurrentTopLevelElementEnd(masked, clean, closeP + 1);
                 if (p < elemEnd) {
                     const elemMaskedTail = masked.slice(p, elemEnd);
                     elemCleanTail = clean.slice(p, elemEnd);
                     if (elemMaskedTail.startsWith('?') && !elemMaskedTail.startsWith('??') && !elemMaskedTail.startsWith('?.')) {
                         postParenKind = 'ternary';
-                    } else if (elemMaskedTail.startsWith('&&') || elemMaskedTail.startsWith('||')) {
-                        postParenKind = 'logical';
                     } else if (
                         !elemMaskedTail.startsWith('??') &&
-                        (/^(?:===|!==|==|!=|>=|<=|>|<)/.test(elemMaskedTail) || /^(?:as|satisfies)\b/.test(elemMaskedTail))
+                        (
+                            elemMaskedTail.startsWith('&&') ||
+                            elemMaskedTail.startsWith('||') ||
+                            /^(?:===|!==|==|!=|>=|<=|>|<)/.test(elemMaskedTail) ||
+                            /^(?:as|satisfies)\b/.test(elemMaskedTail)
+                        )
                     ) {
                         let tp = 0;
                         let tb = 0;
@@ -1074,12 +1095,18 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
                             else if (c === '{') tc += 1;
                             else if (c === '}' && tc > 0) tc -= 1;
                             else if (tp === 0 && tb === 0 && tc === 0) {
-                                if (c === '?' && elemMaskedTail[j + 1] !== '?' && elemMaskedTail[j + 1] !== '.') {
+                                if (c === '?' && (elemMaskedTail[j + 1] === '?' || elemMaskedTail[j + 1] === '.')) {
+                                    j += 1;
+                                    continue;
+                                }
+                                if (c === '?') {
                                     postParenKind = 'ternary';
                                     break;
                                 }
                                 if ((c === '&' && elemMaskedTail[j + 1] === '&') || (c === '|' && elemMaskedTail[j + 1] === '|')) {
                                     foundLogical = true;
+                                    j += 1;
+                                    continue;
                                 }
                             }
                         }
@@ -1097,13 +1124,10 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
             const valArg = topArgs[k + 1];
             if (k + 1 < topArgs.length - 1) {
                 if (kind === 'mime' && SSE_MIME_RE.test(valArg.clean)) return true;
-                if (kind === 'cache' && (QUOTED_LITERAL_RE.test(valArg.clean) || (valArg.masked.startsWith('(') && /['"`]/.test(valArg.clean)))) return true;
+                if (kind === 'cache' && (QUOTED_LITERAL_RE.test(valArg.clean) || PAREN_QUOTED_LITERAL_RE.test(valArg.clean))) return true;
             } else if (postParenKind) {
                 if (kind === 'mime' && SSE_MIME_RE.test(elemCleanTail)) return true;
-                if (kind === 'cache' && !isDefinitelyTsTypeArg(valArg)) {
-                    if (postParenKind === 'ternary') return true;
-                    if (postParenKind === 'logical' && SSE_CACHE_DIRECTIVE_RE.test(elemCleanTail)) return true;
-                }
+                if (kind === 'cache') return true;
             }
         }
     }
@@ -1130,7 +1154,7 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
     let prevNonWs = '<';
     let hasExtendsAtTop = false;
     let hasCondQuestionAtTop = false;
-    const parenHasExtends = [];
+    const delimStack = [];
     let topArgStart = openIdx + 1;
     const topArgs = [];
 
@@ -1148,20 +1172,21 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
             if (ch === '?' && masked[i + 1] === '?') return -1;
             if ((ch === '=' || ch === '!') && masked[i + 1] === '=') return -1;
             if (
-                pDepth > 0 &&
+                delimStack.length > 0 &&
                 ch === 'e' &&
                 masked.startsWith('extends', i) &&
                 !/[\w$]/.test(masked[i - 1] || '') &&
                 !/[\w$]/.test(masked[i + 7] || '')
             ) {
-                parenHasExtends[pDepth - 1] = true;
+                delimStack[delimStack.length - 1].hasExtends = true;
             }
-            if (pDepth > 0 && ch === '?') {
+            if (delimStack.length > 0 && ch === '?') {
                 let peek = i + 1;
                 while (peek < masked.length && /\s/.test(masked[peek])) peek += 1;
                 const nextAfterQ = peek < masked.length ? masked[peek] : '';
-                const isOptionalParamOrChain = nextAfterQ === ':' || nextAfterQ === ',' || nextAfterQ === ')' || nextAfterQ === '.';
-                if (!isOptionalParamOrChain && !parenHasExtends[pDepth - 1]) {
+                const isOptionalToken =
+                    nextAfterQ === ':' || nextAfterQ === ',' || nextAfterQ === ')' || nextAfterQ === ']' || nextAfterQ === '.';
+                if (!isOptionalToken && !delimStack[delimStack.length - 1].hasExtends) {
                     return -1;
                 }
             }
@@ -1204,16 +1229,19 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                 const prevWord = masked.slice(wStart + 1, wEnd + 1);
                 if (prevWord && !TS_PAREN_PREFIX_KEYWORDS.has(prevWord)) return -1;
             }
-            parenHasExtends.push(false);
+            delimStack.push({ kind: '(', hasExtends: false });
             pDepth += 1;
         }
         else if (ch === ')') {
             if (pDepth === 0) return -1;
-            parenHasExtends.pop();
+            if (delimStack.length > 0 && delimStack[delimStack.length - 1].kind === '(') delimStack.pop();
             pDepth -= 1;
-        } else if (ch === '[') bDepth += 1;
-        else if (ch === ']') {
+        } else if (ch === '[') {
+            delimStack.push({ kind: '[', hasExtends: false });
+            bDepth += 1;
+        } else if (ch === ']') {
             if (bDepth === 0) return -1;
+            if (delimStack.length > 0 && delimStack[delimStack.length - 1].kind === '[') delimStack.pop();
             bDepth -= 1;
         } else if (ch === '{') cDepth += 1;
         else if (ch === '}') {
