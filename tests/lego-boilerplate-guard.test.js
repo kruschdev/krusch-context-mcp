@@ -3395,6 +3395,69 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', `.tsx R34 attr-cmp control FN: ${snippet}`);
         }
     });
+
+    await t.test('42. R35-L1 regressions: brace-scoped same-name TS generics inside JSX expressions and unary-operator rejection in multi-boolean JSX attr counting', () => {
+        const makeDiff = (snippet, file = 'src/a.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        // 1. Astra R35 P1-1: same-name generic calls/types/comparisons inside JSX `{...}` and partial diffs
+        const genericInJsxCases = [
+            'res.setHeader("Cache-Control", "no-cache");\nconst v = <Box>{get<Box>() && res.setHeader("Content-Type", "text/event-stream")}</Box>;',
+            'res.setHeader("Cache-Control", "no-cache");\nconst v = <Box>{get <Box>() && res.setHeader("Content-Type", "text/event-stream")}</Box>;',
+            'res.setHeader("Cache-Control", "no-cache");\nconst v = <Box>{tag<Box>`x` && res.setHeader("Content-Type", "text/event-stream")}</Box>;',
+            'res.setHeader("Cache-Control", "no-cache");\nconst v = <Box>{(() => { const x: Array<Box> = []; return res.setHeader("Content-Type", "text/event-stream"); })()}</Box>;',
+            'res.setHeader("Cache-Control", "no-cache");\nconst v = <Box>{a <Box> b && res.setHeader("Content-Type", "text/event-stream")}</Box>;',
+            'res.setHeader("Cache-Control", "no-cache");\nconst v = <Box icon={get<Box>()}>{res.setHeader("Content-Type", "text/event-stream")}</Box>;',
+            'res.setHeader("Cache-Control", "no-cache");\nconst v = <Box>{get<Box>() && (<span>)</span>) && res.setHeader("Content-Type", "text/event-stream")}</Box>;'
+        ];
+        for (const snippet of genericInJsxCases) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', `.tsx R35 generic-in-jsx FN: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx'))[0]?.id, 'INV-LEGO-SSE', `diff R35 generic-in-jsx FN: ${snippet}`);
+        }
+        const partialGenericDiff = [
+            '--- a/src/a.tsx',
+            '+++ b/src/a.tsx',
+            '@@ -10,3 +10,3 @@',
+            '+res.setHeader("Cache-Control", "no-cache");',
+            ' const a = get<Box>() && res.setHeader("Content-Type", "text/event-stream");',
+            ' </Box>'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(partialGenericDiff)[0]?.id, 'INV-LEGO-SSE');
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = choose(<Box>{cond ? <Box>)</Box> : null}</Box>, "text/event-stream");',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = ({ a: choose(<span>}</span>, "text/event-stream") }).a;',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = choose(<div>a<b>)</b></div>, "text/event-stream");'
+        ]) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', `.tsx R35 raw-delim control FN: ${snippet}`);
+        }
+
+        // 2. Astra R35 P1-2: unary/expression keywords must not count as multi-boolean JSX attrs
+        for (const kw of ['typeof', 'void', 'await', 'new', 'delete', 'yield']) {
+            const snippet = `headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = a\n<b<c> ${kw} d > f ? "text/event-stream" : "text/plain";`;
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.jsx')[0]?.id, 'INV-LEGO-SSE', `.jsx R35 unary-kw ${kw} FN`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', `.tsx R35 unary-kw ${kw} FN`);
+            assert.equal(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx'))[0]?.id, 'INV-LEGO-SSE', `diff R35 unary-kw ${kw} FN`);
+        }
+        const truncDiff = (opener, file = 'src/a.tsx') => [
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -10,3 +10,4 @@',
+            '+headers["Cache-Control"]="no-cache";',
+            ' headers["Content-Type"]="text/plain"',
+            ` ${opener}`,
+            '   {"text/event-stream"}'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(truncDiff('<script async defer>', 'src/a.tsx')), []);
+        assert.deepEqual(detectHandRolledBoilerplate(makeDiff('headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]="text/plain"\n<div typeof="Person">{"text/event-stream"}</div>;', 'src/a.tsx')), []);
+        assert.deepEqual(detectHandRolledBoilerplate(truncDiff('<Box disabled typeof="Person">', 'src/a.tsx')), []);
+        assert.deepEqual(detectHandRolledBoilerplate(truncDiff('<Box disabled autoFocus>', 'src/a.jsx')), []);
+        assert.deepEqual(detectHandRolledBoilerplate(truncDiff('<Box disabled autoFocus>', 'src/a.tsx')), []);
+    });
 });
 
 
