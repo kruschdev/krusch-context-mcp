@@ -1028,6 +1028,42 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         ].join('\n');
         assert.deepEqual(detectHandRolledBoilerplate(logicalOrAfterAs, 'src/sse.ts'), []);
     });
+
+    await t.test('14. R07-L1 regressions: flat-array spreads, multi-arg TS generic commas, readonly parenthesized types & JS comparisons', () => {
+        // Astra #2: value-position and leading spreads preserve flat key/value alignment
+        const valueSpreadFlat = 'res.writeHead(200, ["X-Request-Id", ...req.headersDistinct["x-request-id"], "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);';
+        assert.equal(detectHandRolledBoilerplate(valueSpreadFlat, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+
+        const leadingSpreadFlat = 'res.writeHead(200, [...baseHeaders, "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);';
+        assert.equal(detectHandRolledBoilerplate(leadingSpreadFlat, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+
+        // Astra #3 & Carbon #1: multi-argument TS generics in both suffix assertions and tuple values
+        const genericPairAs = 'new Headers([["Content-Type", "text/event-stream"] as Pair<string, string>, ["Cache-Control", "no-cache"]]);';
+        assert.equal(detectHandRolledBoilerplate(genericPairAs, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        const genericRecordArrow = 'new Headers([["Content-Type", "text/event-stream"] as Record<string, (x: string) => void>, ["Cache-Control", "no-cache"]]);';
+        assert.equal(detectHandRolledBoilerplate(genericRecordArrow, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        const genericExtract = 'new Headers([["Content-Type", "text/event-stream"] as Extract<HeaderTuple, [string, string]>, ["Cache-Control", "no-cache"]]);';
+        assert.equal(detectHandRolledBoilerplate(genericExtract, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        const genericTupleCall = 'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<Config, "cache">(cfg, "cache")]]);';
+        assert.equal(detectHandRolledBoilerplate(genericTupleCall, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        // Astra #4: chained `satisfies readonly (string | number)[]` is valid; dangling `satisfies readonly` & runtime call rejected
+        const readonlyParenTuple = 'new Headers([["Content-Type", "text/event-stream"] as [string, string] satisfies readonly (string | number)[], ["Cache-Control", "no-cache"]]);';
+        assert.equal(detectHandRolledBoilerplate(readonlyParenTuple, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        const danglingReadonly = 'new Headers([["Content-Type", "text/event-stream"] satisfies readonly, ["Cache-Control", "no-cache"]]);';
+        assert.deepEqual(detectHandRolledBoilerplate(danglingReadonly, 'src/sse.ts'), []);
+
+        const runtimeCallAfterAs = 'new Headers([["Content-Type", "text/event-stream"] as Foo(bar), ["Cache-Control", "no-cache"]]);';
+        assert.deepEqual(detectHandRolledBoilerplate(runtimeCallAfterAs, 'src/sse.ts'), []);
+
+        // JS comparison `<` / `>` in flat array must split normally (not merge elements)
+        const jsCompareInFlat = 'res.writeHead(200, ["X-Check", a < b, "Content-Type", c > d ? "text/plain" : "text/event-stream", "Cache-Control", "no-cache"]);';
+        assert.equal(detectHandRolledBoilerplate(jsCompareInFlat, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+    });
 });
 
 

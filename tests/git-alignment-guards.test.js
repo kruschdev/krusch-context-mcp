@@ -1263,13 +1263,19 @@ test('Zero-LLM Git & Co-Change Alignment Guards (INV-ALIGN-BLAME-01 / STALE-02 /
                             INSERT INTO ide_agent_memory (project, category, content, tags, status)
                             VALUES ('projA', 'invariant', 'Update --require docs/still-qexe.md and run "/usr/local/bin/node" --require ./still-qexe-boot.js app.js', '["when:src/**"]', 'ACTIVE')
                         `).run();
+                        r06Db.prepare(`
+                            INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                            VALUES ('projA', 'invariant', 'Co-change (--when "bin/node" --require "docs/paren-when.md")', '[]', 'ACTIVE')
+                        `).run();
 
                         const r06Rules = extractProjectCoChangeRules({ projectDb: r06Db, targetProject: 'projA' }).rules;
-                        for (const doc of ['docs/tsnode-o.md', 'docs/tsnode-co.md', 'docs/quoted-when-node.md', 'docs/eq-when-node.md', 'docs/still-qexe.md']) {
+                        for (const doc of ['docs/tsnode-o.md', 'docs/tsnode-co.md', 'docs/quoted-when-node.md', 'docs/eq-when-node.md', 'docs/still-qexe.md', 'docs/paren-when.md']) {
                             const rule = r06Rules.find((r) => r.description.includes(doc));
                             assert.ok(rule, `Expected rule for ${doc}`);
                             assert.deepEqual(rule.requireGlobs, [doc], `Unexpected requireGlobs for ${doc}`);
                         }
+                        const parenWhenRule = r06Rules.find((r) => r.description.includes('docs/paren-when.md'));
+                        assert.deepEqual(parenWhenRule.whenGlobs, ['bin/node'], 'Parenthesized --when must keep bin/node operand');
                         assert.equal(r06Rules.some((r) => r.requireGlobs.includes('./boot.cjs')), false);
                         assert.equal(r06Rules.some((r) => r.requireGlobs.includes('./co-boot.cjs')), false);
                         assert.equal(r06Rules.some((r) => r.requireGlobs.includes('./still-qexe-boot.js')), false);

@@ -949,6 +949,61 @@ function findTopLevelColon(maskedEntry) {
     return -1;
 }
 
+function findBalancedTsGenericClose(masked, openIdx) {
+    if (openIdx <= 0 || !/[\w$]/.test(masked[openIdx - 1])) return -1;
+    let aDepth = 1;
+    let pDepth = 0;
+    let bDepth = 0;
+    let cDepth = 0;
+    let prevNonWs = '<';
+    for (let i = openIdx + 1; i < masked.length; i++) {
+        const ch = masked[i];
+        if (/\s/.test(ch)) continue;
+        if (aDepth === 1 && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            if (ch === ';' || ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '%') return -1;
+            if ((ch === '&' && masked[i + 1] === '&') || (ch === '|' && masked[i + 1] === '|')) return -1;
+            if (ch === '?' && masked[i + 1] === '?') return -1;
+            if (ch === '=' && masked[i + 1] === '=') return -1;
+            if (ch === '!' && masked[i + 1] === '=') return -1;
+        }
+        if (ch === '(') pDepth += 1;
+        else if (ch === ')') {
+            if (pDepth === 0) return -1;
+            pDepth -= 1;
+        } else if (ch === '[') bDepth += 1;
+        else if (ch === ']') {
+            if (bDepth === 0) return -1;
+            bDepth -= 1;
+        } else if (ch === '{') cDepth += 1;
+        else if (ch === '}') {
+            if (cDepth === 0) return -1;
+            cDepth -= 1;
+        } else if (ch === '<') {
+            aDepth += 1;
+        } else if (ch === '>') {
+            if (prevNonWs === '=') {
+                // Skip arrow token `=>` inside generic parameter list
+            } else {
+                aDepth -= 1;
+                if (aDepth === 0) {
+                    if (i === openIdx + 1) return -1; // Reject empty `<>`
+                    if (pDepth !== 0 || bDepth !== 0 || cDepth !== 0) return -1;
+                    let nextIdx = i + 1;
+                    while (nextIdx < masked.length && /\s/.test(masked[nextIdx])) nextIdx += 1;
+                    if (nextIdx >= masked.length) return i;
+                    const nextCh = masked[nextIdx];
+                    if (',)]}>([|&?:;`'.includes(nextCh)) return i;
+                    const tail = masked.slice(nextIdx);
+                    if (tail.startsWith('=>') || /^(?:as|satisfies)\b/.test(tail)) return i;
+                    return -1;
+                }
+            }
+        }
+        prevNonWs = ch;
+    }
+    return -1;
+}
+
 function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList) {
     const args = [];
     let start = 0;
@@ -963,6 +1018,13 @@ function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList) {
         else if (ch === ']' && bDepth > 0) bDepth -= 1;
         else if (ch === '{') cDepth += 1;
         else if (ch === '}' && cDepth > 0) cDepth -= 1;
+        else if (ch === '<' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            const closeGeneric = findBalancedTsGenericClose(maskedArgList, i);
+            if (closeGeneric > i) {
+                i = closeGeneric;
+                continue;
+            }
+        }
         else if (ch === ',' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
             args.push({
                 masked: maskedArgList.slice(start, i),
@@ -990,6 +1052,8 @@ function recordHeaderPairEntry(out, rawKey, valClean, absStart, absEnd) {
         out.push({ kind: 'cache', startOffset: absStart, endOffset: absEnd });
     }
 }
+
+const TS_TYPE_PREFIX_KEYWORDS = new Set(['readonly', 'keyof', 'typeof', 'infer', 'unique', 'new', 'abstract']);
 
 function isBalancedTsTypeSuffix(trailingMasked) {
     const s = String(trailingMasked || '').trim();
@@ -1043,6 +1107,13 @@ function isBalancedTsTypeSuffix(trailingMasked) {
                 const word = s.slice(i, end);
                 if ((word === 'as' || word === 'satisfies') && prevNonWs !== '.') {
                     if (awaitingTypeAfterKw) return false;
+                    awaitingTypeAfterKw = true;
+                    i = end;
+                    prevNonWs = word[word.length - 1];
+                    prevWasIdent = false;
+                    continue;
+                }
+                if (TS_TYPE_PREFIX_KEYWORDS.has(word) && prevNonWs !== '.') {
                     awaitingTypeAfterKw = true;
                     i = end;
                     prevNonWs = word[word.length - 1];
@@ -1155,16 +1226,22 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
             for (const pair of parsedNestedPairs) {
                 recordHeaderPairEntry(out, pair.keyClean, pair.valClean, pair.absStart, pair.absEnd);
             }
-        } else if (nonSpreadItems.length >= 2) {
+        } else if (nonEmptyItems.length >= 2) {
             // Node `res.writeHead(status, [key1, val1, key2, val2, ...])` flat header array
-            for (let idx = 0; idx + 1 < nonSpreadItems.length; idx += 2) {
-                const keyItem = nonSpreadItems[idx];
-                const valItem = nonSpreadItems[idx + 1];
+            for (let idx = 0; idx < nonEmptyItems.length; ) {
+                const keyItem = nonEmptyItems[idx];
+                if (keyItem.masked.trimStart().startsWith('...')) {
+                    idx += 1; // Leading / key-position spread represents even-length [k, v] pairs
+                    continue;
+                }
+                if (idx + 1 >= nonEmptyItems.length) break;
+                const valItem = nonEmptyItems[idx + 1]; // Value-position spread consumes 1 slot cleanly
                 const keyLead = keyItem.clean.length - keyItem.clean.trimStart().length;
                 const valTrimEnd = valItem.clean.trimEnd().length;
                 const absStart = bodyAbsOffset + keyItem.offset + keyLead;
                 const absEnd = Math.max(absStart, bodyAbsOffset + valItem.offset + valTrimEnd - 1);
                 recordHeaderPairEntry(out, keyItem.clean, valItem.clean, absStart, absEnd);
+                idx += 2;
             }
         }
     }

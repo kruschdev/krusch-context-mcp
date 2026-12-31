@@ -1190,8 +1190,9 @@ function isPrecededByJsRuntimeInvocation(src, matchIndex) {
     for (let i = 0; i < tokens.length; i++) {
         const tok = tokens[i];
         if (!activeRuntime) {
-            if (!tok.startedQuoted && /^--(?:when|requires?)$/i.test(tok.value)) {
-                i += 1; // Consume recognized co-change flag operand (e.g. `--when "bin/node"`)
+            const ungrouped = tok.value.replace(/^\(+/, '');
+            if (!tok.startedQuoted && /^--(?:when|requires?)$/i.test(ungrouped)) {
+                i += 1; // Consume recognized co-change flag operand (e.g. `--when "bin/node"` or `(--when "bin/node"`)
                 continue;
             }
             activeRuntime = getJsRuntimeName(tok);
