@@ -2183,7 +2183,7 @@ export async function getHealthStats({ project } = {}) {
     }
     const staleCodeScan = db
         ? scanSupersededStaleCode({ targetProject, projectDb: db })
-        : { findings: [], totalStaleLines: 0, budgetExceeded: false };
+        : { findings: [], totalStaleLines: 0, budgetExceeded: false, scanIncomplete: false, scanErrorCount: 0 };
 
     let worktreeLabel;
     if (worktree.isDirty === true) {
@@ -2213,14 +2213,20 @@ export async function getHealthStats({ project } = {}) {
         }
         output += `* **Superseded Lineage**: ${supersededCount}\n`;
         if (staleCodeScan.findings.length > 0) {
-            const budgetSuffix = staleCodeScan.budgetExceeded ? ' (partial scan — time budget exceeded)' : '';
+            const partialReasons = [];
+            if (staleCodeScan.budgetExceeded) partialReasons.push('time budget exceeded');
+            if (staleCodeScan.scanIncomplete) partialReasons.push(`${staleCodeScan.scanErrorCount || 0} scan error(s)`);
+            const budgetSuffix = partialReasons.length > 0 ? ` (partial scan - ${partialReasons.join(', ')})` : '';
             output += `* **Superseded Stale-Code Scan (INV-ALIGN-STALE-02)**: ⚠️ ${staleCodeScan.findings.length} superseded commit(s) still own ${staleCodeScan.totalStaleLines} line(s) on HEAD${budgetSuffix}:\n`;
             for (const sf of staleCodeScan.findings.slice(0, 5)) {
                 const locList = sf.files.map((f) => f.citation).join(', ');
                 output += `  - ~~#${sf.supersededId}~~ (\`${sf.commit}\`) -> **#${sf.replacedById}**: ${locList}\n`;
             }
-        } else if (staleCodeScan.budgetExceeded) {
-            output += `* **Superseded Stale-Code Scan (INV-ALIGN-STALE-02)**: ⚠️ Incomplete (time budget exceeded; 0 findings observed before deadline).\n`;
+        } else if (staleCodeScan.budgetExceeded || staleCodeScan.scanIncomplete) {
+            const incompleteReasons = [];
+            if (staleCodeScan.budgetExceeded) incompleteReasons.push('time budget exceeded');
+            if (staleCodeScan.scanIncomplete) incompleteReasons.push(`${staleCodeScan.scanErrorCount || 0} scan error(s)`);
+            output += `* **Superseded Stale-Code Scan (INV-ALIGN-STALE-02)**: ⚠️ Incomplete (${incompleteReasons.join(', ')}; 0 findings observed).\n`;
         } else if (supersededCount > 0) {
             output += `* **Superseded Stale-Code Scan (INV-ALIGN-STALE-02)**: ✅ 0 surviving lines blamed to superseded commits.\n`;
         }
@@ -2252,6 +2258,8 @@ export async function getHealthStats({ project } = {}) {
             staleCodeFindings: staleCodeScan.findings.length,
             staleCodeLines: staleCodeScan.totalStaleLines,
             staleCodeBudgetExceeded: Boolean(staleCodeScan.budgetExceeded),
+            staleCodeScanIncomplete: Boolean(staleCodeScan.scanIncomplete),
+            staleCodeScanErrorCount: Number(staleCodeScan.scanErrorCount || 0),
             invalidatedCount,
             nuggetCount,
             rollupCount,
