@@ -2297,6 +2297,106 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         assert.equal(detectHandRolledBoilerplate(blankLines16k, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE', 'R24 16k blank lines FN');
         assert.ok(Date.now() - blankStart < 200, 'R24 16k blank lines exceeded 200ms');
     });
+
+    await t.test('32. R25-L1 regressions: BOM/CR regexes, string-indexed & numeric TS assertions, non-null args, call/index ASI, Unicode/bang postfix, JSX bare-tag closing, and O(N) lookahead', () => {
+        const makeDiff = (snippet, file = 'src/sse.ts') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        // 1. Astra P1-1: BOM-prefixed imports and declarations + P1-8: 16k CR backtracking
+        assert.equal(detectHandRolledBoilerplate('\uFEFFimport { Pool } from "pg"; new Pool();', 'src/db.js')[0]?.id, 'INV-LEGO-DB');
+        assert.equal(detectHandRolledBoilerplate('\uFEFFimport { DatabaseSync as DB } from "node:sqlite"; new DB(":memory:");', 'src/db.js')[0]?.id, 'INV-LEGO-DB');
+        assert.equal(detectHandRolledBoilerplate('\uFEFFimport Database from "better-sqlite3"; new Database(":memory:");', 'src/db.js')[0]?.id, 'INV-LEGO-DB');
+        assert.equal(detectHandRolledBoilerplate('\uFEFFconst headers = { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" };', 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+        assert.deepEqual(detectHandRolledBoilerplate('\uFEFFimport { sseResponse } from "@krusch/toolkit/streaming";\nres.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });', 'src/sse.js'), []);
+        assert.deepEqual(detectHandRolledBoilerplate('\uFEFFfrom krusch_toolkit.fastapi_app import sse_event_response\nheaders["Content-Type"] = "text/event-stream"\nheaders["Cache-Control"] = "no-cache"', 'src/sse.py'), []);
+
+        const cr16k = `headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = x +${'\r'.repeat(16000)}\n"text/event-stream";`;
+        const crStart = Date.now();
+        assert.equal(detectHandRolledBoilerplate(cr16k, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE', 'R25 16k CR FN');
+        assert.ok(Date.now() - crStart < 200, 'R25 16k CR exceeded 200ms');
+
+        // 2. Carbon P1-1 & P2-4: string/template indexed-access & nested template literal types
+        const strIndexedAndTpl = [
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = getMime() as "a"["length"] | Box<string>\nheaders["Accept"] = "text/event-stream";',
+            "headers[\"Cache-Control\"] = \"no-cache\";\nheaders[\"Content-Type\"] = getMime() as 'a'['length'] | Box<string>\nheaders[\"Accept\"] = \"text/event-stream\";",
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = getMime() as `a`["length"] | Box<string>\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = getMime() as "a"["length"] | void\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = getMime() as `${"a" | `b`}` | Box<string>\nheaders["Accept"] = "text/event-stream";'
+        ];
+        for (const snippet of strIndexedAndTpl) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R25 str-idx FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet)), [], `diff R25 str-idx FP: ${snippet}`);
+        }
+
+        // 3. Carbon P1-2 & Astra P1-5: decimal-dot, exponent, and leading-dot numeric TS type assertions
+        const numAssertions = [
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = 12. as Box<string>\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = 1. as number | Box<string>\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = 12. satisfies number | Box<number>\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = 12. as\n  void\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = 12. as string | void\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = x as 1e-5 | Box<string>\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = x as 1E+5 | Box<string>\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = x as .5 | Box<string>\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = x as -.5 | Box<string>\nheaders["Accept"] = "text/event-stream";'
+        ];
+        for (const snippet of numAssertions) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R25 num-assert FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet)), [], `diff R25 num-assert FP: ${snippet}`);
+        }
+
+        // 4. Astra P1-2: non-null generic calls with ordinary args (plus flat-array safety)
+        assert.equal(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = read!<Config, Policy>(cfg) ?? "text/event-stream";', 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+        assert.equal(detectHandRolledBoilerplate('res.setHeader("Cache-Control", "no-cache");\nres.setHeader("Content-Type", read!<Config, Policy>(cfg) ?? "text/event-stream");', 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+        assert.deepEqual(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = read!<"text/event-stream", Policy>(cfg) ?? "text/plain";', 'src/sse.ts'), []);
+        assert.deepEqual(detectHandRolledBoilerplate('res.setHeader("Cache-Control", "no-cache");\nres.setHeader("Content-Type", read!<"text/event-stream", Policy>(cfg) ?? "text/plain");', 'src/sse.ts'), []);
+        assert.equal(detectHandRolledBoilerplate('res.writeHead(200, ["X", a! < b, "Cache-Control", "no-cache", "Content-Type", "text/event-stream", c > (0)]);', 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        // 5. Astra P1-3: call/index/template continuation suppressed after TS assertion or postfix update
+        for (const snippet of [
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = "text/plain" as string\n["text/event-stream"].forEach(log);',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = count++\n["text/event-stream"].forEach(log);',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = getMime() as Box<string>\n("text/event-stream");'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R25 asi FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet)), [], `diff R25 asi FP: ${snippet}`);
+        }
+        assert.equal(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = ok ? types\n  [0] : "text/event-stream";', 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+
+        // 6. Astra P1-4: non-null and Unicode postfix updates
+        assert.deepEqual(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = n!++\nheaders["Accept"] = "text/event-stream";', 'src/sse.ts'), []);
+        assert.deepEqual(detectHandRolledBoilerplate('let π = 0;\nheaders["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = π++\nheaders["Accept"] = "text/event-stream";', 'src/sse.js'), []);
+
+        // 7. Astra P1-6 & Carbon P2-2/P2-5: bare JSX tag closing, raw comparisons, >64ch JSX tags & await spacing
+        for (const ext of ['src/sse.jsx', 'src/sse.tsx']) {
+            assert.equal(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = count\n<limit> 0 ? "text/event-stream" : "text/plain";', ext)[0]?.id, 'INV-LEGO-SSE', `${ext} bare <limit> FN`);
+            assert.equal(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = size\n<max>>1 ? "text/event-stream" : "text/plain";', ext)[0]?.id, 'INV-LEGO-SSE', `${ext} bare <max>>1 FN`);
+        }
+        assert.equal(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = a\n<b in obj ? "text/event-stream" : "text/plain";', '')[0]?.id, 'INV-LEGO-SSE');
+        assert.equal(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = a\n</foo/.test(x) ? "text/event-stream" : "text/plain";', '')[0]?.id, 'INV-LEGO-SSE');
+        assert.deepEqual(detectHandRolledBoilerplate(`headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = "text/plain"\n<${'A'.repeat(70)} mode="text/event-stream" />`, 'src/sse.tsx'), []);
+        assert.equal(detectHandRolledBoilerplate(`headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = await\nimport${' '.repeat(65)}("./m").then(() => "text/event-stream");`, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+        assert.deepEqual(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = await\nlet{mime} = { mime: "text/event-stream" };', 'src/sse.js'), []);
+        assert.deepEqual(detectHandRolledBoilerplate(`headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = await\nlet${' '.repeat(65)}x = "text/event-stream";`, 'src/sse.js'), []);
+
+        // 8. Astra P1-7, P2-6, P2-7: quadratic guards
+        const t1 = Date.now();
+        detectHandRolledBoilerplate(`headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = x${'\n< x'.repeat(4000)} ? "text/event-stream" : "text/plain";`, 'src/sse.ts');
+        detectHandRolledBoilerplate(`headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = x${'\n< x'.repeat(4000)} > 0 ? "text/event-stream" : "text/plain";`, 'src/sse.ts');
+        detectHandRolledBoilerplate(`headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = ${' '.repeat(8000)}typeof${'!\n'.repeat(8000)}x;`, 'src/sse.js');
+        detectHandRolledBoilerplate(`const headers: Record<string, string>${'\n'.repeat(16000)}= { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" };`, 'src/sse.ts');
+        assert.ok(Date.now() - t1 < 400, `R25 quadratic guard exceeded 400ms (${Date.now() - t1}ms)`);
+
+        // 9. Astra P2-1, P2-2, P2-5
+        assert.equal(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = this!<Config, string>() ?? "text/event-stream";', 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+        assert.equal(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = read<string, string>`x` ?? "text/event-stream";', 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+        assert.deepEqual(detectHandRolledBoilerplate('headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = a! / /b/\nheaders["Accept"] = "text/event-stream";', 'src/sse.ts'), []);
+    });
 });
 
 
