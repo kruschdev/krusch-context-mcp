@@ -3932,6 +3932,60 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.js')[0]?.id, 'INV-LEGO-DB', `R41 non-LF import FN: ${JSON.stringify(snippet)}`);
         }
     });
+
+    await t.test('49. R42-L1 regressions: spaced fragment assignment boundary and headless outer JSX hunks', () => {
+        const makeDiff = (snippet, file = 'src/a.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        // 1. Astra R42 P1-1: spaced fragment assignment boundary
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=() => {return "text/plain"}\n< >1) text/event-stream</ >;',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=() => {return "text/plain"}\n</ >\n// "text/event-stream"'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.jsx'), [], `.jsx R42 spaced frag boundary FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R42 spaced frag boundary FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R42 spaced frag boundary FP: ${snippet}`);
+        }
+
+        // 2. Astra R42 P1-2: headless outer JSX hunks
+        for (const file of ['src/a.tsx', 'src/a.jsx']) {
+            for (const body of [
+                'Example <Box>res.setHeader("Content-Type","text/event-stream")</Box>\n</div>;',
+                'Example <Box>(note) res.setHeader("Content-Type","text/event-stream")</Box>\n</div>;',
+                'Example <Box>res.setHeader("Content-Type","text/event-stream")</Box>\n</Box>;'
+            ]) {
+                const diff = [
+                    `--- a/${file}`,
+                    `+++ b/${file}`,
+                    '@@ -10,2 +10,3 @@',
+                    '+{res.setHeader("Cache-Control","no-cache")}',
+                    ...body.split('\n').map((l) => ` ${l}`)
+                ].join('\n');
+                assert.deepEqual(detectHandRolledBoilerplate(diff), [], `diff R42 headless JSX FP (${file}): ${body}`);
+            }
+        }
+
+        // Executable controls inside headless JSX hunks must stay INV-LEGO-SSE
+        for (const diffBody of [
+            '+{res.setHeader("Cache-Control","no-cache")}\n Example <Box>ok</Box>\n {get<Box>() && res.setHeader("Content-Type","text/event-stream")}\n </div>;',
+            '+headers["Cache-Control"]="no-cache";\n const a = get<Box>() && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;',
+            '+headers["Cache-Control"]="no-cache";\n const a = get <Box>() && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;',
+            '+headers["Cache-Control"]="no-cache";\n type Id = <T>(x:T) => T;\n res.setHeader("Content-Type","text/event-stream");\n </T>\n </div>;'
+        ]) {
+            const diff = [
+                '--- a/src/a.tsx',
+                '+++ b/src/a.tsx',
+                '@@ -10,4 +10,4 @@',
+                diffBody
+            ].join('\n');
+            assert.equal(detectHandRolledBoilerplate(diff)[0]?.id, 'INV-LEGO-SSE', `diff R42 headless exec control FN: ${diffBody}`);
+        }
+    });
 });
 
 
