@@ -832,6 +832,78 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         assert.equal(delSignalFindings.length, 1);
         assert.equal(delSignalFindings[0].id, 'INV-LEGO-REACT-FETCH');
     });
+
+    await t.test('11. R04-L1 regressions: unclosed nested fetch(), block-opening & TS object type SSE headers, and Node flat header arrays', () => {
+        // Carbon #2: Unclosed fetch( ending with a nested `)` must be classified as incomplete, not absent
+        const unclosedNestedFetchDiff = [
+            'diff --git a/src/Panel.jsx b/src/Panel.jsx',
+            '--- a/src/Panel.jsx',
+            '+++ b/src/Panel.jsx',
+            '@@ -1,2 +1,2 @@',
+            ' useEffect(() => {',
+            '+  fetch(buildUrl("/v2")'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(unclosedNestedFetchDiff), []);
+
+        // Complete nested call without signal still triggers INV-LEGO-REACT-FETCH
+        const completeNestedFetch = 'useEffect(() => { fetch(buildUrl("/v2")); }, []);';
+        assert.equal(detectHandRolledBoilerplate(completeNestedFetch, 'src/Panel.jsx')[0]?.id, 'INV-LEGO-REACT-FETCH');
+
+        // Astra #5 / Carbon #5: Block-opening statement boundary `{ const headers = ... }`
+        const blockOpenHeaders = 'if (ok) { const headers = {"Content-Type":"text/event-stream","Cache-Control":"no-cache"}; res.writeHead(200, headers); }';
+        assert.equal(detectHandRolledBoilerplate(blockOpenHeaders, 'src/stream.js')[0]?.id, 'INV-LEGO-SSE');
+
+        // Astra #5 / Carbon #5: Inline TS object type annotation containing semicolons
+        const inlineTsObjHeaders = [
+            'const headers: { "Content-Type": string; "Cache-Control": string } = { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" };',
+            'res.writeHead(200, headers);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(inlineTsObjHeaders, 'src/stream.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        // Multiline TS object type annotation with nested `{...}` and `<...>`
+        const multilineTsObjHeaders = [
+            'const headers:',
+            '  Readonly<{',
+            '    "Content-Type": string;',
+            '    "Cache-Control": string;',
+            '  }> = {',
+            '    "Content-Type": "text/event-stream",',
+            '    "Cache-Control": "no-cache"',
+            '  };',
+            'res.writeHead(200, headers);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(multilineTsObjHeaders, 'src/stream.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        // Negative: non-SSE declaration followed by unrelated plain text object must not fire
+        const nonSseDecl = 'let headers: string;\nheaders = { "Content-Type": "text/plain" };';
+        assert.deepEqual(detectHandRolledBoilerplate(nonSseDecl, 'src/plain.ts'), []);
+
+        // Astra #6: Node flat header array passed to writeHead
+        const flatHeaders = 'res.writeHead(200, ["Content-Type","text/event-stream","Cache-Control","no-cache"]);';
+        assert.equal(detectHandRolledBoilerplate(flatHeaders, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+
+        // Trailing comma in flat header array
+        const flatHeadersTrailingComma = 'res.writeHead(200, ["Content-Type","text/event-stream","Cache-Control","no-cache",]);';
+        assert.equal(detectHandRolledBoilerplate(flatHeadersTrailingComma, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+
+        // Misaligned flat array must not falsely trigger
+        const misalignedFlat = 'res.writeHead(200, ["x","Content-Type","text/event-stream","Cache-Control"]);';
+        assert.deepEqual(detectHandRolledBoilerplate(misalignedFlat, 'src/sse.js'), []);
+
+        // Adding an unrelated pair to an existing SSE flat array must not trigger
+        const unrelatedFlatDiff = [
+            'diff --git a/src/sse.js b/src/sse.js',
+            '--- a/src/sse.js',
+            '+++ b/src/sse.js',
+            '@@ -1,5 +1,7 @@',
+            ' res.writeHead(200, [',
+            '   "Content-Type", "text/event-stream",',
+            '   "Cache-Control", "no-cache",',
+            '+  "X-Request-Id", "123",',
+            ' ]);'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(unrelatedFlatDiff), []);
+    });
 });
 
 

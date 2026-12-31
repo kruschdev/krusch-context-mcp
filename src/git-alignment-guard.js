@@ -1008,29 +1008,175 @@ function parseCoChangeMemoryRow(row) {
 
 const JS_RUNTIME_NAMES = new Set(['node', 'nodejs', 'tsx', 'ts-node', 'bun', 'deno', 'mocha']);
 
-function isPrecededByJsRuntimeInvocation(src, matchIndex) {
-    const before = src.slice(0, matchIndex);
-    const segMatch = /(?:^|[\r\n;&|`])([^;\r\n&|`]*)$/.exec(before);
-    const segment = segMatch ? segMatch[1] : before;
-    const tokens = segment.trim().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) return false;
-    for (let i = tokens.length - 1; i >= 0; i--) {
-        const tok = tokens[i].replace(/^["'`(]+|["'`)]+$/g, '');
-        if (!tok) continue;
-        const base = tok.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
-        if (JS_RUNTIME_NAMES.has(base)) {
-            return true;
+const JS_RUNTIME_VALUE_FLAGS = new Set([
+    // Node.js / common preload & runtime options taking 1 separate argument when no `=` is used
+    '-r', '--require', '--import', '--loader', '--experimental-loader',
+    '-c', '-C', '--conditions', '--env-file', '--env-file-if-exists',
+    '--input-type', '--title', '--redirect-warnings', '--diagnostic-dir',
+    '--report-dir', '--report-directory', '--report-filename', '--report-signal',
+    '--heapsnapshot-signal', '--openssl-config', '--tls-cipher-list', '--tls-keylog',
+    '--max-http-header-size', '--dns-result-order', '--secure-heap', '--secure-heap-min',
+    '--test-name-pattern', '--test-reporter', '--test-reporter-destination',
+    '--test-shard', '--test-concurrency', '--test-timeout', '--watch-path',
+    '--v8-pool-size', '--icu-data-dir', '--disable-proto', '--snapshot-blob',
+    '--cpu-prof-dir', '--cpu-prof-name', '--cpu-prof-interval',
+    '--heap-prof-dir', '--heap-prof-name', '--heap-prof-interval',
+    '--trace-event-categories', '--trace-event-file-pattern',
+    '--experimental-default-type', '--experimental-specifier-resolution',
+    '--experimental-policy', '--policy-integrity', '--inspect-port',
+    '-e', '--eval', '-p', '--print',
+    // tsx / ts-node / bun / deno / mocha options taking 1 separate argument
+    '-P', '--project', '--compiler', '--transpiler', '--tsconfig',
+    '--preload', '--config', '--spec', '-g', '--grep', '-f', '--fgrep',
+    '-t', '--timeout', '-s', '--slow', '-R', '--reporter', '-O', '--reporter-option',
+    '-u', '--ui', '--extension', '--ignore', '--exclude', '--file',
+    '-j', '--jobs', '--retries', '--package', '--dir', '--env', '--cwd'
+]);
+
+function tokenizeShellCommandSegment(input) {
+    let slice = String(input || '');
+    for (let attempt = 0; attempt < 8; attempt++) {
+        let tokens = [];
+        let cur = null;
+        let curQuoted = false;
+        let quote = null;
+        let lastQuotePos = -1;
+
+        const flush = () => {
+            if (cur !== null) {
+                tokens.push({ value: cur, quoted: curQuoted });
+                cur = null;
+                curQuoted = false;
+            }
+        };
+
+        const len = slice.length;
+        for (let i = 0; i < len; i++) {
+            const ch = slice[i];
+            if (quote === null) {
+                if (ch === '\\' && i + 1 < len) {
+                    if (slice[i + 1] === '\n') {
+                        i += 1;
+                        continue;
+                    }
+                    if (slice[i + 1] === '\r' && i + 2 < len && slice[i + 2] === '\n') {
+                        i += 2;
+                        continue;
+                    }
+                    if (cur === null) cur = '';
+                    cur += slice[i + 1];
+                    i += 1;
+                    continue;
+                }
+                if (ch === '\n' || ch === '\r' || ch === ';') {
+                    flush();
+                    tokens = [];
+                    if (ch === '\r' && i + 1 < len && slice[i + 1] === '\n') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if (ch === '&') {
+                    flush();
+                    tokens = [];
+                    if (i + 1 < len && slice[i + 1] === '&') i += 1;
+                    continue;
+                }
+                if (ch === '|') {
+                    flush();
+                    tokens = [];
+                    if (i + 1 < len && slice[i + 1] === '|') i += 1;
+                    continue;
+                }
+                if (/\s/.test(ch)) {
+                    flush();
+                    continue;
+                }
+                if (ch === '"' || ch === "'" || ch === '`') {
+                    if (cur === null) cur = '';
+                    curQuoted = true;
+                    quote = ch;
+                    lastQuotePos = i;
+                    continue;
+                }
+                if (cur === null) cur = '';
+                cur += ch;
+            } else {
+                if (ch === '\\' && quote !== "'" && i + 1 < len) {
+                    if (slice[i + 1] === '\n') {
+                        i += 1;
+                        continue;
+                    }
+                    if (slice[i + 1] === '\r' && i + 2 < len && slice[i + 2] === '\n') {
+                        i += 2;
+                        continue;
+                    }
+                    cur += slice[i + 1];
+                    i += 1;
+                    continue;
+                }
+                if (ch === quote) {
+                    quote = null;
+                    continue;
+                }
+                cur += ch;
+            }
         }
-        if (tok.startsWith('-')) {
+
+        if (quote !== null && lastQuotePos >= 0) {
+            // Unclosed opening quote (e.g., markdown inline code `node --require ...` or `sh -c "node --require ..."`)
+            slice = slice.slice(lastQuotePos + 1);
             continue;
         }
-        const prevTok = i > 0 ? tokens[i - 1].replace(/^["'`(]+|["'`)]+$/g, '') : '';
-        if (prevTok.startsWith('-')) {
-            continue;
-        }
-        return false;
+        flush();
+        return tokens;
     }
-    return false;
+    return [];
+}
+
+function isJsRuntimeToken(tok) {
+    if (!tok || tok.quoted) return false;
+    const clean = tok.value.replace(/^\(+/, '').replace(/\)+$/, '');
+    if (!clean) return false;
+    const base = clean.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+    return JS_RUNTIME_NAMES.has(base);
+}
+
+function isPrecededByJsRuntimeInvocation(src, matchIndex) {
+    const tokens = tokenizeShellCommandSegment(src.slice(0, matchIndex));
+    if (tokens.length === 0) return false;
+    let inRuntime = false;
+    for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (!inRuntime) {
+            if (isJsRuntimeToken(tok)) {
+                inRuntime = true;
+            }
+            continue;
+        }
+        if (tok.quoted) {
+            // Quoted positional operand stops runtime option parsing
+            inRuntime = false;
+            continue;
+        }
+        if (tok.value === '--') {
+            inRuntime = false;
+            continue;
+        }
+        if (tok.value.startsWith('-')) {
+            if (tok.value.includes('=')) {
+                continue;
+            }
+            if (JS_RUNTIME_VALUE_FLAGS.has(tok.value) || JS_RUNTIME_VALUE_FLAGS.has(tok.value.toLowerCase())) {
+                // Consume the option's argument token
+                i += 1;
+            }
+            continue;
+        }
+        // Unquoted non-flag positional token is the script operand; runtime options have ended
+        inRuntime = false;
+    }
+    return inRuntime;
 }
 
 function extractCliCoChangeFlags(text) {
@@ -1868,7 +2014,7 @@ function resolveTerminalReplacement(rowId, byIdMap) {
  * the exact same file hash or verbatim `quoted_sentence` as the superseded memory
  * (e.g., milestone rollups `#1072 -> #1073` where the code span remains authoritative).
  */
-function resolveCanonicalGitRelPath(rawPath, gitCtx) {
+function resolveCanonicalGitRelPath(rawPath, gitCtx, headOpts = null) {
     if (!rawPath || typeof rawPath !== 'string') return null;
     const unquoted = unquoteGitPath(rawPath);
     if (!unquoted || unquoted === '/dev/null' || /[\x00-\x1f\x7f]/.test(unquoted)) return null;
@@ -1896,34 +2042,51 @@ function resolveCanonicalGitRelPath(rawPath, gitCtx) {
                 // ignore fs errors and continue fallback
             }
         }
+        if (headOpts?.runGit) {
+            const remainingMs = Number.isFinite(headOpts.deadline)
+                ? headOpts.deadline - Date.now()
+                : DEFAULT_STALE_BUDGET_MS;
+            const headSafe = resolveSafeHeadRepoFile(unquoted, gitCtx, {
+                runGit: headOpts.runGit,
+                remainingMs
+            });
+            if (headSafe?.budgetExceeded || (Number.isFinite(headOpts.deadline) && Date.now() >= headOpts.deadline && !headSafe)) {
+                headOpts.budgetExceeded = true;
+                return null;
+            }
+            if (headSafe?.gitError) {
+                headOpts.gitError = true;
+                return null;
+            }
+            if (headSafe?.gitRelPath) {
+                return normalizeRepoRelativePath(headSafe.gitRelPath);
+            }
+        }
         return norm;
     }
     return normalizeRepoOrAbsPath(unquoted, gitCtx);
 }
 
-function isCodeReRatifiedByReplacement(oldProv, replProv, gitCtx = null) {
+function isCodeReRatifiedByReplacement(oldProv, replProv, gitCtx = null, headOpts = null) {
     if (!oldProv?.file || !replProv?.file) return false;
+    const hasMatchingAnchor = Boolean(
+        (oldProv.anchor_hash && replProv.anchor_hash && oldProv.anchor_hash === replProv.anchor_hash) ||
+        (oldProv.quoted_sentence &&
+            replProv.quoted_sentence &&
+            String(oldProv.quoted_sentence).trim() === String(replProv.quoted_sentence).trim())
+    );
+    if (!hasMatchingAnchor) return false;
+
     const oldIsAbs = path.isAbsolute(unquoteGitPath(oldProv.file));
     const replIsAbs = path.isAbsolute(unquoteGitPath(replProv.file));
-    const oldFile = resolveCanonicalGitRelPath(oldProv.file, gitCtx);
-    const replFile = resolveCanonicalGitRelPath(replProv.file, gitCtx);
+    const oldFile = resolveCanonicalGitRelPath(oldProv.file, gitCtx, headOpts);
+    if (headOpts?.budgetExceeded || headOpts?.gitError) return false;
+    const replFile = resolveCanonicalGitRelPath(replProv.file, gitCtx, headOpts);
+    if (headOpts?.budgetExceeded || headOpts?.gitError) return false;
     if (!oldFile || !replFile) return false;
-    const sameFile = (gitCtx?.gitRoot || oldIsAbs || replIsAbs)
+    return (gitCtx?.gitRoot || oldIsAbs || replIsAbs)
         ? oldFile === replFile
         : (oldFile === replFile || oldFile.endsWith('/' + replFile) || replFile.endsWith('/' + oldFile));
-    if (!sameFile) return false;
-
-    if (oldProv.anchor_hash && replProv.anchor_hash && oldProv.anchor_hash === replProv.anchor_hash) {
-        return true;
-    }
-    if (
-        oldProv.quoted_sentence &&
-        replProv.quoted_sentence &&
-        String(oldProv.quoted_sentence).trim() === String(replProv.quoted_sentence).trim()
-    ) {
-        return true;
-    }
-    return false;
 }
 
 /**
@@ -2021,7 +2184,17 @@ export function scanSupersededStaleCode({
             }
         }
 
-        if (isCodeReRatifiedByReplacement(prov, replProv, gitCtx)) continue;
+        const reRatifyStatus = { runGit, deadline, budgetExceeded: false, gitError: false };
+        const reRatified = isCodeReRatifiedByReplacement(prov, replProv, gitCtx, reRatifyStatus);
+        if (reRatifyStatus.budgetExceeded) {
+            budgetExceeded = true;
+            break;
+        }
+        if (reRatifyStatus.gitError) {
+            scanErrorCount += 1;
+            continue;
+        }
+        if (reRatified) continue;
 
         const replSha = extractCommitShaFromRecord(replProv, replacement.content);
         if (

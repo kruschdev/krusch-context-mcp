@@ -959,6 +959,72 @@ test('R01-L1 regressions: fleet cache isolation, OpenRouter BGE chunk bounds, an
             () => getChunkedCentroidEmbedding('S'.repeat(2500), { mode: 'query' }),
             /Configuration changed during chunked embedding/i
         );
+
+        // 8. R04-L1 Carbon #1: Custom (non-OpenRouter) EMBEDDING_URL inside getChunkedCentroidEmbedding must refuse silent Ollama fallback
+        clearEmbeddingCache();
+        delete process.env.OPENROUTER_API_KEY;
+        process.env.EMBEDDING_URL = 'http://custom-r04.invalid/v1/embeddings';
+        process.env.OLLAMA_URL = 'http://ollama-r04.invalid:11434';
+        process.env.EMBED_MODEL = 'qwen3-embedding';
+        process.env.EMBED_DIMS = '2';
+        ollamaQueue.stats.clear();
+        ollamaQueue.ensureStats?.();
+        const r04Urls = [];
+        let customChunkIdx = 0;
+        globalThis.fetch = async (url) => {
+            r04Urls.push(String(url));
+            customChunkIdx += 1;
+            if (String(url).includes('custom-r04')) {
+                if (customChunkIdx === 2) {
+                    return { ok: false, status: 503, text: async () => 'custom chunk 2 down' };
+                }
+                return { ok: true, json: async () => ({ data: [{ embedding: [1, 0] }] }) };
+            }
+            return { ok: true, json: async () => ({ embeddings: [[0, 1]] }) };
+        };
+        const noBlend = await getChunkedCentroidEmbedding('B'.repeat(2500));
+        assert.strictEqual(noBlend, null, 'Custom provider failure during centroid must return null instead of blending Ollama vectors');
+        assert.ok(r04Urls.every((u) => u.includes('custom-r04')), `Must not fall back to Ollama during custom centroid, saw URLs: ${JSON.stringify(r04Urls)}`);
+
+        // 9. R04-L1 Astra #1: Stride never exceeds chunk capacity; interior markers and surrogate pairs are preserved; oversized input rejects
+        clearEmbeddingCache();
+        delete process.env.OLLAMA_URL;
+        process.env.EMBEDDING_URL = 'http://custom-r04-stride.invalid/v1/embeddings';
+        process.env.EMBED_MODEL = 'qwen/qwen3-embedding-0.6b';
+        process.env.EMBED_DIMS = '2';
+        const stridePayloads = [];
+        globalThis.fetch = async (_url, opts) => {
+            const body = JSON.parse(opts.body);
+            stridePayloads.push(body.input);
+            return { ok: true, json: async () => ({ data: [{ embedding: [0.6, 0.8] }] }) };
+        };
+        const r04LongInstr = 'I'.repeat(1600);
+        const interiorQuery = 'X'.repeat(256) + '#' + 'Y'.repeat(12540) + 'TAIL';
+        const interiorVec = await getChunkedCentroidEmbedding(interiorQuery, { mode: 'query', instruction: r04LongInstr });
+        assert.ok(Array.isArray(interiorVec));
+        assert.ok(stridePayloads.length <= 50);
+        assert.ok(stridePayloads.every((p) => p.length <= 1800), `Expected all payloads <= 1800 chars, got max=${Math.max(...stridePayloads.map((p) => p.length))}`);
+        assert.ok(stridePayloads.some((p) => p.includes('#')), 'Interior # marker must never be dropped between chunks');
+        assert.ok(stridePayloads.some((p) => p.includes('TAIL')), 'TAIL marker must be preserved');
+
+        // Surrogate pair crossing offset 255 at exactly 12,800 UTF-16 code units
+        clearEmbeddingCache();
+        stridePayloads.length = 0;
+        const surrogateChar = '😀';
+        const surrogateQuery = 'X'.repeat(255) + surrogateChar + 'Y'.repeat(12543);
+        assert.strictEqual(surrogateQuery.length, 12800);
+        const surrogateVec = await getChunkedCentroidEmbedding(surrogateQuery, { mode: 'query', instruction: r04LongInstr });
+        assert.ok(Array.isArray(surrogateVec));
+        assert.ok(stridePayloads.length <= 50);
+        assert.ok(stridePayloads.every((p) => p.length <= 1800));
+        assert.ok(stridePayloads.some((p) => p.includes(surrogateChar)), 'Surrogate pair crossing offset 255 must survive intact');
+
+        // Oversized input exceeding 50 contiguous chunks must reject instead of dropping interior characters
+        clearEmbeddingCache();
+        await assert.rejects(
+            () => getChunkedCentroidEmbedding('Z'.repeat(95000), { mode: 'query', instruction: r04LongInstr }),
+            /exceeds contiguous 50-chunk capacity/i
+        );
     } finally {
         ollamaQueue.concurrency = origConcurrency;
         globalThis.fetch = originalFetch;

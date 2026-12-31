@@ -840,8 +840,9 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
                 throw new Error('Could not parse embedding array from custom response');
             } catch (e) {
                 const safeUrl = sanitizeUrlForLog(customUrl);
-                if (targetIsOpenRouter) {
-                    console.error(`[Custom Embed] OpenRouter ${safeUrl} error: ${formatErrorMessage(e)} (returning null; refusing incompatible fallback)`);
+                if (targetIsOpenRouter || expectedSnapshot?.provider === 'custom') {
+                    const label = targetIsOpenRouter ? 'OpenRouter ' : '';
+                    console.error(`[Custom Embed] ${label}${safeUrl} error: ${formatErrorMessage(e)} (returning null; refusing incompatible fallback)`);
                     return null;
                 }
                 console.error(`[Custom Embed] ${safeUrl} error: ${formatErrorMessage(e)} (falling back to local Ollama)`);
@@ -1008,7 +1009,13 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
     const mode = rawResolvedOptions?.mode === 'query' ? 'query' : 'document';
     const model = configSnapshot.model;
     const bounds = _resolveOllamaChunkBounds(model);
-    const minChunkSize = Math.min(MIN_CENTROID_CHUNK_CHARS, bounds.chunkChars);
+    const effectiveMinPrefix = mode === 'query'
+        ? _boundQueryFormatOptions({ ...rawResolvedOptions, mode, model }, 0).prefixLen
+        : 0;
+    const maxUsableChunk = Math.max(1, bounds.chunkChars - effectiveMinPrefix);
+    const defaultMinChunk = Math.min(MIN_CENTROID_CHUNK_CHARS, maxUsableChunk);
+    const requiredChunkForText = Math.min(maxUsableChunk, Math.ceil(text.length / MAX_CHUNKS) + 1);
+    const minChunkSize = Math.min(maxUsableChunk, Math.max(defaultMinChunk, requiredChunkForText));
     const maxPrefixBudget = Math.max(0, Math.min(bounds.chunkChars, bounds.singlePassChars) - minChunkSize);
     const { formatOpts: boundedFormatOpts, prefixLen: queryPrefixLen } = _boundQueryFormatOptions(
         {
@@ -1026,7 +1033,7 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
             : {}),
         [EXPECTED_CONFIG_SNAPSHOT]: configSnapshot
     };
-    const CHUNK_SIZE = Math.max(minChunkSize, bounds.chunkChars - queryPrefixLen);
+    const CHUNK_SIZE = Math.max(1, bounds.chunkChars - queryPrefixLen);
     const OVERLAP = Math.min(bounds.overlapChars, Math.floor(CHUNK_SIZE * 0.25));
     const BATCH_SIZE = Math.max(1, ollamaQueue.concurrency || 2);
 
@@ -1037,36 +1044,47 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
     }
 
     const defaultStep = Math.max(1, CHUNK_SIZE - OVERLAP);
-    const maxCoveredAtDefaultStep = (MAX_CHUNKS - 1) * defaultStep + CHUNK_SIZE;
-    const step = text.length > maxCoveredAtDefaultStep
-        ? Math.max(defaultStep, Math.ceil((text.length - CHUNK_SIZE) / (MAX_CHUNKS - 1)))
-        : defaultStep;
-
     const chunks = [];
     let start = 0;
     let lastCoveredEnd = 0;
     while (start < text.length && chunks.length < MAX_CHUNKS) {
-        const slice = _sliceUtf16Range(text, start, CHUNK_SIZE);
-        if (slice.trim()) {
-            chunks.push(slice);
-            lastCoveredEnd = Math.max(lastCoveredEnd, start + slice.length);
+        const rawSlice = sliceUtf16Safe(text.slice(start, start + CHUNK_SIZE + 1), CHUNK_SIZE, false);
+        const actualEnd = start + rawSlice.length;
+        if (actualEnd <= start) {
+            throw new Error(
+                `[Chunked Centroid Embed] Unable to advance across UTF-16 boundary at offset ${start} with chunk size ${CHUNK_SIZE} for ${model}.`
+            );
         }
-        if (start + CHUNK_SIZE >= text.length) {
-            lastCoveredEnd = Math.max(lastCoveredEnd, text.length);
+        if (rawSlice.trim()) {
+            chunks.push(rawSlice);
+        }
+        lastCoveredEnd = Math.max(lastCoveredEnd, actualEnd);
+        if (actualEnd >= text.length) {
             break;
         }
-        start += step;
-    }
-
-    if (chunks.length > 0 && lastCoveredEnd < text.length) {
-        const tailSlice = sliceUtf16Safe(text, CHUNK_SIZE, true);
-        if (tailSlice.trim()) {
-            if (chunks.length < MAX_CHUNKS) {
-                chunks.push(tailSlice);
-            } else {
-                chunks[MAX_CHUNKS - 1] = tailSlice;
+        const nextChunksLeft = MAX_CHUNKS - chunks.length;
+        if (nextChunksLeft <= 0) {
+            break;
+        }
+        const minNextForFit = text.length - nextChunksLeft * CHUNK_SIZE;
+        let nextStart = Math.min(actualEnd, Math.max(start + defaultStep, minNextForFit));
+        if (nextStart > 0 && nextStart < text.length) {
+            const code = text.charCodeAt(nextStart);
+            const prev = text.charCodeAt(nextStart - 1);
+            if (code >= 0xDC00 && code <= 0xDFFF && prev >= 0xD800 && prev <= 0xDBFF) {
+                nextStart -= 1;
             }
         }
+        if (nextStart <= start) {
+            nextStart = actualEnd;
+        }
+        start = nextStart;
+    }
+
+    if (lastCoveredEnd < text.length && text.slice(lastCoveredEnd).trim()) {
+        throw new Error(
+            `[Chunked Centroid Embed] Input length ${text.length} exceeds contiguous ${MAX_CHUNKS}-chunk capacity for ${model} (chunk size ${CHUNK_SIZE}, covered ${lastCoveredEnd}).`
+        );
     }
 
     if (chunks.length === 0) return null;

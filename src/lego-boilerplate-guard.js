@@ -841,7 +841,7 @@ function rangeOverlapsAddedLines(addedLineSet, startLine, endLine) {
     return false;
 }
 
-function findMatchingDelim(source, openIdx, openCh, closeCh) {
+function findMatchingDelimStrict(source, openIdx, openCh, closeCh) {
     let depth = 1;
     let i = openIdx + 1;
     while (i < source.length && depth > 0) {
@@ -850,7 +850,12 @@ function findMatchingDelim(source, openIdx, openCh, closeCh) {
         else if (ch === closeCh) depth -= 1;
         i += 1;
     }
-    return depth === 0 ? i - 1 : source.length - 1;
+    return depth === 0 ? i - 1 : -1;
+}
+
+function findMatchingDelim(source, openIdx, openCh, closeCh) {
+    const idx = findMatchingDelimStrict(source, openIdx, openCh, closeCh);
+    return idx === -1 ? source.length - 1 : idx;
 }
 
 function hasExecutableModuleImport(maskedSource, cleanSource, specifierPattern) {
@@ -1021,21 +1026,40 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
         const bodyClean = cleanText.slice(trimmedStart + 1, bodyEnd);
         const bodyAbsOffset = baseOffset + trimmedStart + 1;
         const items = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean);
-        for (const item of items) {
+        const nonEmptyItems = items.filter((item) => item.masked.trim() || item.clean.trim());
+        const hasNestedPairs = nonEmptyItems.some((item) => {
             const lead = item.masked.length - item.masked.trimStart().length;
-            const pairOpen = item.masked[lead];
-            if (pairOpen !== '[' && pairOpen !== '(') continue;
-            const pairCloseCh = pairOpen === '[' ? ']' : ')';
-            const pairCloseRel = findMatchingDelim(item.masked, lead, pairOpen, pairCloseCh);
-            const pairEnd = item.masked[pairCloseRel] === pairCloseCh ? pairCloseRel : item.masked.length;
-            const pairArgs = splitTopLevelArgsWithOffsets(
-                item.masked.slice(lead + 1, pairEnd),
-                item.clean.slice(lead + 1, pairEnd)
-            );
-            if (pairArgs.length >= 2) {
-                const absStart = bodyAbsOffset + item.offset + lead;
-                const absEnd = Math.max(absStart, bodyAbsOffset + item.offset + pairEnd);
-                recordHeaderPairEntry(out, pairArgs[0].clean, pairArgs[1].clean, absStart, absEnd);
+            const ch = item.masked[lead];
+            return ch === '[' || ch === '(';
+        });
+        if (hasNestedPairs) {
+            for (const item of nonEmptyItems) {
+                const lead = item.masked.length - item.masked.trimStart().length;
+                const pairOpen = item.masked[lead];
+                if (pairOpen !== '[' && pairOpen !== '(') continue;
+                const pairCloseCh = pairOpen === '[' ? ']' : ')';
+                const pairCloseRel = findMatchingDelim(item.masked, lead, pairOpen, pairCloseCh);
+                const pairEnd = item.masked[pairCloseRel] === pairCloseCh ? pairCloseRel : item.masked.length;
+                const pairArgs = splitTopLevelArgsWithOffsets(
+                    item.masked.slice(lead + 1, pairEnd),
+                    item.clean.slice(lead + 1, pairEnd)
+                );
+                if (pairArgs.length >= 2) {
+                    const absStart = bodyAbsOffset + item.offset + lead;
+                    const absEnd = Math.max(absStart, bodyAbsOffset + item.offset + pairEnd);
+                    recordHeaderPairEntry(out, pairArgs[0].clean, pairArgs[1].clean, absStart, absEnd);
+                }
+            }
+        } else if (nonEmptyItems.length >= 2) {
+            // Node `res.writeHead(status, [key1, val1, key2, val2, ...])` flat header array
+            for (let idx = 0; idx + 1 < nonEmptyItems.length; idx += 2) {
+                const keyItem = nonEmptyItems[idx];
+                const valItem = nonEmptyItems[idx + 1];
+                const keyLead = keyItem.clean.length - keyItem.clean.trimStart().length;
+                const valTrimEnd = valItem.clean.trimEnd().length;
+                const absStart = bodyAbsOffset + keyItem.offset + keyLead;
+                const absEnd = Math.max(absStart, bodyAbsOffset + valItem.offset + valTrimEnd - 1);
+                recordHeaderPairEntry(out, keyItem.clean, valItem.clean, absStart, absEnd);
             }
         }
     }
@@ -1094,18 +1118,84 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
         addSlice('container', m.index, closeIdx, openIdx);
     }
 
-    // 3. Variable assignments (supports TS type annotations like `const streamHeaders: Record<string, string> = { ... }`
-    //    AND arbitrary variable names like `const hdrs = { ... }` when referenced in an executable header sink)
-    const assignRe = /(?:^|[;\n])\s*(?:export\s+)?(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:\s*(?:[^=\n;]|=>)+)?\s*=(?![=>])\s*([\[{])/gm;
-    while ((m = assignRe.exec(maskedSurviving)) !== null) {
+    // 3. Variable assignments (supports block boundaries `{ const hdrs = ... }`, balanced TS type annotations
+    //    including multiline `{...}` / `<...>` / `;`, AND arbitrary variable names referenced in an executable header sink)
+    const assignHeadRe = /(?:^|[;\n{}])\s*(?:export\s+)?(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)/gm;
+    while ((m = assignHeadRe.exec(maskedSurviving)) !== null) {
         const varName = m[1];
         if (varName === 'type' || varName === 'interface' || varName === 'return') continue;
         if (!/headers/i.test(varName) && !sinkReferencedIds.has(varName)) continue;
-        const opener = m[2];
-        const openIdx = m.index + m[0].length - 1;
+
+        let pos = m.index + m[0].length;
+        const srcLen = maskedSurviving.length;
+        while (pos < srcLen && (maskedSurviving[pos] === ' ' || maskedSurviving[pos] === '\t')) pos += 1;
+
+        if (pos < srcLen && maskedSurviving[pos] === ':') {
+            pos += 1;
+            let braceDepth = 0;
+            let angleDepth = 0;
+            let parenDepth = 0;
+            let bracketDepth = 0;
+            let lastSig = ':';
+            while (pos < srcLen) {
+                const ch = maskedSurviving[pos];
+                const next = pos + 1 < srcLen ? maskedSurviving[pos + 1] : '';
+                if (ch === '{') braceDepth += 1;
+                else if (ch === '}' && braceDepth > 0) braceDepth -= 1;
+                else if (ch === '(') parenDepth += 1;
+                else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
+                else if (ch === '[') bracketDepth += 1;
+                else if (ch === ']' && bracketDepth > 0) bracketDepth -= 1;
+                else if (ch === '=' && next === '>') {
+                    lastSig = '>';
+                    pos += 2;
+                    continue;
+                } else if (ch === '<') {
+                    angleDepth += 1;
+                } else if (ch === '>' && angleDepth > 0) {
+                    angleDepth -= 1;
+                } else if (braceDepth === 0 && angleDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+                    if (ch === '=' && next !== '=' && next !== '>') {
+                        break;
+                    }
+                    if (ch === ';' || ch === '}') {
+                        pos = -1;
+                        break;
+                    }
+                    if (ch === '\n') {
+                        let peek = pos + 1;
+                        while (peek < srcLen && (maskedSurviving[peek] === ' ' || maskedSurviving[peek] === '\t' || maskedSurviving[peek] === '\r')) {
+                            peek += 1;
+                        }
+                        const nextNonWs = peek < srcLen ? maskedSurviving[peek] : '';
+                        const continuesType =
+                            lastSig === ':' || lastSig === '|' || lastSig === '&' || lastSig === ',' || lastSig === '?' || lastSig === '<' ||
+                            nextNonWs === '|' || nextNonWs === '&' || nextNonWs === '?' || nextNonWs === ':';
+                        if (!continuesType) {
+                            pos = -1;
+                            break;
+                        }
+                    }
+                }
+                if (!/\s/.test(ch)) {
+                    lastSig = ch;
+                }
+                pos += 1;
+            }
+            if (pos === -1 || pos >= srcLen) continue;
+        }
+
+        while (pos < srcLen && /\s/.test(maskedSurviving[pos])) pos += 1;
+        if (pos >= srcLen || maskedSurviving[pos] !== '=' || maskedSurviving[pos + 1] === '=' || maskedSurviving[pos + 1] === '>') {
+            continue;
+        }
+        pos += 1;
+        while (pos < srcLen && /\s/.test(maskedSurviving[pos])) pos += 1;
+        const opener = maskedSurviving[pos];
+        if (opener !== '{' && opener !== '[') continue;
         const closeCh = opener === '{' ? '}' : ']';
-        const closeIdx = findMatchingDelim(maskedSurviving, openIdx, opener, closeCh);
-        addSlice('container', m.index, closeIdx, openIdx);
+        const closeIdx = findMatchingDelim(maskedSurviving, pos, opener, closeCh);
+        addSlice('container', m.index, closeIdx, pos);
     }
 
     // 4. Indexed header assignments (supports multiline balanced delimiters & backslash continuations)
@@ -1500,10 +1590,10 @@ function inspectFetchOptionsSignal(maskedArg, cleanArg) {
     if (innerOpenClean === -1 || innerOpenMasked === -1) {
         return 'incomplete';
     }
-    const closeMasked = findMatchingDelim(maskedArg, innerOpenMasked, '{', '}');
-    const isComplete = maskedArg[closeMasked] === '}';
+    const strictCloseMasked = findMatchingDelimStrict(maskedArg, innerOpenMasked, '{', '}');
+    const isComplete = strictCloseMasked !== -1;
     const innerCloseClean = isComplete ? cleanArg.lastIndexOf('}') : cleanArg.length;
-    const innerCloseMasked = isComplete ? closeMasked : maskedArg.length;
+    const innerCloseMasked = isComplete ? strictCloseMasked : maskedArg.length;
     if (innerCloseMasked <= innerOpenMasked || innerCloseClean <= innerOpenClean) {
         return isComplete ? 'absent' : 'incomplete';
     }
@@ -1585,10 +1675,11 @@ function hasUnabortedFetchInsideUseEffect(maskedSource, cleanSource = maskedSour
         while ((fetchMatch = fetchCallRe.exec(maskedCallback)) !== null) {
             const fetchRelStart = fetchMatch.index + (fetchMatch[0].length - fetchMatch[0].trimStart().length);
             const callOpenParen = fetchMatch.index + fetchMatch[0].length - 1;
-            const callCloseParen = findMatchingDelim(maskedCallback, callOpenParen, '(', ')');
-            const isCallComplete = maskedCallback[callCloseParen] === ')';
-            const maskedArgsStr = maskedCallback.slice(callOpenParen + 1, isCallComplete ? callCloseParen : maskedCallback.length);
-            const cleanArgsStr = cleanCallback.slice(callOpenParen + 1, isCallComplete ? callCloseParen : cleanCallback.length);
+            const strictCallCloseParen = findMatchingDelimStrict(maskedCallback, callOpenParen, '(', ')');
+            const isCallComplete = strictCallCloseParen !== -1;
+            const callCloseParen = isCallComplete ? strictCallCloseParen : maskedCallback.length - 1;
+            const maskedArgsStr = maskedCallback.slice(callOpenParen + 1, isCallComplete ? strictCallCloseParen : maskedCallback.length);
+            const cleanArgsStr = cleanCallback.slice(callOpenParen + 1, isCallComplete ? strictCallCloseParen : cleanCallback.length);
             const callArgs = splitTopLevelArgs(maskedArgsStr, cleanArgsStr);
             const secondArg = callArgs.length >= 2 ? callArgs[1] : null;
             let signalStatus;

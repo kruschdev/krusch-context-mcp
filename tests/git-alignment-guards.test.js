@@ -952,6 +952,177 @@ test('Zero-LLM Git & Co-Change Alignment Guards (INV-ALIGN-BLAME-01 / STALE-02 /
                 }
             });
             assert.equal(r03Res2.findings.some((f) => f.supersededId === r03Old2), false, 'Project-relative src/index.js and absolute nested path must re-ratify the same file');
+
+            // R04-L1 Astra #2: Boolean runtime flags (--no-warnings) take 0 args and script operand ends runtime option parsing
+            const r04Db = new DatabaseSync(':memory:');
+            try {
+                r04Db.exec(`
+                    CREATE TABLE ide_agent_memory (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        project TEXT,
+                        category TEXT,
+                        content TEXT,
+                        tags TEXT,
+                        status TEXT,
+                        superseded_by INTEGER,
+                        provenance TEXT
+                    );
+                `);
+                r04Db.prepare(`
+                    INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                    VALUES ('projA', 'invariant', 'node --no-warnings check.js --when src/** --require docs/api.md', '[]', 'ACTIVE')
+                `).run();
+                // R04-L1 Astra #3 / Carbon #3: Quote-aware shell tokenization & backslash line continuations skip both preloads
+                r04Db.prepare(`
+                    INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                    VALUES ('projA', 'invariant', 'Update --require docs/dq.md and run node --require "./first file.cjs" --require ./bootstrap.cjs', '["when:src/**"]', 'ACTIVE')
+                `).run();
+                r04Db.prepare(`
+                    INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                    VALUES ('projA', 'invariant', 'Update --require docs/sq.md and run node --require ''./first file.cjs'' --require ./sq-boot.cjs', '["when:src/**"]', 'ACTIVE')
+                `).run();
+                r04Db.prepare(`
+                    INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                    VALUES ('projA', 'invariant', 'Update --require docs/bt.md and run node --require \`./first file.cjs\` --require ./bt-boot.cjs', '["when:src/**"]', 'ACTIVE')
+                `).run();
+                r04Db.prepare(`
+                    INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                    VALUES ('projA', 'invariant', 'Update --require docs/bs.md and run node --require ./first\\ file.cjs --require ./bs-boot.cjs', '["when:src/**"]', 'ACTIVE')
+                `).run();
+                r04Db.prepare(`
+                    INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                    VALUES ('projA', 'invariant', 'Update --require docs/cont.md and run node --require ./first.cjs \\\n  --require ./cont-boot.cjs', '["when:src/**"]', 'ACTIVE')
+                `).run();
+                r04Db.prepare(`
+                    INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                    VALUES ('projA', 'invariant', 'Run node --no-warnings --require ./still-preload.cjs before tests', '["when:src/**"]', 'ACTIVE')
+                `).run();
+
+                const r04Rules = extractProjectCoChangeRules({ projectDb: r04Db, targetProject: 'projA' }).rules;
+                const scriptRule = r04Rules.find((r) => r.description.includes('check.js'));
+                assert.ok(scriptRule, 'node --no-warnings check.js --when src/** --require docs/api.md must extract rule');
+                assert.deepEqual(scriptRule.whenGlobs, ['src/**']);
+                assert.deepEqual(scriptRule.requireGlobs, ['docs/api.md']);
+
+                for (const [doc, boot] of [
+                    ['docs/dq.md', './bootstrap.cjs'],
+                    ['docs/sq.md', './sq-boot.cjs'],
+                    ['docs/bt.md', './bt-boot.cjs'],
+                    ['docs/bs.md', './bs-boot.cjs'],
+                    ['docs/cont.md', './cont-boot.cjs']
+                ]) {
+                    const rule = r04Rules.find((r) => r.description.includes(doc));
+                    assert.ok(rule, `Expected rule for ${doc}`);
+                    assert.deepEqual(rule.requireGlobs, [doc], `Preload ${boot} must not contaminate ${doc}`);
+                }
+                assert.equal(r04Rules.some((r) => r.requireGlobs.includes('./still-preload.cjs')), false);
+            } finally {
+                r04Db.close();
+            }
+
+            // R04-L1 Astra #4: Real non-symlink nested project root (<repo>/packages/app) verifies HEAD-only re-ratification,
+            // project-root precedence, and deadline propagation (without vacuous resolveProjectGitContext === null)
+            const prevProjDir = process.env.KRUSCH_PROJECTS_DIR;
+            process.env.KRUSCH_PROJECTS_DIR = path.join(repoDir, 'packages');
+            const realNestedName = 'app';
+            const r04RealDb = new DatabaseSync(':memory:');
+            try {
+                r04RealDb.exec(`
+                    CREATE TABLE ide_agent_memory (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        project TEXT,
+                        category TEXT,
+                        content TEXT,
+                        status TEXT,
+                        superseded_by INTEGER,
+                        provenance TEXT
+                    );
+                `);
+                const absHeadOnlyNested = path.join(nestedProjDir, 'src', 'head-only.js');
+                const r04Sha = 'c'.repeat(40);
+                const r04HeadOld1 = r04RealDb.prepare(
+                    `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Old head-only abs', 'SUPERSEDED', ?)`
+                ).run(realNestedName, JSON.stringify({ file: absHeadOnlyNested, start_line: 1, end_line: 1, quoted_sentence: 'export const headOnly = 1;', commit: r04Sha })).lastInsertRowid;
+                const r04HeadNew1 = r04RealDb.prepare(
+                    `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'New head-only rel', 'ACTIVE', ?)`
+                ).run(realNestedName, JSON.stringify({ file: 'src/head-only.js', start_line: 1, end_line: 1, quoted_sentence: 'export const headOnly = 1;' })).lastInsertRowid;
+                r04RealDb.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(r04HeadNew1, r04HeadOld1);
+
+                const r04HeadOld2 = r04RealDb.prepare(
+                    `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Old head-only rel', 'SUPERSEDED', ?)`
+                ).run(realNestedName, JSON.stringify({ file: 'src/head-only.js', start_line: 1, end_line: 1, quoted_sentence: 'export const headOnly = 1;', commit: r04Sha })).lastInsertRowid;
+                const r04HeadNew2 = r04RealDb.prepare(
+                    `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'New head-only abs', 'ACTIVE', ?)`
+                ).run(realNestedName, JSON.stringify({ file: absHeadOnlyNested, start_line: 1, end_line: 1, quoted_sentence: 'export const headOnly = 1;' })).lastInsertRowid;
+                r04RealDb.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(r04HeadNew2, r04HeadOld2);
+
+                let lsTreeCalls = 0;
+                const headOnlyRunGit = (args) => {
+                    if (args[0] === 'ls-tree') {
+                        lsTreeCalls += 1;
+                        const target = args[args.length - 1];
+                        if (target === 'packages/app/src/head-only.js') {
+                            return `100644 blob ${'d'.repeat(40)} 32\tpackages/app/src/head-only.js\n`;
+                        }
+                        return '';
+                    }
+                    if (args[0] === 'show') return 'export const headOnly = 1;\n';
+                    if (args[0] === 'blame') return `${r04Sha} 1 1 1\nsummary old\n`;
+                    return '';
+                };
+                const r04HeadRes = scanSupersededStaleCode({
+                    targetProject: realNestedName,
+                    projectDb: r04RealDb,
+                    runGit: headOnlyRunGit
+                });
+                assert.ok(lsTreeCalls >= 2, `Expected HEAD ls-tree resolution to run for both directions, got ${lsTreeCalls}`);
+                assert.equal(r04HeadRes.scanIncomplete, false, 'HEAD-only re-ratification scan must complete cleanly');
+                assert.equal(r04HeadRes.findings.some((f) => f.supersededId === r04HeadOld1), false, 'HEAD-only abs -> rel must re-ratify');
+                assert.equal(r04HeadRes.findings.some((f) => f.supersededId === r04HeadOld2), false, 'HEAD-only rel -> abs must re-ratify');
+
+                // Verify non-vacuous detection & project-root precedence when both root and nested HEAD-only paths exist
+                const r04PrecOld = r04RealDb.prepare(
+                    `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Root head-only abs', 'SUPERSEDED', ?)`
+                ).run(realNestedName, JSON.stringify({ file: path.join(repoDir, 'src', 'head-only.js'), start_line: 1, end_line: 1, quoted_sentence: 'export const headOnly = 1;', commit: r04Sha })).lastInsertRowid;
+                const r04PrecNew = r04RealDb.prepare(
+                    `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Nested head-only rel', 'ACTIVE', ?)`
+                ).run(realNestedName, JSON.stringify({ file: 'src/head-only.js', start_line: 1, end_line: 1, quoted_sentence: 'export const headOnly = 1;' })).lastInsertRowid;
+                r04RealDb.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(r04PrecNew, r04PrecOld);
+                const r04PrecRes = scanSupersededStaleCode({
+                    targetProject: realNestedName,
+                    projectDb: r04RealDb,
+                    runGit: (args) => {
+                        if (args[0] === 'ls-tree') {
+                            const target = args[args.length - 1];
+                            return `100644 blob ${'d'.repeat(40)} 32\t${target}\n`;
+                        }
+                        if (args[0] === 'show') return 'export const headOnly = 1;\n';
+                        if (args[0] === 'blame') return `${r04Sha} 1 1 1\nsummary old\n`;
+                        return '';
+                    }
+                });
+                assert.equal(r04PrecRes.scanIncomplete, false);
+                assert.ok(r04PrecRes.findings.some((f) => f.supersededId === r04PrecOld), 'Project-root precedence must prevent nested src/head-only.js from re-ratifying repo-root src/head-only.js');
+
+                // Deadline timeout during HEAD-only re-ratification propagates budgetExceeded
+                const r04TimeoutRes = scanSupersededStaleCode({
+                    targetProject: realNestedName,
+                    projectDb: r04RealDb,
+                    runGit: (args) => {
+                        if (args[0] === 'ls-tree') {
+                            const err = new Error('git timed out');
+                            err.code = 'ETIMEDOUT';
+                            throw err;
+                        }
+                        return '';
+                    }
+                });
+                assert.equal(r04TimeoutRes.budgetExceeded, true, 'Timeout during HEAD-only re-ratification must set budgetExceeded');
+            } finally {
+                r04RealDb.close();
+                if (prevProjDir === undefined) delete process.env.KRUSCH_PROJECTS_DIR;
+                else process.env.KRUSCH_PROJECTS_DIR = prevProjDir;
+            }
         } finally {
             if (prevHomelabR03 === undefined) delete process.env.HOMELAB_PATH;
             else process.env.HOMELAB_PATH = prevHomelabR03;
