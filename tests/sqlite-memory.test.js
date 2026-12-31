@@ -4844,6 +4844,255 @@ test('Dual-Audit R05 Lens 2 regressions: all 7 SQLite/nugget P1 invariants', asy
 
                     void nextGlobalNuggetOpTs;
                 }
+
+                // R12-L2 Regressions (Astra F1-F6; Carbon P1-1..3)
+                {
+                    const r12Root = path.join(tmpDir, 'r12_projects');
+                    const p12A = path.join(r12Root, 'proj_r12_a');
+                    const p12B = path.join(r12Root, 'proj_r12_b');
+                    fs.mkdirSync(p12A, { recursive: true });
+                    fs.mkdirSync(p12B, { recursive: true });
+                    process.env.KRUSCH_PROJECTS_DIR = r12Root;
+                    delete process.env.SQLITE_PATH;
+                    delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                    setStorageMode('postgres');
+                    closeAllDatabases();
+
+                    const { recordGlobalNuggetAckOpWithStatus } = await import('../src/sqlite-engine.js');
+                    const { nuggetList, nuggetNudges } = await import('../src/nuggets-engine.js');
+
+                    // 1. [Astra F1 & Carbon P1-3] Provisional merge preserves higher baseline on equal or older ts
+                    {
+                        const migRoot12 = path.join(tmpDir, 'r12_mig_base');
+                        fs.mkdirSync(path.join(migRoot12, 'proj_r12_m1'), { recursive: true });
+                        const leg12Path = path.join(migRoot12, '.krusch-global-nuggets.db');
+                        const leg12 = new DatabaseSync(leg12Path);
+                        leg12.exec(`
+                            CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_legacy (key TEXT PRIMARY KEY, remote_updated_at TEXT NOT NULL);
+                        `);
+                        leg12.prepare(`INSERT INTO ide_agent_global_nugget_meta VALUES (1, 500, 0)`).run();
+                        leg12.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r12_eq_base', 'forget', 30, '2035-08-01T00:00:01.000000Z', NULL, 1)`).run();
+                        leg12.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r12_old_base', 'remember', 500, '2035-08-01T00:00:01.000000Z', '2035-08-01T00:00:01.000000Z', 1)`).run();
+                        leg12.close();
+
+                        process.env.KRUSCH_PROJECTS_DIR = migRoot12;
+                        process.env.SQLITE_PATH = path.join(tmpDir, 'r12_mig_shared.db');
+                        closeAllDatabases();
+                        const sDb = await getProjectDb('proj_r12_m1', { hydrate: false });
+                        sDb.exec(`CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);`);
+                        sDb.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_ops VALUES ('g_r12_eq_base', 'forget', 10, '2035-08-01T00:00:01.000000Z', NULL, 1)`).run();
+                        sDb.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_ops VALUES ('g_r12_old_base', 'remember', -1, '2035-08-01T00:00:02.000000Z', '2035-08-01T00:00:02.000000Z', 1)`).run();
+                        assert.strictEqual(inspectGlobalNuggetLedger(sDb).legacyImportOk, true);
+                        assert.strictEqual(getGlobalNuggetAckOp('g_r12_eq_base', sDb)?.gen, 30, 'Equal-ts provisional merge must keep higher baseline 30');
+                        assert.strictEqual(getGlobalNuggetAckOp('g_r12_old_base', sDb)?.gen, 500, 'Older-ts provisional merge must keep higher baseline 500');
+
+                        // Push stale dirty gen 20 at T+2s -> rejected by baseline 30
+                        sDb.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                            VALUES ('g_r12_eq_base', NULL, 'stale-20', 'user', '[1,0,0,0]', '2035-08-01T00:00:02.000000Z', 0, 20)
+                        `).run();
+                        const st12 = new Map();
+                        await pushProjectMemory('proj_r12_m1', sDb, makeStorePool(st12));
+                        assert.strictEqual(st12.has('g_r12_eq_base'), false);
+
+                        // Stale gen 400 at T+3s must NOT overwrite provisional remember baseline 500
+                        const stale400 = recordGlobalNuggetAckOpWithStatus('g_r12_old_base', 'forget', 400, '2035-08-01T00:00:03.000000Z', null, sDb);
+                        assert.strictEqual(stale400.superseded, true);
+                        assert.strictEqual(getGlobalNuggetAckOp('g_r12_old_base', sDb)?.gen, 500);
+                    }
+
+                    // 2. [Astra F2] Missing/null or epoch-0 local provisional timestamps never mutate PG or get silently dropped
+                    {
+                        process.env.KRUSCH_PROJECTS_DIR = r12Root;
+                        delete process.env.SQLITE_PATH;
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        closeAllDatabases();
+                        const dbA = await getProjectDb('proj_r12_a', { hydrate: false });
+                        const f2Store = new Map([
+                            ['g_r12_null_tomb', { value: 'keep-pg', updatedAt: '2035-08-01T00:00:05.000000Z' }],
+                            ['g_r12_null_nug', { value: 'keep-pg', updatedAt: '2035-08-01T00:00:05.000000Z' }]
+                        ]);
+                        dbA.prepare(`INSERT OR REPLACE INTO ide_agent_nugget_tombstones (key, project, deleted_at, op_gen) VALUES ('g_r12_null_tomb', NULL, NULL, -1)`).run();
+                        dbA.prepare(`INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen) VALUES ('g_r12_null_nug', NULL, 'bad-null', 'user', '[1,0,0,0]', NULL, 0, -1)`).run();
+                        recordGlobalNuggetAckOpWithStatus('g_r12_ep0_tomb', 'remember', 50, '2035-08-01T00:00:05.000000Z', '2035-08-01T00:00:05.000000Z', dbA);
+                        recordGlobalNuggetAckOpWithStatus('g_r12_ep0_nug', 'remember', 51, '2035-08-01T00:00:05.000000Z', '2035-08-01T00:00:05.000000Z', dbA);
+                        dbA.prepare(`INSERT OR REPLACE INTO ide_agent_nugget_tombstones (key, project, deleted_at, op_gen) VALUES ('g_r12_ep0_tomb', NULL, '1970-01-01T00:00:00.000Z', -1)`).run();
+                        dbA.prepare(`INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen) VALUES ('g_r12_ep0_nug', NULL, 'ep0-val', 'user', '[1,0,0,0]', '1970-01-01T00:00:00.000Z', 0, -1)`).run();
+                        const f2Res = await pushProjectMemory('proj_r12_a', dbA, makeStorePool(f2Store));
+                        for (const k of ['g_r12_null_tomb', 'g_r12_null_nug', 'g_r12_ep0_tomb', 'g_r12_ep0_nug']) {
+                            assert.ok(f2Res.conflicts?.some((c) => c.key === k && c.reason === 'provisional_order_ambiguous'), `Expected ambiguous conflict for ${k}`);
+                        }
+                        assert.strictEqual(f2Store.get('g_r12_null_tomb')?.value, 'keep-pg');
+                        assert.strictEqual(f2Store.get('g_r12_null_nug')?.value, 'keep-pg');
+                        assert.ok(dbA.prepare(`SELECT 1 FROM ide_agent_nugget_tombstones WHERE key = 'g_r12_ep0_tomb' AND project IS NULL`).get());
+                        assert.ok(dbA.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = 'g_r12_ep0_nug' AND project IS NULL`).get());
+                        dbA.exec(`DELETE FROM ide_agent_nugget_tombstones WHERE key LIKE 'g_r12_%'; DELETE FROM ide_agent_nuggets WHERE key LIKE 'g_r12_%';`);
+                    }
+
+                    // 3. [Astra F3] Interrupted post-commit recovery when gen === ack.gen
+                    {
+                        closeAllDatabases();
+                        const dbA = await getProjectDb('proj_r12_a', { hydrate: false });
+                        const tRec = '2035-08-05T00:00:01.000000Z';
+                        const gRec1 = nextGlobalNuggetOpGen(dbA);
+                        dbA.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                            VALUES ('g_r12_rec_live', NULL, 'same-val', 'user', '[1,0,0,0]', ?, 0, ?)
+                        `).run(tRec, gRec1);
+                        recordGlobalNuggetAckOpWithStatus('g_r12_rec_live', 'remember', gRec1, tRec, tRec, dbA);
+                        const recStore1 = new Map([['g_r12_rec_live', { value: 'same-val', updatedAt: tRec }]]);
+                        await pushProjectMemory('proj_r12_a', dbA, makeStorePool(recStore1));
+                        assert.strictEqual(Number(dbA.prepare(`SELECT pg_synced FROM ide_agent_nuggets WHERE key = 'g_r12_rec_live' AND project IS NULL`).get()?.pg_synced), 1, 'Matching acked revision must retire dirty flag to pg_synced=1');
+
+                        // Remote deleted by independent host -> retry retires local row instead of reinserting
+                        const gRec2 = nextGlobalNuggetOpGen(dbA);
+                        dbA.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                            VALUES ('g_r12_rec_gone', NULL, 'gone-val', 'user', '[1,0,0,0]', ?, 0, ?)
+                        `).run(tRec, gRec2);
+                        recordGlobalNuggetAckOpWithStatus('g_r12_rec_gone', 'remember', gRec2, tRec, tRec, dbA);
+                        const recStore2 = new Map();
+                        await pushProjectMemory('proj_r12_a', dbA, makeStorePool(recStore2));
+                        assert.strictEqual(recStore2.has('g_r12_rec_gone'), false, 'Deleted acked revision must NOT be reinserted');
+                        assert.strictEqual(dbA.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = 'g_r12_rec_gone' AND project IS NULL`).get(), undefined, 'Local dirty row for deleted acked revision must be removed');
+                    }
+
+                    // 4. [Astra F4] In-place legacy schema upgrade interprets op_gen < 0 as provisional
+                    {
+                        const inpPath = path.join(tmpDir, 'r12_inplace_ledger.db');
+                        const inpDb = new DatabaseSync(inpPath);
+                        inpDb.exec(`
+                            CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT);
+                            CREATE TABLE ide_agent_global_nugget_legacy (key TEXT PRIMARY KEY, remote_updated_at TEXT NOT NULL);
+                        `);
+                        inpDb.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r12_inplace', 'forget', -1, '2035-08-10T00:00:05.000000Z', NULL)`).run();
+                        inpDb.close();
+                        process.env.KRUSCH_GLOBAL_STATE_PATH = inpPath;
+                        closeAllDatabases();
+                        const ackInp = getGlobalNuggetAckOp('g_r12_inplace');
+                        assert.strictEqual(ackInp?.op, 'forget', 'In-place upgraded ledger must surface op_gen < 0 forget');
+                        assert.strictEqual(ackInp?.provisional, true);
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        closeAllDatabases();
+                    }
+
+                    // 5. [Astra F5 & Carbon P1-1] !hadInitialLocalSnapshot preserves newer provisional (-1) tombstone on reopen
+                    {
+                        const snapRoot = path.join(tmpDir, 'r12_nosnap_projects');
+                        const snapProj = path.join(snapRoot, 'proj_r12_ns');
+                        const snapAgent = path.join(snapProj, '.agent');
+                        fs.mkdirSync(snapAgent, { recursive: true });
+                        process.env.KRUSCH_PROJECTS_DIR = snapRoot;
+                        delete process.env.SQLITE_PATH;
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        closeAllDatabases();
+                        const prepDb = await getProjectDb('proj_r12_ns', { hydrate: false });
+                        prepDb.exec(`DELETE FROM ide_agent_nugget_tombstones; DELETE FROM ide_agent_nuggets;`);
+                        closeAllDatabases();
+                        const realAgent = path.join(snapProj, '.agent_real');
+                        fs.renameSync(snapAgent, realAgent);
+                        fs.writeFileSync(snapAgent, 'block-open');
+                        const nsStore = new Map();
+                        const nsPool = {
+                            connect: async () => ({
+                                release() {},
+                                query: async (sql, params = []) => {
+                                    if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                                        // Restore .agent and inject provisional forget tombstone during PG await
+                                        fs.unlinkSync(snapAgent);
+                                        fs.renameSync(realAgent, snapAgent);
+                                        const inj = new DatabaseSync(path.join(snapAgent, 'context.db'));
+                                        inj.prepare(`
+                                            INSERT OR REPLACE INTO ide_agent_nugget_tombstones (key, project, deleted_at, op_gen)
+                                            VALUES (?, NULL, ?, -1)
+                                        `).run(params[1], new Date(Date.now() + 60000).toISOString());
+                                        inj.close();
+                                        nsStore.set(params[1], { value: params[2], updatedAt: new Date().toISOString() });
+                                        return { rows: [{ id: 1, updated_at: new Date(), updated_at_text: new Date().toISOString() }], rowCount: 1 };
+                                    }
+                                    return { rows: [], rowCount: 0 };
+                                }
+                            })
+                        };
+                        try {
+                            await nuggetRemember({ key: 'g_r12_ns_race', value: 'stale-val', kind: 'user', project: 'proj_r12_ns', _embedding: [1, 0, 0, 0], _pool: nsPool });
+                        } finally {
+                            if (fs.existsSync(realAgent)) {
+                                try { fs.unlinkSync(snapAgent); } catch {}
+                                fs.renameSync(realAgent, snapAgent);
+                            }
+                        }
+                        const reopenedNs = await getProjectDb('proj_r12_ns', { hydrate: false });
+                        assert.ok(reopenedNs.prepare(`SELECT 1 FROM ide_agent_nugget_tombstones WHERE key = 'g_r12_ns_race' AND project IS NULL`).get(), 'Provisional -1 tombstone must survive reopen without initial snapshot');
+                        assert.strictEqual(reopenedNs.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = 'g_r12_ns_race' AND project IS NULL`).get(), undefined, 'Stale cache write must be suppressed when provisional tombstone arrived');
+                    }
+
+                    // 6. [Astra F6] Superseded direct remember cleans pre-existing dirty gen 20 row (while keeping newer gen 23)
+                    {
+                        process.env.KRUSCH_PROJECTS_DIR = r12Root;
+                        delete process.env.SQLITE_PATH;
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        closeAllDatabases();
+                        const dbA = await getProjectDb('proj_r12_a', { hydrate: false });
+                        const kF6 = 'g_r12_f6_dirty';
+                        const gBase = nextGlobalNuggetOpGen(dbA);
+                        dbA.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                            VALUES (?, NULL, 'old-dirty-secret', 'user', '[1,0,0,0]', '2035-08-20T00:00:01.000000Z', 0, ?)
+                        `).run(kF6, gBase);
+                        const f6Store = new Map();
+                        const f6Pool = makeStorePool(f6Store, {
+                            onWrite: (k) => {
+                                if (k === kF6) {
+                                    const winGen = nextGlobalNuggetOpGen(dbA) + 100;
+                                    recordGlobalNuggetAckOpWithStatus(kF6, 'forget', winGen, '2035-08-20T00:00:10.000000Z', null, dbA);
+                                    f6Store.delete(kF6);
+                                }
+                            }
+                        });
+                        const remF6 = await nuggetRemember({ key: kF6, value: 'mid-val', kind: 'user', active_project: 'proj_r12_a', _embedding: [1, 0, 0, 0], _pool: f6Pool });
+                        assert.ok(remF6.content[0].text.includes('global_ledger_ack_superseded'), `Got: ${remF6.content[0].text}`);
+                        assert.strictEqual(dbA.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = ? AND project IS NULL`).get(kF6), undefined, 'Pre-existing superseded dirty row must be cleaned');
+                        const lF6 = await nuggetList({ project: 'proj_r12_a', _pool: makeStorePool(new Map()) });
+                        assert.ok(!lF6.content[0].text.includes(kF6));
+                        const nF6 = await nuggetNudges({ query: 'old-dirty-secret', project: 'proj_r12_a', _pool: makeStorePool(new Map()), _embedding: [1, 0, 0, 0] });
+                        assert.ok(!JSON.stringify(nF6).includes(kF6));
+
+                        // Control: newer concurrent dirty row (winGen + 10 > winning forget winGen) is preserved
+                        const kF6Keep = 'g_r12_f6_keep';
+                        const f6KeepPool = makeStorePool(new Map(), {
+                            onWrite: (k) => {
+                                if (k === kF6Keep) {
+                                    const winGen = nextGlobalNuggetOpGen(dbA) + 100;
+                                    recordGlobalNuggetAckOpWithStatus(kF6Keep, 'forget', winGen, '2035-08-20T00:00:10.000000Z', null, dbA);
+                                    dbA.prepare(`
+                                        INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                                        VALUES (?, NULL, 'newer-dirty', 'user', '[1,0,0,0]', '2035-08-20T00:00:20.000000Z', 0, ?)
+                                    `).run(kF6Keep, winGen + 10);
+                                }
+                            }
+                        });
+                        await nuggetRemember({ key: kF6Keep, value: 'mid-val', kind: 'user', active_project: 'proj_r12_a', _embedding: [1, 0, 0, 0], _pool: f6KeepPool });
+                        assert.strictEqual(dbA.prepare(`SELECT value FROM ide_agent_nuggets WHERE key = ? AND project IS NULL`).get(kF6Keep)?.value, 'newer-dirty', 'Newer concurrent dirty row must be preserved');
+                    }
+
+                    // 7. [Carbon P1-2] recordPendingGlobalNuggetAck refuses to overwrite baseline positive op_gen with -1
+                    {
+                        closeAllDatabases();
+                        const dbA = await getProjectDb('proj_r12_a', { hydrate: false });
+                        const t1 = '2035-08-25T00:00:01.000000Z';
+                        const t2 = '2035-08-25T00:00:02.000000Z';
+                        const p1 = recordPendingGlobalNuggetAck('g_r12_base_pend', 'remember', 100, t1, t1, dbA);
+                        const p2 = recordPendingGlobalNuggetAck('g_r12_base_pend', 'forget', PROVISIONAL_GLOBAL_OP_GEN, t2, null, dbA);
+                        assert.strictEqual(p1.savedToDb, true);
+                        assert.strictEqual(p2.savedToDb, false);
+                        assert.strictEqual(Number(dbA.prepare(`SELECT op_gen FROM ide_agent_global_nugget_pending_acks WHERE key = 'g_r12_base_pend'`).get()?.op_gen), 100);
+                        dbA.prepare(`DELETE FROM ide_agent_global_nugget_pending_acks WHERE key = 'g_r12_base_pend'`).run();
+                    }
+                }
             } finally {
                 setStorageMode(prevMode);
                 if (prevGlobalState === undefined) delete process.env.KRUSCH_GLOBAL_STATE_PATH;

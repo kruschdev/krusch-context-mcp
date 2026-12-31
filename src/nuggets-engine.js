@@ -12,6 +12,8 @@ import {
     withTransaction,
     nextGlobalNuggetOpGen,
     nextGlobalNuggetOpTs,
+    getGlobalNuggetAckOp,
+    parsePgTimestampMicros,
     recordGlobalNuggetAckOpWithStatus,
     extractPgUpdatedAtText,
     recordPendingGlobalNuggetAck,
@@ -181,7 +183,9 @@ function hasNewerNuggetTombstone(localDb, key, scopeProject, preTombstone, { opG
     // When initial SQLite opens failed, preTombstone was unavailable; only treat a global tombstone
     // as concurrent if its durable op_gen is strictly newer than this remember's opGen.
     if (!hadInitialSnapshot && (scopeProject === null || scopeProject === undefined) && opGen > 0) {
-        return Number(curr.op_gen || 0) > opGen;
+        const currGen = Number(curr.op_gen || 0);
+        if (currGen <= 0) return true;
+        return currGen > opGen;
     }
     return true;
 }
@@ -473,7 +477,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                                 let tombToClear = preTombstone;
                                 if (!tombToClear && !hadInitialLocalSnapshot && pgProject === null && opGen > 0) {
                                     const currTomb = readNuggetTombstoneSnapshot(localDb, key, pgProject);
-                                    if (currTomb && Number(currTomb.op_gen || 0) <= opGen) {
+                                    if (currTomb && Number(currTomb.op_gen || 0) > 0 && Number(currTomb.op_gen || 0) <= opGen) {
                                         tombToClear = currTomb;
                                     }
                                 }
@@ -540,6 +544,52 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                 } catch (cacheErr) {
                     console.warn(`[nuggets-engine] Local cache refresh skipped for '${pgProject ?? 'global'}/${key}': ${cacheErr?.message || cacheErr}`);
                 }
+            } else if (cacheProject && ackSuperseded) {
+                try {
+                    localDb = await ensureOpenProjectDb(localDb, cacheProject, { hydrate: false });
+                    if (localDb && isSqliteDbOpen(localDb)) {
+                        withTransaction(localDb, () => {
+                            const winningAck = getGlobalNuggetAckOp(key, localDb);
+                            if (!winningAck) return;
+                            const localRow = localDb.prepare(
+                                `SELECT value, kind, embedding, updated_at, COALESCE(op_gen, 0) AS op_gen, COALESCE(pg_synced, 0) AS pg_synced FROM ide_agent_nuggets WHERE key = ? AND project IS NULL LIMIT 1`
+                            ).get(key);
+                            if (!localRow || Number(localRow.pg_synced) !== 0) return;
+                            const localGen = Number(localRow.op_gen || 0);
+                            let isDemonstrablySuperseded = false;
+                            if (!winningAck.provisional && localGen > 0 && localGen < winningAck.gen) {
+                                isDemonstrablySuperseded = true;
+                            } else if (winningAck.provisional && winningAck.gen > 0 && localGen > 0 && localGen < winningAck.gen) {
+                                isDemonstrablySuperseded = true;
+                            } else if (localGen < 0) {
+                                const localUs = localRow.updated_at ? parsePgTimestampMicros(localRow.updated_at) : null;
+                                const winOpUs = winningAck.opTs ? (parsePgTimestampMicros(winningAck.opTs) ?? 0n) : 0n;
+                                const winRemUs = winningAck.remoteUpdatedAt ? (parsePgTimestampMicros(winningAck.remoteUpdatedAt) ?? 0n) : 0n;
+                                const winUs = winOpUs > winRemUs ? winOpUs : winRemUs;
+                                if (localUs !== null && localUs > 0n && winUs > 0n && localUs < winUs) {
+                                    isDemonstrablySuperseded = true;
+                                }
+                            }
+                            if (isDemonstrablySuperseded) {
+                                localDb.prepare(`
+                                    DELETE FROM ide_agent_nuggets
+                                    WHERE key = ? AND project IS NULL AND pg_synced = 0
+                                      AND value = ? AND kind = ?
+                                      AND COALESCE(embedding, '') = COALESCE(?, '')
+                                      AND COALESCE(updated_at, '') = COALESCE(?, '')
+                                      AND COALESCE(op_gen, 0) = ?
+                                `).run(
+                                    key,
+                                    localRow.value,
+                                    localRow.kind,
+                                    localRow.embedding ?? null,
+                                    localRow.updated_at ?? null,
+                                    localGen
+                                );
+                            }
+                        });
+                    }
+                } catch {}
             }
             if (globalAckWarning) {
                 return {
@@ -580,7 +630,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                 let tombToClear = preTombstone;
                 if (!tombToClear && !hadInitialLocalSnapshot && pgProject === null && opGen > 0) {
                     const currTomb = readNuggetTombstoneSnapshot(localDb, key, pgProject);
-                    if (currTomb && Number(currTomb.op_gen || 0) <= opGen) {
+                    if (currTomb && Number(currTomb.op_gen || 0) > 0 && Number(currTomb.op_gen || 0) <= opGen) {
                         tombToClear = currTomb;
                     }
                 }
