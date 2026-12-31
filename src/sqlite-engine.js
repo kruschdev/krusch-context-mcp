@@ -772,7 +772,9 @@ export async function getProjectDb(projectName, options = {}) {
         if (cached && typeof cached.then !== 'function' && dbMetaCache.has(cacheKey)) {
             const meta = dbMetaCache.get(cacheKey);
             let isStale = false;
-            if (overridePath && _canonicalizeDbCacheKey(meta.dbPath) !== _canonicalizeDbCacheKey(overridePath)) {
+            if (typeof cached.isOpen === 'boolean' && !cached.isOpen) {
+                isStale = true;
+            } else if (overridePath && _canonicalizeDbCacheKey(meta.dbPath) !== _canonicalizeDbCacheKey(overridePath)) {
                 isStale = true;
             } else if (!overridePath && meta.fromOverride) {
                 isStale = true;
@@ -792,8 +794,12 @@ export async function getProjectDb(projectName, options = {}) {
                 dbCache.set(cacheKey, cached);
                 _pinHandleForTurn(cacheKey);
                 // On shared SQLITE_PATH handles, ensure each project hydrates independently once
+                const hitGen = _dbCacheGeneration;
                 if (hydrate && !_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
-                    await _hydrateProjectOnHandle(projectName, cached, cacheKey, _dbCacheGeneration);
+                    await _hydrateProjectOnHandle(projectName, cached, cacheKey, hitGen);
+                }
+                if (_dbCacheGeneration !== hitGen || (typeof cached.isOpen === 'boolean' && !cached.isOpen)) {
+                    return null;
                 }
                 return cached;
             }
@@ -802,9 +808,16 @@ export async function getProjectDb(projectName, options = {}) {
             dbMetaCache.delete(cacheKey);
             _clearHydrationStateForCacheKey(cacheKey);
         } else {
+            const hitGen = _dbCacheGeneration;
             const resolved = await cached;
-            if (hydrate && resolved && !_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
-                await _hydrateProjectOnHandle(projectName, resolved, cacheKey, _dbCacheGeneration);
+            if (!resolved || _dbCacheGeneration !== hitGen || (typeof resolved.isOpen === 'boolean' && !resolved.isOpen)) {
+                return null;
+            }
+            if (hydrate && !_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
+                await _hydrateProjectOnHandle(projectName, resolved, cacheKey, hitGen);
+            }
+            if (_dbCacheGeneration !== hitGen || (typeof resolved.isOpen === 'boolean' && !resolved.isOpen)) {
+                return null;
             }
             return resolved;
         }
@@ -845,11 +858,23 @@ export async function getProjectDb(projectName, options = {}) {
     })();
     dbCache.set(cacheKey, wrappedPromise);
     const db = await wrappedPromise;
-    if (hydrate && db && _dbCacheGeneration === initGen && !_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
+    if (!db || _dbCacheGeneration !== initGen || (typeof db.isOpen === 'boolean' && !db.isOpen)) {
+        if (db && typeof db.isOpen === 'boolean' && db.isOpen && dbCache.get(cacheKey) !== db) {
+            try { db.close(); } catch {}
+        }
+        return null;
+    }
+    if (hydrate && !_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
         try {
             await _hydrateProjectOnHandle(projectName, db, cacheKey, initGen);
         } catch {
             // Postgres pull is optional; ignore failure in SQLite standalone mode
+        }
+        if (_dbCacheGeneration !== initGen || (typeof db.isOpen === 'boolean' && !db.isOpen)) {
+            if (typeof db.isOpen === 'boolean' && db.isOpen && dbCache.get(cacheKey) !== db) {
+                try { db.close(); } catch {}
+            }
+            return null;
         }
     }
     return db;
@@ -973,6 +998,18 @@ export function ensureCanonicalSqliteSchema(db) {
             project TEXT,
             deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             op_gen INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_op_gen INTEGER NOT NULL DEFAULT 0,
+            last_op_ts_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_ops (
+            key TEXT PRIMARY KEY,
+            op TEXT NOT NULL,
+            op_gen INTEGER NOT NULL,
+            op_ts TEXT,
+            remote_updated_at TEXT
         );
         CREATE TABLE IF NOT EXISTS ide_agent_sync_state (
             project TEXT PRIMARY KEY,
@@ -1494,43 +1531,242 @@ const _pushLocks = new Map();
 export const GLOBAL_NUGGET_LOCK_KEY = '__krusch_global_nugget__';
 let _globalNuggetLockChain = Promise.resolve();
 let _globalNuggetOpSeq = 0;
+let _globalNuggetTsSeq = 0;
 const _globalNuggetAckOp = new Map();
+let _globalStateDb = null;
+let _globalStateDbPath = null;
+
+function _ensureGlobalNuggetLedgerSchema(targetDb) {
+    targetDb.exec(`
+        CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_op_gen INTEGER NOT NULL DEFAULT 0,
+            last_op_ts_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_ops (
+            key TEXT PRIMARY KEY,
+            op TEXT NOT NULL,
+            op_gen INTEGER NOT NULL,
+            op_ts TEXT,
+            remote_updated_at TEXT
+        );
+    `);
+}
+
+function _resolveGlobalNuggetStateDbInfo() {
+    const explicitLedger = process.env.KRUSCH_GLOBAL_STATE_PATH?.trim();
+    if (explicitLedger) {
+        const resolved = path.resolve(explicitLedger);
+        return { type: 'standalone', path: resolved, allowedRoot: path.dirname(resolved) };
+    }
+    const projectsDir = process.env.KRUSCH_PROJECTS_DIR?.trim();
+    if (projectsDir) {
+        const resolvedRoot = path.resolve(projectsDir);
+        return { type: 'standalone', path: path.join(resolvedRoot, '.krusch-global-nuggets.db'), allowedRoot: resolvedRoot };
+    }
+    const override = resolveSqlitePathOverride();
+    if (override) {
+        if (override === ':memory:') return { type: 'memory', path: null, allowedRoot: null };
+        return { type: 'shared_db', path: override, allowedRoot: null };
+    }
+    const homeDir = process.env.HOME || process.env.USERPROFILE || os.tmpdir();
+    const stateDir = path.join(homeDir, '.krusch-context');
+    return { type: 'standalone', path: path.join(stateDir, 'global-nugget-state.db'), allowedRoot: stateDir };
+}
+
+function _getGlobalNuggetLedgerDb(hintDb = null) {
+    let info;
+    try {
+        info = _resolveGlobalNuggetStateDbInfo();
+    } catch {
+        return null;
+    }
+    if (info.type === 'memory') return null;
+    if (info.type === 'shared_db' && hintDb && (typeof hintDb.isOpen !== 'boolean' || hintDb.isOpen)) {
+        try {
+            _ensureGlobalNuggetLedgerSchema(hintDb);
+            return hintDb;
+        } catch {
+            // Fall through to opening path directly
+        }
+    }
+    const targetPath = info.path;
+    if (!targetPath) return null;
+    if (_globalStateDb && _globalStateDbPath === targetPath && (typeof _globalStateDb.isOpen !== 'boolean' || _globalStateDb.isOpen)) {
+        return _globalStateDb;
+    }
+    if (_globalStateDb) {
+        try { _globalStateDb.close(); } catch {}
+        _globalStateDb = null;
+        _globalStateDbPath = null;
+    }
+    try {
+        const dir = path.dirname(targetPath);
+        if (!fs.existsSync(dir)) {
+            fs.mkdirSync(dir, { recursive: true });
+        }
+        if (info.allowedRoot) {
+            _assertSymlinkSafeDbPath(targetPath, info.allowedRoot);
+        }
+        const handle = openEngineSqlite(targetPath);
+        _ensureGlobalNuggetLedgerSchema(handle);
+        _globalStateDb = handle;
+        _globalStateDbPath = targetPath;
+        return handle;
+    } catch {
+        return null;
+    }
+}
+
+function _readPersistedGlobalMeta(ledgerDb) {
+    if (!ledgerDb) return { lastOpGen: 0, lastOpTsMs: 0 };
+    try {
+        const row = ledgerDb.prepare(`SELECT last_op_gen, last_op_ts_ms FROM ide_agent_global_nugget_meta WHERE id = 1`).get();
+        return {
+            lastOpGen: Number(row?.last_op_gen || 0),
+            lastOpTsMs: Number(row?.last_op_ts_ms || 0)
+        };
+    } catch {
+        return { lastOpGen: 0, lastOpTsMs: 0 };
+    }
+}
+
+function _bumpPersistedGlobalMeta(ledgerDb, opGen = 0, opTsMs = 0) {
+    if (!ledgerDb) return;
+    const g = Number.isFinite(opGen) && opGen > 0 ? Math.floor(opGen) : 0;
+    const t = Number.isFinite(opTsMs) && opTsMs > 0 ? Math.floor(opTsMs) : 0;
+    if (g === 0 && t === 0) return;
+    try {
+        ledgerDb.prepare(`
+            INSERT INTO ide_agent_global_nugget_meta (id, last_op_gen, last_op_ts_ms)
+            VALUES (1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                last_op_gen = MAX(ide_agent_global_nugget_meta.last_op_gen, excluded.last_op_gen),
+                last_op_ts_ms = MAX(ide_agent_global_nugget_meta.last_op_ts_ms, excluded.last_op_ts_ms)
+        `).run(g, t);
+    } catch {}
+}
 
 /**
- * Allocates a process-wide monotonic generation for global (project IS NULL) nugget writes and tombstones.
+ * Allocates a durable monotonic generation for global (project IS NULL) nugget writes and tombstones.
+ * Timestamp-seeded (microsecond floor) and persisted across restarts.
+ * @param {object|null} [db=null]
  * @returns {number}
  */
-export function nextGlobalNuggetOpGen() {
-    _globalNuggetOpSeq += 1;
-    return _globalNuggetOpSeq;
+export function nextGlobalNuggetOpGen(db = null) {
+    const ledgerDb = _getGlobalNuggetLedgerDb(db);
+    const { lastOpGen } = _readPersistedGlobalMeta(ledgerDb);
+    const wallFloor = Date.now() * 1000;
+    const next = Math.max(_globalNuggetOpSeq + 1, lastOpGen + 1, wallFloor);
+    _globalNuggetOpSeq = next;
+    _bumpPersistedGlobalMeta(ledgerDb, next, 0);
+    return next;
+}
+
+/**
+ * Allocates a monotonic UTC ISO timestamp for global (project IS NULL) nugget operations,
+ * advancing past any persisted high-water mark or acknowledged remote updated_at for the key.
+ * @param {string|null} [key=null]
+ * @param {object|null} [db=null]
+ * @returns {string}
+ */
+export function nextGlobalNuggetOpTs(key = null, db = null) {
+    const ledgerDb = _getGlobalNuggetLedgerDb(db);
+    const { lastOpTsMs } = _readPersistedGlobalMeta(ledgerDb);
+    const ack = key ? getGlobalNuggetAckOp(key, db) : null;
+    const ackOpMs = ack?.opTs ? (parseUtcTimestamp(ack.opTs)?.getTime() || 0) : 0;
+    const ackRemoteMs = ack?.remoteUpdatedAt ? (parseUtcTimestamp(ack.remoteUpdatedAt)?.getTime() || 0) : 0;
+    const nextMs = Math.max(Date.now(), _globalNuggetTsSeq, lastOpTsMs, ackOpMs, ackRemoteMs);
+    _globalNuggetTsSeq = nextMs;
+    _bumpPersistedGlobalMeta(ledgerDb, 0, nextMs);
+    return new Date(nextMs).toISOString();
 }
 
 /**
  * Records an acknowledged (committed to PG) global nugget operation for a key so stale queued writes
- * or tombstones in other project DBs cannot resurrect forgotten keys or erase newer writes on replay.
+ * or tombstones in other project DBs (or from prior runs) cannot resurrect forgotten keys or erase newer writes.
+ * Legacy operations with explicit opGen <= 0 do NOT mint a fresh generation.
  * @param {string} key
  * @param {'remember'|'forget'} op
  * @param {number} [opGen]
+ * @param {string|null} [opTs=null]
+ * @param {string|null} [remoteUpdatedAt=null]
+ * @param {object|null} [db=null]
  * @returns {number}
  */
-export function recordGlobalNuggetAckOp(key, op, opGen) {
-    const numeric = Number(opGen);
-    const gen = Number.isFinite(numeric) && numeric > 0 ? numeric : nextGlobalNuggetOpGen();
+export function recordGlobalNuggetAckOp(key, op, opGen, opTs = null, remoteUpdatedAt = null, db = null) {
+    if (opGen !== undefined) {
+        const numeric = Number(opGen);
+        if (!Number.isFinite(numeric) || numeric <= 0) {
+            return 0;
+        }
+    }
+    const ledgerDb = _getGlobalNuggetLedgerDb(db);
+    const numeric = opGen !== undefined ? Number(opGen) : NaN;
+    const gen = Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : nextGlobalNuggetOpGen(db);
     if (gen > _globalNuggetOpSeq) _globalNuggetOpSeq = gen;
+    const opTsIso = opTs ? safeIsoTimestamp(opTs, null) : null;
+    const remoteIso = remoteUpdatedAt ? safeIsoTimestamp(remoteUpdatedAt, null) : null;
+    const maxTsMs = Math.max(
+        opTsIso ? (parseUtcTimestamp(opTsIso)?.getTime() || 0) : 0,
+        remoteIso ? (parseUtcTimestamp(remoteIso)?.getTime() || 0) : 0
+    );
+    if (maxTsMs > _globalNuggetTsSeq) _globalNuggetTsSeq = maxTsMs;
+    _bumpPersistedGlobalMeta(ledgerDb, gen, maxTsMs);
+    if (ledgerDb) {
+        try {
+            ledgerDb.prepare(`
+                INSERT INTO ide_agent_global_nugget_ops (key, op, op_gen, op_ts, remote_updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    op = excluded.op,
+                    op_gen = excluded.op_gen,
+                    op_ts = COALESCE(excluded.op_ts, ide_agent_global_nugget_ops.op_ts),
+                    remote_updated_at = COALESCE(excluded.remote_updated_at, ide_agent_global_nugget_ops.remote_updated_at)
+                WHERE excluded.op_gen >= ide_agent_global_nugget_ops.op_gen
+            `).run(key, op, gen, opTsIso, remoteIso);
+        } catch {}
+    }
     const prev = _globalNuggetAckOp.get(key);
     if (!prev || gen >= prev.gen) {
-        _globalNuggetAckOp.set(key, { gen, op });
+        _globalNuggetAckOp.set(key, {
+            gen,
+            op,
+            opTs: opTsIso || (prev && gen === prev.gen ? prev.opTs : null),
+            remoteUpdatedAt: remoteIso || (prev && gen === prev.gen ? prev.remoteUpdatedAt : null)
+        });
     }
     return gen;
 }
 
 /**
- * Returns the latest acknowledged global nugget operation recorded for a key, or null.
+ * Returns the latest acknowledged global nugget operation recorded for a key (persisted + in-memory), or null.
  * @param {string} key
- * @returns {{ gen: number, op: 'remember' | 'forget' } | null}
+ * @param {object|null} [db=null]
+ * @returns {{ gen: number, op: 'remember' | 'forget', opTs: string | null, remoteUpdatedAt: string | null } | null}
  */
-export function getGlobalNuggetAckOp(key) {
-    return _globalNuggetAckOp.get(key) || null;
+export function getGlobalNuggetAckOp(key, db = null) {
+    const mem = _globalNuggetAckOp.get(key) || null;
+    const ledgerDb = _getGlobalNuggetLedgerDb(db);
+    let persisted = null;
+    if (ledgerDb) {
+        try {
+            const row = ledgerDb.prepare(
+                `SELECT op, op_gen, op_ts, remote_updated_at FROM ide_agent_global_nugget_ops WHERE key = ?`
+            ).get(key);
+            if (row && Number(row.op_gen) > 0) {
+                persisted = {
+                    gen: Number(row.op_gen),
+                    op: row.op,
+                    opTs: row.op_ts ?? null,
+                    remoteUpdatedAt: row.remote_updated_at ?? null
+                };
+            }
+        } catch {}
+    }
+    if (!persisted) return mem;
+    if (!mem) return persisted;
+    return persisted.gen >= mem.gen ? persisted : mem;
 }
 
 /**
@@ -3366,7 +3602,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
             const tombProj = tomb.project ?? null;
             const tombOpGen = Number(tomb.op_gen || 0);
             if (tombProj === null) {
-                const ack = getGlobalNuggetAckOp(tomb.key);
+                const ack = getGlobalNuggetAckOp(tomb.key, db);
                 if (ack && tombOpGen < ack.gen) {
                     clearedTombstones.push({
                         key: tomb.key,
@@ -3380,10 +3616,12 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
             }
             tombstonedScopeKeys.add(`${tombProj ?? ''}::${tomb.key}`);
             const sp = `sp_push_row_${++spSeq}`;
+            let shouldClearTombstone = false;
             try {
                 await client.query(`SAVEPOINT ${sp}`);
                 if (tombProj !== null) {
                     await client.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project = $2`, [tomb.key, tombProj]);
+                    shouldClearTombstone = true;
                 } else {
                     const tombIso = safeIsoTimestamp(tomb.deleted_at, null);
                     const delRes = tombIso
@@ -3393,23 +3631,59 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                         )
                         : await client.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL`, [tomb.key]);
                     if (delRes && delRes.rowCount > 0) {
-                        committedGlobalOps.push({ key: tomb.key, op: 'forget', opGen: tombOpGen });
-                    } else if (tombOpGen > 0) {
+                        committedGlobalOps.push({ key: tomb.key, op: 'forget', opGen: tombOpGen, opTs: tombIso });
+                        shouldClearTombstone = true;
+                    } else {
                         let pgStillPresent = false;
+                        let pgUpdatedAt = null;
                         if (tombIso) {
                             const existsRes = await client.query(
-                                `SELECT 1 FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL LIMIT 1`,
+                                `SELECT updated_at FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL LIMIT 1`,
                                 [tomb.key]
                             );
                             pgStillPresent = Boolean(existsRes && (existsRes.rowCount > 0 || (Array.isArray(existsRes.rows) && existsRes.rows.length > 0)));
+                            pgUpdatedAt = existsRes?.rows?.[0]?.updated_at ?? null;
                         }
                         if (!pgStillPresent) {
-                            committedGlobalOps.push({ key: tomb.key, op: 'forget', opGen: tombOpGen });
+                            if (tombOpGen > 0) {
+                                committedGlobalOps.push({ key: tomb.key, op: 'forget', opGen: tombOpGen, opTs: tombIso });
+                            }
+                            shouldClearTombstone = true;
+                        } else {
+                            const ack = getGlobalNuggetAckOp(tomb.key, db);
+                            const ackRemoteMs = ack?.remoteUpdatedAt ? parseUtcTimestamp(ack.remoteUpdatedAt)?.getTime() : null;
+                            const pgUpdatedMs = pgUpdatedAt ? parseUtcTimestamp(pgUpdatedAt)?.getTime() : null;
+                            if (
+                                ack &&
+                                ack.op === 'remember' &&
+                                tombOpGen > ack.gen &&
+                                ackRemoteMs !== null &&
+                                pgUpdatedMs !== null &&
+                                pgUpdatedMs === ackRemoteMs
+                            ) {
+                                const targetedDel = await client.query(
+                                    `DELETE FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL AND updated_at = $2::timestamptz`,
+                                    [tomb.key, pgUpdatedAt]
+                                );
+                                if (targetedDel && targetedDel.rowCount > 0) {
+                                    committedGlobalOps.push({ key: tomb.key, op: 'forget', opGen: tombOpGen, opTs: tombIso });
+                                    shouldClearTombstone = true;
+                                }
+                            }
+                            if (!shouldClearTombstone) {
+                                conflicts.push({
+                                    table: 'ide_agent_nugget_tombstones',
+                                    key: tomb.key,
+                                    reason: 'tombstone_delete_unmatched_remote_present'
+                                });
+                            }
                         }
                     }
                 }
                 await client.query(`RELEASE SAVEPOINT ${sp}`);
-                clearedTombstones.push({ key: tomb.key, project: tombProj });
+                if (shouldClearTombstone) {
+                    clearedTombstones.push({ key: tomb.key, project: tombProj });
+                }
             } catch (rowErr) {
                 if (isPermanentRowDataError(rowErr)) {
                     try { await client.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
@@ -3437,7 +3711,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                 continue;
             }
             if (nugProj === null) {
-                const ack = getGlobalNuggetAckOp(nug.key);
+                const ack = getGlobalNuggetAckOp(nug.key, db);
                 if (ack && nugOpGen < ack.gen) {
                     staleGlobalNuggetDeletes.push({
                         key: nug.key,
@@ -3483,14 +3757,14 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                        ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
                        SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = EXCLUDED.updated_at
                        WHERE EXCLUDED.updated_at >= COALESCE(ide_agent_nuggets.updated_at, '-infinity'::timestamptz)
-                       RETURNING id`
+                       RETURNING id, updated_at`
                     : `INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding, updated_at)
                        VALUES ($1, $2, $3, $4, $5, $6::timestamptz)
                        ON CONFLICT (key) DO UPDATE
                        SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = EXCLUDED.updated_at
                        WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
                          AND EXCLUDED.updated_at >= COALESCE(ide_agent_nuggets.updated_at, '-infinity'::timestamptz)
-                       RETURNING id`)
+                       RETURNING id, updated_at`)
                 : (schema.hasNuggetsProjectKeyIndex
                     ? `INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
                        VALUES ($1, $2, $3, $4, $5)
@@ -3533,7 +3807,13 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                     updatedAt: nug.updated_at ?? null
                 });
                 if (nugProj === null) {
-                    committedGlobalOps.push({ key: nug.key, op: 'remember', opGen: nugOpGen });
+                    committedGlobalOps.push({
+                        key: nug.key,
+                        op: 'remember',
+                        opGen: nugOpGen,
+                        opTs: nugIso,
+                        remoteUpdatedAt: res?.rows?.[0]?.updated_at ?? null
+                    });
                 }
             } else {
                 console.warn(`[sqlite-engine] PG nugget upsert skipped for project '${nugProj ?? 'global'}' key='${nug.key}' (stale timestamp or cross-project collision on legacy unique key).`);
@@ -3543,7 +3823,9 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
         await client.query('COMMIT');
 
         for (const op of committedGlobalOps) {
-            recordGlobalNuggetAckOp(op.key, op.op, op.opGen > 0 ? op.opGen : undefined);
+            if (op.opGen > 0) {
+                recordGlobalNuggetAckOp(op.key, op.op, op.opGen, op.opTs ?? null, op.remoteUpdatedAt ?? null, db);
+            }
         }
 
         // Apply SQLite sync flags strictly AFTER PG COMMIT succeeds, guarded by sync_gen
@@ -3955,6 +4237,14 @@ export function closeAllDatabases() {
     dbMetaCache.clear();
     _projectHydrationState.clear();
     _turnPinnedDbKeys.clear();
+    if (_globalStateDb) {
+        try { _globalStateDb.close(); } catch {}
+        _globalStateDb = null;
+        _globalStateDbPath = null;
+    }
+    _globalNuggetOpSeq = 0;
+    _globalNuggetTsSeq = 0;
+    _globalNuggetAckOp.clear();
     if (_turnUnpinTimer) {
         clearTimeout(_turnUnpinTimer);
         _turnUnpinTimer = null;

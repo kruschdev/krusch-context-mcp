@@ -3058,10 +3058,218 @@ test('Dual-Audit R05 Lens 2 regressions: all 7 SQLite/nugget P1 invariants', asy
 
             // Sequence B: B queues global tombstone during outage -> A remembers successfully -> B retries push (must NOT delete)
             await nuggetForget({ key: 'g_r05_seq2', project: null, active_project: 'proj_r05_b', _pool: downPool });
+            assert.ok(dbB.prepare(`SELECT 1 FROM ide_agent_nugget_tombstones WHERE key = 'g_r05_seq2' AND project IS NULL`).get(), 'dbB must own pending global tombstone before replay');
             await nuggetRemember({ key: 'g_r05_seq2', value: 'newer-live-val', kind: 'user', project: 'proj_r05_a', _embedding: [1, 0, 0, 0], _pool: upPool });
             await pushProjectMemory('proj_r05_b', dbB, upPool);
             assert.strictEqual(remoteGlobal.get('g_r05_seq2')?.value, 'newer-live-val', 'Stale queued global tombstone from proj B must NOT delete newer acked global remember from proj A');
             assert.strictEqual(dbB.prepare(`SELECT 1 FROM ide_agent_nugget_tombstones WHERE key = 'g_r05_seq2' AND project IS NULL`).get(), undefined, 'Superseded local pending global tombstone should be cleaned up');
+        }
+
+        // R06-L2 Regressions (Astra #1..#5, Carbon #1..#4)
+        {
+            const r06ProjRoot = path.join(tmpDir, 'r06_projects');
+            const pA = path.join(r06ProjRoot, 'proj_r06_a');
+            const pB = path.join(r06ProjRoot, 'proj_r06_b');
+            fs.mkdirSync(pA, { recursive: true });
+            fs.mkdirSync(pB, { recursive: true });
+            process.env.KRUSCH_PROJECTS_DIR = r06ProjRoot;
+            delete process.env.SQLITE_PATH;
+            closeAllDatabases();
+
+            const downPool = {
+                connect: async () => { throw new Error('PG down'); },
+                query: async () => { throw new Error('PG down'); }
+            };
+
+            // 1. [Astra #1] Previously forgotten global key where both initial SQLite opens fail, PG fails, fallback reopen succeeds
+            const failOpenDir = path.join(r06ProjRoot, 'proj_r06_failopen');
+            const failAgentPath = path.join(failOpenDir, '.agent');
+            fs.mkdirSync(failOpenDir, { recursive: true });
+            const liveUpPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async () => ({ rows: [{ id: 1 }], rowCount: 1 })
+                }),
+                query: async () => ({ rows: [{ key: 'g_r06_fb' }], rowCount: 1 })
+            };
+            await nuggetForget({ key: 'g_r06_fb', project: null, active_project: 'proj_r06_failopen', _pool: liveUpPool });
+            closeAllDatabases();
+            fs.rmSync(failAgentPath, { recursive: true, force: true });
+            // Temporarily block `.agent` as a regular file so initial SQLite opens fail, then restore before fallback reopen
+            fs.writeFileSync(failAgentPath, 'block-open');
+            let origWarn = console.warn;
+            console.warn = (...args) => {
+                if (String(args[0] || '').includes('PostgreSQL unavailable') && fs.existsSync(failAgentPath) && fs.statSync(failAgentPath).isFile()) {
+                    fs.unlinkSync(failAgentPath);
+                }
+            };
+            try {
+                await nuggetRemember({
+                    key: 'g_r06_fb',
+                    value: 'fallback-after-forget',
+                    kind: 'user',
+                    project: 'proj_r06_failopen',
+                    _embedding: [1, 0, 0, 0],
+                    _pool: downPool
+                });
+            } finally {
+                console.warn = origWarn;
+            }
+            const fbDb = await getProjectDb('proj_r06_failopen', { hydrate: false });
+            assert.strictEqual(
+                fbDb.prepare(`SELECT value FROM ide_agent_nuggets WHERE key = 'g_r06_fb' AND project IS NULL`).get()?.value,
+                'fallback-after-forget',
+                'Fallback global write must persist even when initial SQLite opens failed after a prior global forget'
+            );
+
+            // 2. [Astra #2 / Carbon #4] Cold getProjectDb with blocked hydration + closeAllDatabases returns null (never closed handle)
+            closeAllDatabases();
+            const { createRequire } = await import('node:module');
+            const req = createRequire(import.meta.url);
+            const pgMod = req('pg');
+            const PgPoolCtor = pgMod.Pool || pgMod.default?.Pool;
+            const origPgProtoConnect = PgPoolCtor.prototype.connect;
+            let releaseHydrate;
+            const hydrateGate = new Promise((resolve) => { releaseHydrate = resolve; });
+            let enteredHydrate;
+            const hydrateEntered = new Promise((resolve) => { enteredHydrate = resolve; });
+            const prevDbUrl = process.env.DATABASE_URL;
+            process.env.DATABASE_URL = 'postgres://127.0.0.1:1/nonexistent_test';
+            PgPoolCtor.prototype.connect = async function () {
+                enteredHydrate();
+                await hydrateGate;
+                throw new Error('aborted hydration');
+            };
+            let coldHandle;
+            try {
+                const coldPromise = getProjectDb('proj_r06_cold');
+                await hydrateEntered;
+                closeAllDatabases();
+                releaseHydrate();
+                coldHandle = await coldPromise;
+            } finally {
+                PgPoolCtor.prototype.connect = origPgProtoConnect;
+                if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+                else process.env.DATABASE_URL = prevDbUrl;
+            }
+            assert.strictEqual(coldHandle, null, 'Cold getProjectDb invalidated by closeAllDatabases during hydration must return null');
+
+            // Closed cached handle must be treated as stale and reopened cleanly
+            const reopenHandle = await getProjectDb('proj_r06_a', { hydrate: false });
+            reopenHandle.close();
+            const freshHandle = await getProjectDb('proj_r06_a', { hydrate: false });
+            assert.ok(freshHandle && freshHandle.isOpen === true, 'Closed cached handle must be evicted and reopened');
+
+            // 3. [Astra #3 / Carbon #2] Simulated restart preserves global ack/deletion watermark and prevents resurrection
+            closeAllDatabases();
+            const remoteR06 = new Map();
+            const r06Pool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql, params) => {
+                        if (sql.includes('information_schema.columns')) return { rows: baseSchemaRows };
+                        if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                        if (sql.includes('format_type(a.atttypid')) return { rows: [] };
+                        if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                            const updatedAt = params[5] || new Date().toISOString();
+                            remoteR06.set(params[1], { value: params[2], updatedAt });
+                            return { rows: [{ id: 1, updated_at: updatedAt }], rowCount: 1 };
+                        }
+                        if (sql.includes('SELECT updated_at FROM ide_agent_nuggets')) {
+                            const row = remoteR06.get(params[0]);
+                            return row ? { rows: [{ updated_at: row.updatedAt }], rowCount: 1 } : { rows: [], rowCount: 0 };
+                        }
+                        if (sql.includes('DELETE FROM ide_agent_nuggets') && sql.includes('project IS NULL')) {
+                            const row = remoteR06.get(params[0]);
+                            if (!row) return { rows: [], rowCount: 0 };
+                            if (params.length > 1 && sql.includes('updated_at <=') && Date.parse(row.updatedAt) > Date.parse(params[1])) {
+                                return { rows: [], rowCount: 0 };
+                            }
+                            if (params.length > 1 && sql.includes('updated_at =') && Date.parse(row.updatedAt) !== Date.parse(params[1])) {
+                                return { rows: [], rowCount: 0 };
+                            }
+                            remoteR06.delete(params[0]);
+                            return { rows: [{ key: params[0] }], rowCount: 1 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    }
+                }),
+                query: async (sql, params) => {
+                    if (sql.includes('DELETE FROM ide_agent_nuggets') && sql.includes('project IS NULL')) {
+                        const existed = remoteR06.delete(params[0]);
+                        return { rows: existed ? [{ key: params[0] }] : [], rowCount: existed ? 1 : 0 };
+                    }
+                    return { rows: [], rowCount: 0 };
+                }
+            };
+            await nuggetRemember({ key: 'g_r06_restart', value: 'old-offline', kind: 'user', project: 'proj_r06_a', _embedding: [1, 0, 0, 0], _pool: downPool });
+            await nuggetForget({ key: 'g_r06_restart', project: null, active_project: 'proj_r06_b', _pool: r06Pool });
+            // Simulate full restart (closes DB caches + clears in-memory ack map & op seq)
+            closeAllDatabases();
+            const dbARestart = await getProjectDb('proj_r06_a', { hydrate: false });
+            await pushProjectMemory('proj_r06_a', dbARestart, r06Pool);
+            assert.strictEqual(remoteR06.has('g_r06_restart'), false, 'Pre-restart offline global write must NOT resurrect post-restart forget');
+            assert.strictEqual(dbARestart.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = 'g_r06_restart' AND project IS NULL`).get(), undefined);
+
+            // 4. [Astra #4 / Carbon #1] Legacy op_gen=0 row pushed from A must NOT outrank newer offline forget from B
+            const dbBLegacy = await getProjectDb('proj_r06_b', { hydrate: false });
+            dbARestart.prepare(`
+                INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                VALUES ('g_r06_legacy', NULL, 'legacy-val', 'user', '[1,0,0,0]', '2026-01-01T00:00:00.000Z', 0, 0)
+            `).run();
+            await nuggetForget({ key: 'g_r06_legacy', project: null, active_project: 'proj_r06_b', _pool: downPool });
+            await pushProjectMemory('proj_r06_a', dbARestart, r06Pool);
+            assert.strictEqual(remoteR06.get('g_r06_legacy')?.value, 'legacy-val');
+            await pushProjectMemory('proj_r06_b', dbBLegacy, r06Pool);
+            assert.strictEqual(remoteR06.has('g_r06_legacy'), false, 'Newer offline forget from B must delete legacy op_gen=0 row pushed by A');
+
+            // 5. [Astra #5 / Carbon #3] PG clock +2s ahead:
+            // (a) With PG returning updated_at, remember+forget aligns via shared monotonic watermark
+            const skewedStore = new Map();
+            const skewedAlignedPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql, params) => {
+                        if (sql.includes('information_schema.columns')) return { rows: baseSchemaRows };
+                        if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                        if (sql.includes('format_type(a.atttypid')) return { rows: [] };
+                        if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                            const serverTs = new Date(Date.now() + 2000).toISOString();
+                            skewedStore.set(params[1], { value: params[2], updatedAt: serverTs });
+                            return { rows: [{ id: 1, updated_at: serverTs }], rowCount: 1 };
+                        }
+                        if (sql.includes('SELECT updated_at FROM ide_agent_nuggets')) {
+                            const row = skewedStore.get(params[0]);
+                            return row ? { rows: [{ updated_at: row.updatedAt }], rowCount: 1 } : { rows: [], rowCount: 0 };
+                        }
+                        if (sql.includes('DELETE FROM ide_agent_nuggets') && sql.includes('project IS NULL')) {
+                            const row = skewedStore.get(params[0]);
+                            if (!row) return { rows: [], rowCount: 0 };
+                            if (sql.includes('updated_at <=') && Date.parse(row.updatedAt) > Date.parse(params[1])) return { rows: [], rowCount: 0 };
+                            if (sql.includes('updated_at =') && Date.parse(row.updatedAt) !== Date.parse(params[1])) return { rows: [], rowCount: 0 };
+                            skewedStore.delete(params[0]);
+                            return { rows: [{ key: params[0] }], rowCount: 1 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    }
+                }),
+                query: async () => { throw new Error('PG down'); }
+            };
+            await nuggetRemember({ key: 'g_r06_skew_ok', value: 'v1', kind: 'user', project: 'proj_r06_a', _embedding: [1, 0, 0, 0], _pool: skewedAlignedPool });
+            await nuggetForget({ key: 'g_r06_skew_ok', project: null, active_project: 'proj_r06_a', _pool: downPool });
+            await pushProjectMemory('proj_r06_a', dbARestart, skewedAlignedPool);
+            assert.strictEqual(skewedStore.has('g_r06_skew_ok'), false, 'Clock-skewed remember+forget with server updated_at must delete the row');
+
+            // (b) When guarded DELETE returns 0 rows and PG row is STILL present (unproven skew), tombstone MUST stay pending
+            skewedStore.set('g_r06_skew_keep', { value: 'still-here', updatedAt: new Date(Date.now() + 5000).toISOString() });
+            await nuggetForget({ key: 'g_r06_skew_keep', project: null, active_project: 'proj_r06_a', _pool: downPool });
+            const skewPush = await pushProjectMemory('proj_r06_a', dbARestart, skewedAlignedPool);
+            assert.strictEqual(skewedStore.has('g_r06_skew_keep'), true);
+            assert.ok(
+                dbARestart.prepare(`SELECT 1 FROM ide_agent_nugget_tombstones WHERE key = 'g_r06_skew_keep' AND project IS NULL`).get(),
+                'Tombstone must NOT be cleared when guarded DELETE returned 0 rows while PG row is still present'
+            );
+            assert.ok(Array.isArray(skewPush.conflicts) && skewPush.conflicts.some((c) => c.key === 'g_r06_skew_keep'));
         }
     } finally {
         setStorageMode(prevMode);

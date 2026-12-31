@@ -10,6 +10,7 @@ import {
     withDbSyncLock,
     withGlobalNuggetLock,
     nextGlobalNuggetOpGen,
+    nextGlobalNuggetOpTs,
     recordGlobalNuggetAckOp
 } from './sqlite-engine.js';
 import { getStorageMode } from './storage-adapter.js';
@@ -271,9 +272,9 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
         let localDb = snapDb;
         let preSnapshot = null;
         let preTombstone = null;
-        let forgetGenBefore = 0;
-        const opGen = pgProject === null ? nextGlobalNuggetOpGen() : 0;
-        const opTs = new Date().toISOString();
+        let forgetGenBefore = getNuggetForgetGen(snapDb, pgProject, key);
+        const opGen = pgProject === null ? nextGlobalNuggetOpGen(snapDb) : 0;
+        const opTs = pgProject === null ? nextGlobalNuggetOpTs(key, snapDb) : new Date().toISOString();
         if (cacheProject && localDb && isSqliteDbOpen(localDb)) {
             try {
                 preSnapshot = pgProject !== null
@@ -284,37 +285,85 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                         `SELECT value, kind, embedding, updated_at, pg_synced FROM ide_agent_nuggets WHERE key = ? AND project IS NULL LIMIT 1`
                     ).get(key) || null);
                 preTombstone = readNuggetTombstoneSnapshot(localDb, key, pgProject);
-                forgetGenBefore = getNuggetForgetGen(snapDb, pgProject, key);
             } catch {}
         }
 
         let client = null;
         let pgErr = null;
+        let remoteUpdatedAt = null;
         try {
             client = await _pool.connect();
             try {
-                await client.query(`
-                    INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
-                    VALUES ($1, $2, $3, $4, $5::vector)
-                    ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
-                    SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
-                    RETURNING id
-                `, [pgProject, key, resolvedValue, kind, embeddingStr]);
+                let upsertRes;
+                if (pgProject === null) {
+                    try {
+                        upsertRes = await client.query(`
+                            INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding, updated_at)
+                            VALUES ($1, $2, $3, $4, $5::vector, $6::timestamptz)
+                            ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                            SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = EXCLUDED.updated_at
+                            RETURNING id, updated_at
+                        `, [pgProject, key, resolvedValue, kind, embeddingStr, opTs]);
+                    } catch (tsColErr) {
+                        if (tsColErr?.code !== '42703') throw tsColErr;
+                        upsertRes = await client.query(`
+                            INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
+                            VALUES ($1, $2, $3, $4, $5::vector)
+                            ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                            SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
+                            RETURNING id
+                        `, [pgProject, key, resolvedValue, kind, embeddingStr]);
+                    }
+                } else {
+                    upsertRes = await client.query(`
+                        INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
+                        VALUES ($1, $2, $3, $4, $5::vector)
+                        ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                        SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
+                        RETURNING id
+                    `, [pgProject, key, resolvedValue, kind, embeddingStr]);
+                }
+                remoteUpdatedAt = upsertRes?.rows?.[0]?.updated_at ?? null;
             } catch (conflictErr) {
                 if (conflictErr?.code !== '42P10') throw conflictErr;
-                const legacyRes = await client.query(`
-                    INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
-                    VALUES ($1, $2, $3, $4, $5::vector)
-                    ON CONFLICT (key) DO UPDATE
-                    SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
-                    WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
-                    RETURNING id
-                `, [pgProject, key, resolvedValue, kind, embeddingStr]);
+                let legacyRes;
+                if (pgProject === null) {
+                    try {
+                        legacyRes = await client.query(`
+                            INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding, updated_at)
+                            VALUES ($1, $2, $3, $4, $5::vector, $6::timestamptz)
+                            ON CONFLICT (key) DO UPDATE
+                            SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = EXCLUDED.updated_at
+                            WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
+                            RETURNING id, updated_at
+                        `, [pgProject, key, resolvedValue, kind, embeddingStr, opTs]);
+                    } catch (tsColErr) {
+                        if (tsColErr?.code !== '42703') throw tsColErr;
+                        legacyRes = await client.query(`
+                            INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
+                            VALUES ($1, $2, $3, $4, $5::vector)
+                            ON CONFLICT (key) DO UPDATE
+                            SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
+                            WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
+                            RETURNING id
+                        `, [pgProject, key, resolvedValue, kind, embeddingStr]);
+                    }
+                } else {
+                    legacyRes = await client.query(`
+                        INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
+                        VALUES ($1, $2, $3, $4, $5::vector)
+                        ON CONFLICT (key) DO UPDATE
+                        SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
+                        WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
+                        RETURNING id
+                    `, [pgProject, key, resolvedValue, kind, embeddingStr]);
+                }
                 if (!legacyRes || (legacyRes.rowCount === 0 && (!Array.isArray(legacyRes.rows) || legacyRes.rows.length === 0))) {
                     const dupErr = new Error(`Nugget key '${key}' collides with another project on legacy global UNIQUE(key) constraint; run db/migrate_v21_sync_parity.sql.`);
                     dupErr.code = '23505';
                     throw dupErr;
                 }
+                remoteUpdatedAt = legacyRes?.rows?.[0]?.updated_at ?? null;
             }
         } catch (err) {
             pgErr = err;
@@ -328,13 +377,13 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
 
         if (!pgErr) {
             if (pgProject === null) {
-                recordGlobalNuggetAckOp(key, 'remember', opGen);
+                recordGlobalNuggetAckOp(key, 'remember', opGen, opTs, remoteUpdatedAt, snapDb);
             }
-            // Refresh local SQLite cache using non-hydrating reopen when holding globalNuggetLock
-            // to prevent AB-BA deadlocks on shared SQLITE_PATH handles.
+            // Refresh local SQLite cache using non-hydrating reopen inside withDbSyncLock
+            // to prevent AB-BA deadlocks and self-deadlock on cached closed handles.
             if (cacheProject) {
                 try {
-                    localDb = await ensureOpenProjectDb(localDb, cacheProject, { hydrate: pgProject !== null });
+                    localDb = await ensureOpenProjectDb(localDb, cacheProject, { hydrate: false });
                     if (localDb && isSqliteDbOpen(localDb)) {
                         const genChanged =
                             getNuggetForgetGen(snapDb, pgProject, key) !== forgetGenBefore ||
@@ -414,7 +463,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
         }
 
         console.warn(`[nuggets-engine] PostgreSQL unavailable for nugget '${key}': ${pgErr?.message || pgErr}`);
-        localDb = await ensureOpenProjectDb(localDb, fallbackProject, { hydrate: pgProject !== null });
+        localDb = await ensureOpenProjectDb(localDb, fallbackProject, { hydrate: false });
         if (localDb && isSqliteDbOpen(localDb)) {
             // Preserve global NULL scope for user/agent nuggets; never coerce them into fallbackProject
             const genChanged =
@@ -847,7 +896,7 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
     let deletedPg = false;
     let pgError = null;
 
-    const sqliteLookupProject = targetProject || detectCurrentProject() || 'default';
+    const sqliteLookupProject = targetProject || explicitProject || detectCurrentProject() || 'default';
     let initialDb = null;
     if (sqliteLookupProject) {
         try {
@@ -862,8 +911,8 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
     // and persist tombstone until PG delete is acknowledged.
     let candidateDb = initialDb;
     const runForgetAttempt = async (activeDb) => {
-        const opGen = targetProject === null ? nextGlobalNuggetOpGen() : 0;
-        const opTs = new Date().toISOString();
+        const opGen = targetProject === null ? nextGlobalNuggetOpGen(activeDb) : 0;
+        const opTs = targetProject === null ? nextGlobalNuggetOpTs(key, activeDb) : new Date().toISOString();
         bumpNuggetForgetGen(activeDb, targetProject, key);
         if (targetProject !== null && initialDb && activeDb !== initialDb) {
             bumpNuggetForgetGen(initialDb, targetProject, key);
@@ -895,7 +944,7 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
                     deletedPg = true;
                 }
                 if (targetProject === null) {
-                    recordGlobalNuggetAckOp(key, 'forget', opGen);
+                    recordGlobalNuggetAckOp(key, 'forget', opGen, opTs, null, activeDb);
                 }
                 const postDeleteDb = await ensureOpenProjectDb(activeDb, sqliteLookupProject, { hydrate: false });
                 if (postDeleteDb && isSqliteDbOpen(postDeleteDb)) {
