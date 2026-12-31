@@ -277,8 +277,8 @@ function _hasDirtyRowsForProject(db, projectName) {
     if (!db) return false;
     try {
         const dirtyMem = projectName
-            ? db.prepare(`SELECT 1 FROM ide_agent_memory WHERE (pg_id IS NULL OR COALESCE(pg_synced, 0) = 0) AND (project = ? OR project IS NULL) LIMIT 1`).get(projectName)
-            : db.prepare(`SELECT 1 FROM ide_agent_memory WHERE (pg_id IS NULL OR COALESCE(pg_synced, 0) = 0) AND project IS NULL LIMIT 1`).get();
+            ? db.prepare(`SELECT 1 FROM ide_agent_memory WHERE COALESCE(pg_synced, 0) = 0 AND (project = ? OR project IS NULL) LIMIT 1`).get(projectName)
+            : db.prepare(`SELECT 1 FROM ide_agent_memory WHERE COALESCE(pg_synced, 0) = 0 AND project IS NULL LIMIT 1`).get();
         if (dirtyMem) return true;
         const dirtyNug = projectName
             ? db.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE COALESCE(pg_synced, 0) = 0 AND (project = ? OR project IS NULL) LIMIT 1`).get(projectName)
@@ -1668,16 +1668,20 @@ async function refreshPgEmbedDim(client, schemaInfo, useSavepoint = false) {
         const dimMatch = vecType.match(/^vector\((\d+)\)$/i);
         if (dimMatch) {
             schemaInfo.embedDim = Number(dimMatch[1]);
-        } else if (vecType === 'vector') {
-            schemaInfo.embedDim = null;
+            return { conclusive: true, embedDim: schemaInfo.embedDim };
         }
+        if (vecType === 'vector') {
+            schemaInfo.embedDim = null;
+            return { conclusive: true, embedDim: null };
+        }
+        return { conclusive: false, embedDim: schemaInfo.embedDim };
     } catch {
         if (useSavepoint) {
             try { await client.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
             try { await client.query(`RELEASE SAVEPOINT ${sp}`); } catch {}
         }
+        return { conclusive: false, embedDim: schemaInfo.embedDim };
     }
-    return schemaInfo.embedDim;
 }
 
 function isPermanentRowDataError(err) {
@@ -2182,17 +2186,20 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
         `);
         const reconcilePgId = db.prepare(`
             UPDATE ide_agent_memory
-            SET pg_id = ?, sync_uuid = COALESCE(NULLIF(sync_uuid, ''), ?), project = COALESCE(project, ?)
+            SET pg_id = ?, sync_uuid = COALESCE(NULLIF(sync_uuid, ''), ?), project = COALESCE(project, ?),
+                pg_synced = CASE WHEN pg_synced = -1 THEN 1 ELSE pg_synced END
             WHERE id = ? AND pg_id IS NULL
         `);
         const reconcileChangedPgId = db.prepare(`
             UPDATE ide_agent_memory
-            SET pg_id = ?, project = COALESCE(project, ?)
+            SET pg_id = ?, project = COALESCE(project, ?),
+                pg_synced = CASE WHEN pg_synced = -1 THEN 1 ELSE pg_synced END
             WHERE id = ? AND sync_uuid = ? AND (project = ? OR project IS NULL)
         `);
         const clearPgIdStmt = db.prepare(`
             UPDATE ide_agent_memory
-            SET pg_id = NULL
+            SET pg_id = NULL,
+                pg_synced = CASE WHEN COALESCE(pg_synced, 0) = 1 THEN -1 ELSE pg_synced END
             WHERE id = ? AND (project = ? OR project IS NULL)
         `);
         const updateSyncedMem = db.prepare(`
@@ -2280,7 +2287,7 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                     }
                     const holder = localIdByPgId.get(pgIdStr);
                     if (holder && (!uuidMatch || Number(holder.id) !== Number(uuidMatch.id))) {
-                        if (!holder.sync_uuid || String(holder.sync_uuid) !== remoteSyncUuid) {
+                        if (uuidMatch || (holder.sync_uuid && String(holder.sync_uuid) !== remoteSyncUuid)) {
                             idsToClearPgId.add(Number(holder.id));
                         }
                     }
@@ -2342,6 +2349,9 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                         if (uuidMatch.pg_id === null || uuidMatch.pg_id === undefined) {
                             reconcilePgId.run(pgIdStr, remoteSyncUuid, projectName, uuidMatch.id);
                             uuidMatch.pg_id = pgIdStr;
+                            if (Number(uuidMatch.pg_synced) === -1) {
+                                uuidMatch.pg_synced = 1;
+                            }
                             if (pgKey !== null) {
                                 pgToLocalId.set(pgKey, Number(uuidMatch.id));
                             }
@@ -2729,13 +2739,15 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
         const skippedRows = [];
         let spSeq = 0;
         let dimRefreshedForPush = false;
+        let dimRefreshConclusive = false;
 
         // 1a. Push unsynced new episodic memories + any dirty rows whose legacy pg_id mismatches PG id type
+        // Exclude quarantined displaced clean rows (pg_synced = -1) awaiting partial-page UUID reconciliation.
         const unsyncedMems = db.prepare(`
             SELECT id, category, content, tags, embedding, status, supersedes_id, superseded_by,
                    invalidated_reason, provenance, valid_until, sync_uuid, sync_gen, remote_updated_at, created_at, updated_at
             FROM ide_agent_memory
-            WHERE pg_id IS NULL AND (project = ? OR project IS NULL)
+            WHERE pg_id IS NULL AND COALESCE(pg_synced, 0) = 0 AND (project = ? OR project IS NULL)
             ORDER BY id ASC
         `).all(projectName);
 
@@ -2812,16 +2824,39 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
             const groupUpdates = groupEntries.filter((e) => e.kind === 'update').map((e) => e.mem).sort((a, b) => Number(a.id) - Number(b.id));
 
             // Refresh PG embedDim capability once before any destructive dimension-mismatch nulling
-            if (!dimRefreshedForPush && schema.embedDim) {
+            let groupDimDeferred = false;
+            if (schema.embedDim) {
                 const anyMismatch = [...groupInserts, ...groupUpdates].some((m) => {
                     if (!m.embedding) return false;
                     const s = m.embedding.startsWith('[') ? m.embedding : `[${m.embedding}]`;
                     return !isVectorDimCompatible(s, schema.embedDim);
                 });
                 if (anyMismatch) {
-                    await refreshPgEmbedDim(client, schema, true);
-                    dimRefreshedForPush = true;
+                    if (!dimRefreshedForPush) {
+                        const probe = await refreshPgEmbedDim(client, schema, true);
+                        dimRefreshedForPush = true;
+                        dimRefreshConclusive = Boolean(probe?.conclusive);
+                    }
+                    if (!dimRefreshConclusive) {
+                        groupDimDeferred = true;
+                        for (const m of [...groupInserts, ...groupUpdates]) {
+                            if (!m.embedding) continue;
+                            const s = m.embedding.startsWith('[') ? m.embedding : `[${m.embedding}]`;
+                            if (!isVectorDimCompatible(s, schema.embedDim)) {
+                                skippedRows.push({
+                                    table: 'ide_agent_memory',
+                                    id: m.id,
+                                    code: 'DIM_PROBE_INCONCLUSIVE',
+                                    error: 'Skipped push because PG vector dimension probe failed or was inconclusive'
+                                });
+                            }
+                        }
+                        console.warn(`[sqlite-engine] Deferred memory group for '${projectName}' because PG embedDim probe was inconclusive; preserving local vectors and pg_synced=0.`);
+                    }
                 }
+            }
+            if (groupDimDeferred) {
+                continue;
             }
 
             const sp = `sp_push_row_${++spSeq}`;
@@ -2843,7 +2878,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                         embedStr = `[${embedStr}]`;
                     }
                     let insertDimCleared = false;
-                    if (embedStr && !isVectorDimCompatible(embedStr, schema.embedDim)) {
+                    if (embedStr && dimRefreshConclusive && !isVectorDimCompatible(embedStr, schema.embedDim)) {
                         embedStr = null;
                         insertDimCleared = true;
                     }
@@ -2908,26 +2943,26 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                         'embedding = EXCLUDED.embedding'
                     ];
                     if (schema.hasStatus) {
-                        conflictSets.push(`status = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status = 'ACTIVE' THEN ide_agent_memory.status ELSE EXCLUDED.status END`);
+                        conflictSets.push(`status = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status <> ide_agent_memory.status THEN ide_agent_memory.status ELSE EXCLUDED.status END`);
                     }
                     if (schema.hasSupersedesId) {
                         conflictSets.push(
                             schema.hasStatus
-                                ? `supersedes_id = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status = 'ACTIVE' THEN ide_agent_memory.supersedes_id ELSE COALESCE(EXCLUDED.supersedes_id, ide_agent_memory.supersedes_id) END`
+                                ? `supersedes_id = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status <> ide_agent_memory.status THEN ide_agent_memory.supersedes_id ELSE COALESCE(EXCLUDED.supersedes_id, ide_agent_memory.supersedes_id) END`
                                 : `supersedes_id = COALESCE(EXCLUDED.supersedes_id, ide_agent_memory.supersedes_id)`
                         );
                     }
                     if (schema.hasSupersededBy) {
                         conflictSets.push(
                             schema.hasStatus
-                                ? `superseded_by = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status = 'ACTIVE' THEN ide_agent_memory.superseded_by ELSE COALESCE(EXCLUDED.superseded_by, ide_agent_memory.superseded_by) END`
+                                ? `superseded_by = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status <> ide_agent_memory.status THEN ide_agent_memory.superseded_by ELSE COALESCE(EXCLUDED.superseded_by, ide_agent_memory.superseded_by) END`
                                 : `superseded_by = COALESCE(EXCLUDED.superseded_by, ide_agent_memory.superseded_by)`
                         );
                     }
                     if (schema.hasInvalidatedReason) {
                         conflictSets.push(
                             schema.hasStatus
-                                ? `invalidated_reason = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status = 'ACTIVE' THEN ide_agent_memory.invalidated_reason ELSE EXCLUDED.invalidated_reason END`
+                                ? `invalidated_reason = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status <> ide_agent_memory.status THEN ide_agent_memory.invalidated_reason ELSE EXCLUDED.invalidated_reason END`
                                 : `invalidated_reason = EXCLUDED.invalidated_reason`
                         );
                     }
@@ -2936,7 +2971,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                     if (schema.hasUpdatedAt) conflictSets.push('updated_at = CURRENT_TIMESTAMP');
 
                     const conflictWhere = schema.hasStatus
-                        ? ` WHERE NOT (ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status = 'ACTIVE')`
+                        ? ` WHERE NOT (ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status <> ide_agent_memory.status)`
                         : '';
                     const conflictClause = (schema.hasSyncUuid && schema.hasSyncUuidUniqueIndex && mem.sync_uuid)
                         ? ` ON CONFLICT (COALESCE(project, ''), sync_uuid) WHERE sync_uuid IS NOT NULL DO UPDATE SET ${conflictSets.join(', ')}${conflictWhere}`
@@ -2968,10 +3003,10 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                     }
                     const returnedStatus = res.rows[0].status ? String(res.rows[0].status).trim().toUpperCase() : null;
                     const localStatus = String(mem.status || 'ACTIVE').trim().toUpperCase();
-                    if (returnedStatus && (returnedStatus === 'INVALIDATED' || returnedStatus === 'SUPERSEDED') && localStatus === 'ACTIVE') {
+                    if (returnedStatus && (returnedStatus === 'INVALIDATED' || returnedStatus === 'SUPERSEDED') && localStatus !== returnedStatus) {
                         groupFailed = true;
                         groupConflicts.push({ id: mem.id, pgId: String(res.rows[0].id), reason: 'terminal_remote_conflict' });
-                        console.warn(`[sqlite-engine] PG INSERT preserved terminal remote row (${returnedStatus}) for local ACTIVE row #${mem.id}; keeping pg_synced=0.`);
+                        console.warn(`[sqlite-engine] PG INSERT preserved terminal remote row (${returnedStatus}) for local ${localStatus} row #${mem.id}; keeping pg_synced=0.`);
                         break;
                     }
                     if (insertDimCleared) {
@@ -3018,7 +3053,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                             embedStr = `[${embedStr}]`;
                         }
                         let dirtyDimCleared = false;
-                        if (embedStr && !isVectorDimCompatible(embedStr, schema.embedDim)) {
+                        if (embedStr && dimRefreshConclusive && !isVectorDimCompatible(embedStr, schema.embedDim)) {
                             embedStr = null;
                             dirtyDimCleared = true;
                         }
@@ -3092,8 +3127,8 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                         if (schema.hasUpdatedAt && mem.remote_updated_at) {
                             vals.push(mem.remote_updated_at);
                             whereClause += ` AND updated_at <= $${vals.length}::timestamptz`;
-                        } else if (schema.hasUpdatedAt && schema.hasStatus) {
-                            // Unversioned dirty local rows without a remote watermark must never overwrite terminal remote state
+                        } else if (schema.hasStatus) {
+                            // Unversioned dirty local rows (no updated_at column or missing remote watermark) must never overwrite terminal remote state
                             whereClause += ` AND status = 'ACTIVE'`;
                         }
 
@@ -3248,10 +3283,20 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
             }
             if (embedStr && !isVectorDimCompatible(embedStr, schema.embedDim)) {
                 if (!dimRefreshedForPush) {
-                    await refreshPgEmbedDim(client, schema, true);
+                    const probe = await refreshPgEmbedDim(client, schema, true);
                     dimRefreshedForPush = true;
+                    dimRefreshConclusive = Boolean(probe?.conclusive);
                 }
                 if (!isVectorDimCompatible(embedStr, schema.embedDim)) {
+                    if (!dimRefreshConclusive) {
+                        skippedRows.push({
+                            table: 'ide_agent_nuggets',
+                            key: nug.key,
+                            code: 'DIM_PROBE_INCONCLUSIVE',
+                            error: 'Skipped nugget push because PG vector dimension probe failed or was inconclusive'
+                        });
+                        continue;
+                    }
                     embedStr = null;
                 }
             }

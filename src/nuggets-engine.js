@@ -18,11 +18,26 @@ function isPermanentPgError(err) {
     return code.startsWith('22') || code.startsWith('23') || code.startsWith('42');
 }
 
-function shouldQueryLocalSqlite(targetProject, kinds, pgFailed = false, mode = getStorageMode()) {
+function shouldQueryLocalSqlite(targetProject, kinds) {
     if (!targetProject) return false;
     if (!Array.isArray(kinds) || kinds.length === 0) return true;
-    if (pgFailed || mode === 'sqlite') return kinds.some((k) => VALID_KINDS.has(k));
-    return kinds.includes('project');
+    return kinds.some((k) => VALID_KINDS.has(k));
+}
+
+function isSqliteDbOpen(db) {
+    if (!db) return false;
+    if (typeof db.isOpen === 'boolean') return db.isOpen;
+    return true;
+}
+
+async function ensureOpenProjectDb(existingDb, projectName) {
+    if (!projectName) return null;
+    if (existingDb && isSqliteDbOpen(existingDb)) return existingDb;
+    try {
+        return await getProjectDb(projectName);
+    } catch {
+        return null;
+    }
 }
 
 function isDirtyLocalNugget(row) {
@@ -145,18 +160,11 @@ function validatePositiveLimit(limit, defaultVal = 3) {
     return Math.min(num, 100);
 }
 
-function nuggetDedupKey(row, targetProject = null) {
-    const kind = row.kind || 'project';
-    if (kind === 'project') {
-        const src = String(row.source || '');
-        const scope = row.project
-            ?? (src.startsWith('sqlite:') ? src.slice(7) : null)
-            ?? targetProject
-            ?? '';
-        return `project:${scope}:${row.key}`;
+function nuggetIdentityKey(row) {
+    if (row?.project !== null && row?.project !== undefined && row?.project !== '') {
+        return `${row.project}::${row.key}`;
     }
-    const scope = row.project ?? 'global';
-    return `${kind}:${scope}:${row.key}`;
+    return `__global__::${row.key}`;
 }
 
 function toUtcMs(raw) {
@@ -223,166 +231,175 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
         }
     }
 
-    // Snapshot local cache row, tombstone, and forget generation BEFORE awaiting the remote PG upsert
-    // so pre-existing outage edits/tombstones are cleared on recovery while concurrent edits or forgets survive.
-    let preSnapshot = null;
-    let preTombstone = null;
-    let forgetGenBefore = 0;
-    let snapDb = null;
-    if (cacheProject) {
+    // Acquire dbSyncLock BEFORE borrowing a PG client so lock order is strictly dbSyncLock -> pgClient
+    // across nuggetRemember, nuggetForget, and pushProjectMemory (prevents deadlock, recovery-vs-tombstone
+    // races, and concurrent-forget resurrection).
+    const fallbackProject = targetProject || defaultProject;
+    const lockProject = cacheProject || fallbackProject;
+    let initialDb = null;
+    if (lockProject) {
         try {
-            snapDb = await getProjectDb(cacheProject);
-            if (snapDb) {
-                preSnapshot = pgProject !== null
-                    ? (snapDb.prepare(
-                        `SELECT value, kind, embedding, updated_at, pg_synced FROM ide_agent_nuggets WHERE key = ? AND project = ? LIMIT 1`
-                    ).get(key, pgProject) || null)
-                    : (snapDb.prepare(
-                        `SELECT value, kind, embedding, updated_at, pg_synced FROM ide_agent_nuggets WHERE key = ? AND project IS NULL LIMIT 1`
-                    ).get(key) || null);
-                preTombstone = readNuggetTombstoneSnapshot(snapDb, key, pgProject);
-                forgetGenBefore = getNuggetForgetGen(snapDb, pgProject, key);
-            }
+            initialDb = await getProjectDb(lockProject);
         } catch {}
     }
 
-    let client = null;
-    let pgErr = null;
-    try {
-        client = await _pool.connect();
-        try {
-            await client.query(`
-                INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
-                VALUES ($1, $2, $3, $4, $5::vector)
-                ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
-                SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
-                RETURNING id
-            `, [pgProject, key, resolvedValue, kind, embeddingStr]);
-        } catch (conflictErr) {
-            if (conflictErr?.code !== '42P10') throw conflictErr;
-            const legacyRes = await client.query(`
-                INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
-                VALUES ($1, $2, $3, $4, $5::vector)
-                ON CONFLICT (key) DO UPDATE 
-                SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
-                WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
-                RETURNING id
-            `, [pgProject, key, resolvedValue, kind, embeddingStr]);
-            if (!legacyRes || (legacyRes.rowCount === 0 && (!Array.isArray(legacyRes.rows) || legacyRes.rows.length === 0))) {
-                const dupErr = new Error(`Nugget key '${key}' collides with another project on legacy global UNIQUE(key) constraint; run db/migrate_v21_sync_parity.sql.`);
-                dupErr.code = '23505';
-                throw dupErr;
-            }
-        }
-        // Refresh local SQLite cache (for both project and global NULL scopes) inside withDbSyncLock:
-        // skip resurrection/tombstone-clear if a concurrent nuggetForget ran during the PG await.
-        if (cacheProject) {
+    return withDbSyncLock(initialDb, lockProject, async () => {
+        // Snapshot local cache row, tombstone, and forget generation inside dbSyncLock BEFORE the PG upsert
+        // so pre-existing outage edits/tombstones are cleared on recovery while concurrent edits or forgets survive.
+        let localDb = await ensureOpenProjectDb(initialDb, lockProject);
+        let preSnapshot = null;
+        let preTombstone = null;
+        let forgetGenBefore = 0;
+        if (cacheProject && localDb) {
             try {
-                const localDb = snapDb || await getProjectDb(cacheProject);
-                if (localDb) {
-                    await withDbSyncLock(localDb, cacheProject, async () => {
-                        const forgottenConcurrently =
-                            getNuggetForgetGen(localDb, pgProject, key) !== forgetGenBefore ||
-                            hasNewerNuggetTombstone(localDb, key, pgProject, preTombstone);
-                        if (forgottenConcurrently) {
-                            return;
-                        }
-                        if (preSnapshot) {
-                            localDb.prepare(`
-                                INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
-                                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
-                                ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
-                                SET project = excluded.project,
-                                    value = excluded.value,
-                                    kind = excluded.kind,
-                                    embedding = excluded.embedding,
-                                    updated_at = CURRENT_TIMESTAMP,
-                                    pg_synced = 1
-                                WHERE COALESCE(ide_agent_nuggets.pg_synced, 0) = 1
-                                   OR (
-                                       ide_agent_nuggets.value = ?
-                                       AND ide_agent_nuggets.kind = ?
-                                       AND COALESCE(ide_agent_nuggets.embedding, '') = COALESCE(?, '')
-                                       AND COALESCE(ide_agent_nuggets.updated_at, '') = COALESCE(?, '')
-                                       AND COALESCE(ide_agent_nuggets.pg_synced, 0) = ?
-                                   )
-                            `).run(
-                                key,
-                                pgProject,
-                                resolvedValue,
-                                kind,
-                                embeddingStr,
-                                preSnapshot.value,
-                                preSnapshot.kind,
-                                preSnapshot.embedding ?? null,
-                                preSnapshot.updated_at ?? null,
-                                Number(preSnapshot.pg_synced ?? 0)
-                            );
-                        } else {
-                            localDb.prepare(`
-                                INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
-                                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
-                                ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
-                                SET project = excluded.project,
-                                    value = excluded.value,
-                                    kind = excluded.kind,
-                                    embedding = excluded.embedding,
-                                    updated_at = CURRENT_TIMESTAMP,
-                                    pg_synced = 1
-                                WHERE COALESCE(ide_agent_nuggets.pg_synced, 0) = 1
-                            `).run(key, pgProject, resolvedValue, kind, embeddingStr);
-                        }
-                        clearNuggetTombstone(localDb, key, pgProject);
-                    });
+                preSnapshot = pgProject !== null
+                    ? (localDb.prepare(
+                        `SELECT value, kind, embedding, updated_at, pg_synced FROM ide_agent_nuggets WHERE key = ? AND project = ? LIMIT 1`
+                    ).get(key, pgProject) || null)
+                    : (localDb.prepare(
+                        `SELECT value, kind, embedding, updated_at, pg_synced FROM ide_agent_nuggets WHERE key = ? AND project IS NULL LIMIT 1`
+                    ).get(key) || null);
+                preTombstone = readNuggetTombstoneSnapshot(localDb, key, pgProject);
+                forgetGenBefore = getNuggetForgetGen(localDb, pgProject, key);
+            } catch {}
+        }
+
+        let client = null;
+        let pgErr = null;
+        try {
+            client = await _pool.connect();
+            try {
+                await client.query(`
+                    INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
+                    VALUES ($1, $2, $3, $4, $5::vector)
+                    ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                    SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
+                    RETURNING id
+                `, [pgProject, key, resolvedValue, kind, embeddingStr]);
+            } catch (conflictErr) {
+                if (conflictErr?.code !== '42P10') throw conflictErr;
+                const legacyRes = await client.query(`
+                    INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
+                    VALUES ($1, $2, $3, $4, $5::vector)
+                    ON CONFLICT (key) DO UPDATE
+                    SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
+                    WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
+                    RETURNING id
+                `, [pgProject, key, resolvedValue, kind, embeddingStr]);
+                if (!legacyRes || (legacyRes.rowCount === 0 && (!Array.isArray(legacyRes.rows) || legacyRes.rows.length === 0))) {
+                    const dupErr = new Error(`Nugget key '${key}' collides with another project on legacy global UNIQUE(key) constraint; run db/migrate_v21_sync_parity.sql.`);
+                    dupErr.code = '23505';
+                    throw dupErr;
                 }
-            } catch (cacheErr) {
-                console.warn(`[nuggets-engine] Local cache refresh skipped for '${pgProject ?? 'global'}/${key}': ${cacheErr?.message || cacheErr}`);
+            }
+            // Refresh local SQLite cache (reopening if evicted/closed during PG await).
+            if (cacheProject) {
+                try {
+                    localDb = await ensureOpenProjectDb(localDb, cacheProject);
+                    if (localDb) {
+                        const genChanged =
+                            getNuggetForgetGen(initialDb, pgProject, key) !== forgetGenBefore ||
+                            (localDb !== initialDb && getNuggetForgetGen(localDb, pgProject, key) !== 0);
+                        const forgottenConcurrently =
+                            genChanged ||
+                            hasNewerNuggetTombstone(localDb, key, pgProject, preTombstone);
+                        if (!forgottenConcurrently) {
+                            if (preSnapshot) {
+                                localDb.prepare(`
+                                    INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
+                                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
+                                    ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                                    SET project = excluded.project,
+                                        value = excluded.value,
+                                        kind = excluded.kind,
+                                        embedding = excluded.embedding,
+                                        updated_at = CURRENT_TIMESTAMP,
+                                        pg_synced = 1
+                                    WHERE COALESCE(ide_agent_nuggets.pg_synced, 0) = 1
+                                       OR (
+                                           ide_agent_nuggets.value = ?
+                                           AND ide_agent_nuggets.kind = ?
+                                           AND COALESCE(ide_agent_nuggets.embedding, '') = COALESCE(?, '')
+                                           AND COALESCE(ide_agent_nuggets.updated_at, '') = COALESCE(?, '')
+                                           AND COALESCE(ide_agent_nuggets.pg_synced, 0) = ?
+                                       )
+                                `).run(
+                                    key,
+                                    pgProject,
+                                    resolvedValue,
+                                    kind,
+                                    embeddingStr,
+                                    preSnapshot.value,
+                                    preSnapshot.kind,
+                                    preSnapshot.embedding ?? null,
+                                    preSnapshot.updated_at ?? null,
+                                    Number(preSnapshot.pg_synced ?? 0)
+                                );
+                            } else {
+                                localDb.prepare(`
+                                    INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
+                                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
+                                    ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                                    SET project = excluded.project,
+                                        value = excluded.value,
+                                        kind = excluded.kind,
+                                        embedding = excluded.embedding,
+                                        updated_at = CURRENT_TIMESTAMP,
+                                        pg_synced = 1
+                                    WHERE COALESCE(ide_agent_nuggets.pg_synced, 0) = 1
+                                `).run(key, pgProject, resolvedValue, kind, embeddingStr);
+                            }
+                            clearNuggetTombstone(localDb, key, pgProject);
+                        }
+                    }
+                } catch (cacheErr) {
+                    console.warn(`[nuggets-engine] Local cache refresh skipped for '${pgProject ?? 'global'}/${key}': ${cacheErr?.message || cacheErr}`);
+                }
+            }
+            return {
+                content: [{
+                    type: "text",
+                    text: pgProject
+                        ? `[krusch-context] 🧠 Nugget remembered (Postgres) for project '${pgProject}': '${key}'`
+                        : `[krusch-context] 🧠 Global Nugget remembered (Postgres): '${key}'`
+                }]
+            };
+        } catch (err) {
+            pgErr = err;
+        } finally {
+            if (client) {
+                client.release();
+                client = null;
             }
         }
-        return {
-            content: [{
-                type: "text",
-                text: pgProject
-                    ? `[krusch-context] 🧠 Nugget remembered (Postgres) for project '${pgProject}': '${key}'`
-                    : `[krusch-context] 🧠 Global Nugget remembered (Postgres): '${key}'`
-            }]
-        };
-    } catch (err) {
-        pgErr = err;
-    } finally {
-        if (client) {
-            client.release();
-            client = null;
+
+        if (isPermanentPgError(pgErr)) {
+            throw pgErr;
         }
-    }
 
-    if (isPermanentPgError(pgErr)) {
-        throw pgErr;
-    }
-
-    console.warn(`[nuggets-engine] PostgreSQL unavailable for nugget '${key}': ${pgErr?.message || pgErr}`);
-    const fallbackProject = targetProject || defaultProject;
-    const localDb = snapDb || await getProjectDb(fallbackProject);
-    if (localDb) {
-        // Preserve global NULL scope for user/agent nuggets; never coerce them into fallbackProject
-        await withDbSyncLock(localDb, fallbackProject, async () => {
+        console.warn(`[nuggets-engine] PostgreSQL unavailable for nugget '${key}': ${pgErr?.message || pgErr}`);
+        localDb = await ensureOpenProjectDb(localDb, fallbackProject);
+        if (localDb) {
+            // Preserve global NULL scope for user/agent nuggets; never coerce them into fallbackProject
+            const genChanged =
+                getNuggetForgetGen(initialDb, pgProject, key) !== forgetGenBefore ||
+                (localDb !== initialDb && getNuggetForgetGen(localDb, pgProject, key) !== 0);
             const forgottenConcurrently =
-                getNuggetForgetGen(localDb, pgProject, key) !== forgetGenBefore ||
+                genChanged ||
                 hasNewerNuggetTombstone(localDb, key, pgProject, preTombstone);
-            if (forgottenConcurrently) {
-                return;
+            if (!forgottenConcurrently) {
+                localDb.prepare(`
+                    INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
+                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)
+                    ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                    SET project = excluded.project, value = excluded.value, kind = excluded.kind, embedding = excluded.embedding, updated_at = CURRENT_TIMESTAMP, pg_synced = 0
+                `).run(key, pgProject, resolvedValue, kind, embeddingStr);
+                clearNuggetTombstone(localDb, key, pgProject);
             }
-            localDb.prepare(`
-                INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
-                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)
-                ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
-                SET project = excluded.project, value = excluded.value, kind = excluded.kind, embedding = excluded.embedding, updated_at = CURRENT_TIMESTAMP, pg_synced = 0
-            `).run(key, pgProject, resolvedValue, kind, embeddingStr);
-            clearNuggetTombstone(localDb, key, pgProject);
-        });
-        return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/context.db) [PG fallback]: '${key}'` }] };
-    }
-    throw pgErr;
+            return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/context.db) [PG fallback]: '${key}'` }] };
+        }
+        throw pgErr;
+    });
 }
 
 
@@ -421,9 +438,30 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
         } catch {}
     }
 
-    const pgReturnedDedupKeys = new Set();
+    const hasKindsFilter = Array.isArray(kinds) && kinds.length > 0;
+    const allowProjectShadowing = !hasKindsFilter || kinds.includes('project');
+    const pgReturnedIdentityKeys = new Set();
+    const pgReturnedProjShadowKeys = new Set();
+    const pgReconciledIdentityKeys = new Set();
+    const queriedMissingKeys = new Set();
+    let pgMainQuerySucceeded = false;
+    let pgRecQuerySucceeded = false;
 
-    // 2. Fetch from Postgres (scoped by project + global NULL rows; reconcile missing local keys before cutoff)
+    const tombstonedProjKeys = [];
+    const tombstonedGlobalKeys = [];
+    for (const tk of pendingTombstones) {
+        const sepIdx = tk.indexOf('::');
+        if (sepIdx === -1) continue;
+        const tScope = tk.slice(0, sepIdx);
+        const tKey = tk.slice(sepIdx + 2);
+        if (tScope === '__global__') {
+            tombstonedGlobalKeys.push(tKey);
+        } else if (targetProject && tScope === targetProject) {
+            tombstonedProjKeys.push(tKey);
+        }
+    }
+
+    // 2. Fetch from Postgres (scoped by project + global NULL rows; exclude pending tombstones in SQL and paginate if needed)
     let pgClient = null;
     try {
         if (embeddingArray && (mode === 'postgres' || !targetProject)) {
@@ -441,45 +479,76 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
 
                 if (targetProject) {
                     params.push(targetProject);
-                    sql += ` AND (project = $${params.length} OR project IS NULL)`;
+                    const projParamIdx = params.length;
+                    sql += ` AND (project = $${projParamIdx} OR project IS NULL)`;
+                    if (tombstonedProjKeys.length > 0) {
+                        params.push(tombstonedProjKeys);
+                        sql += ` AND NOT (project = $${projParamIdx} AND key = ANY($${params.length}))`;
+                    }
                 } else {
                     sql += ` AND project IS NULL`;
                 }
 
-                if (Array.isArray(kinds) && kinds.length > 0) {
+                if (tombstonedGlobalKeys.length > 0) {
+                    params.push(tombstonedGlobalKeys);
+                    sql += ` AND NOT (project IS NULL AND key = ANY($${params.length}))`;
+                }
+
+                if (hasKindsFilter) {
                     params.push(kinds);
                     sql += ` AND kind = ANY($${params.length})`;
                 }
 
-                params.push(fetchLimit);
-                sql += ` ORDER BY embedding <=> $1::vector LIMIT $${params.length}`;
-
-                const res = await pgClient.query(sql, params);
-                if (Array.isArray(res?.rows)) {
-                    for (const row of res.rows) {
-                        if (isTombstonedNugget(row, pendingTombstones)) continue;
-                        pgReturnedDedupKeys.add(nuggetDedupKey(row, targetProject));
-                        combinedResults.push(row);
+                let offset = 0;
+                let eligibleFromPg = 0;
+                const seenPgRawKeys = new Set();
+                const MAX_PAGES = 10;
+                for (let page = 0; page < MAX_PAGES; page++) {
+                    const pageParams = [...params, fetchLimit];
+                    let pageSql = `${sql} ORDER BY embedding <=> $1::vector LIMIT $${pageParams.length}`;
+                    if (offset > 0) {
+                        pageParams.push(offset);
+                        pageSql += ` OFFSET $${pageParams.length}`;
                     }
+                    const res = await pgClient.query(pageSql, pageParams);
+                    const rows = Array.isArray(res?.rows) ? res.rows : [];
+                    pgMainQuerySucceeded = true;
+                    if (rows.length === 0) break;
+                    let newRawRows = 0;
+                    let pageTombstoned = 0;
+                    for (const row of rows) {
+                        const rawSig = `${row.project ?? '__global__'}::${row.key}::${row.updated_at ?? ''}::${row.value ?? ''}`;
+                        if (!seenPgRawKeys.has(rawSig)) {
+                            seenPgRawKeys.add(rawSig);
+                            newRawRows += 1;
+                        }
+                        if (isTombstonedNugget(row, pendingTombstones)) {
+                            pageTombstoned += 1;
+                            continue;
+                        }
+                        const idk = nuggetIdentityKey(row);
+                        pgReturnedIdentityKeys.add(idk);
+                        if (targetProject && row.project === targetProject) {
+                            pgReturnedProjShadowKeys.add(row.key);
+                        }
+                        combinedResults.push(row);
+                        eligibleFromPg += 1;
+                    }
+                    if (newRawRows === 0 || rows.length < fetchLimit || pageTombstoned === 0 || eligibleFromPg >= safeLimit) {
+                        break;
+                    }
+                    offset += rows.length;
                 }
             } catch (err) {
                 pgError = err?.message || String(err);
             }
         }
 
-        // 3. Fetch from Local SQLite (include all non-tombstoned rows so newer unembedded/non-matching edits still suppress stale PG copies)
-        if (localDb && shouldQueryLocalSqlite(targetProject, kinds, Boolean(pgError), mode)) {
-            let sql = `SELECT key, project, value, kind, created_at, updated_at, pg_synced, embedding FROM ide_agent_nuggets WHERE (project = ? OR project IS NULL)`;
-            const params = [targetProject];
-            const hasKindsFilter = Array.isArray(kinds) && kinds.length > 0;
-            if (hasKindsFilter) {
-                const placeholders = kinds.map(() => '?').join(',');
-                sql += ` AND kind IN (${placeholders})`;
-                params.push(...kinds);
-            }
-
+        // 3. Fetch from Local SQLite (all valid kinds so kind changes & dirty global edits participate before authority resolution)
+        if (localDb && shouldQueryLocalSqlite(targetProject, kinds)) {
+            const sql = `SELECT key, project, value, kind, created_at, updated_at, pg_synced, embedding FROM ide_agent_nuggets WHERE (project = ? OR project IS NULL)`;
             const stmt = localDb.prepare(sql);
-            localRows = stmt.all(...params).filter((r) => !isTombstonedNugget(r, pendingTombstones));
+            localRows = stmt.all(targetProject).filter((r) => !isTombstonedNugget(r, pendingTombstones));
             const qTokens = String(resolvedQuery || '').toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length >= 3);
 
             for (const row of localRows) {
@@ -515,13 +584,22 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
             }
         }
 
-        // 3b. Reconcile authoritative PG revisions for local candidates that fell outside the PG top-K semantic slice
-        if (pgClient && !pgError && localRows.length > 0) {
+        // 3b. Reconcile authoritative PG revisions for:
+        //  (a) local candidates outside the PG top-K semantic slice (also catches kind changes & remote deletions), and
+        //  (b) any global candidate surviving into ranking whose project-scoped override wasn't in PG top-K (incl. unembedded).
+        if (pgClient && !pgError && pgMainQuerySucceeded) {
             const missingKeysSet = new Set();
             for (const row of localRows) {
-                const dk = nuggetDedupKey({ ...row, source: `sqlite:${targetProject}` }, targetProject);
-                if (!pgReturnedDedupKeys.has(dk)) {
+                const idk = nuggetIdentityKey(row);
+                if (!pgReturnedIdentityKeys.has(idk)) {
                     missingKeysSet.add(row.key);
+                }
+            }
+            if (allowProjectShadowing && targetProject) {
+                for (const r of combinedResults) {
+                    if (r.project === null && !pgReturnedProjShadowKeys.has(r.key)) {
+                        missingKeysSet.add(r.key);
+                    }
                 }
             }
             if (missingKeysSet.size > 0) {
@@ -542,21 +620,26 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
                     }
                     recParams.push(missingKeys);
                     recSql += ` AND key = ANY($${recParams.length})`;
-                    if (Array.isArray(kinds) && kinds.length > 0) {
-                        recParams.push(kinds);
-                        recSql += ` AND kind = ANY($${recParams.length})`;
-                    }
                     const recRes = await pgClient.query(recSql, recParams);
+                    pgRecQuerySucceeded = true;
+                    for (const mk of missingKeys) {
+                        queriedMissingKeys.add(mk);
+                    }
                     if (Array.isArray(recRes?.rows)) {
                         for (const row of recRes.rows) {
                             if (!missingKeysSet.has(row.key)) continue;
+                            const idk = nuggetIdentityKey(row);
+                            pgReconciledIdentityKeys.add(idk);
+                            if (targetProject && row.project === targetProject) {
+                                pgReturnedProjShadowKeys.add(row.key);
+                            }
                             if (isTombstonedNugget(row, pendingTombstones)) continue;
                             const distVal = row.distance === null || row.distance === undefined ? Infinity : Number(row.distance);
                             combinedResults.push({ ...row, distance: Number.isFinite(distVal) ? distVal : Infinity });
                         }
                     }
                 } catch {
-                    // Best-effort revision reconciliation: keep already-fetched candidates
+                    // Best-effort revision reconciliation: keep already-fetched candidates (no absence suppression)
                 }
             }
         }
@@ -567,18 +650,37 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
         }
     }
 
-    // 4. Resolve authoritative version per (kind, scope, key) BEFORE semantic cutoff & final ranking
+    // Reload pending tombstones AFTER remote PG awaits and immediately before final result resolution
+    if (targetProject) {
+        localDb = await ensureOpenProjectDb(localDb, targetProject);
+        if (localDb) {
+            pendingTombstones = loadPendingNuggetTombstones(localDb, targetProject);
+        }
+    }
+
+    // 4. Suppress clean cached rows confirmed absent by a complete authoritative PG lookup, then
+    //    resolve authoritative version per storage identity (scope, key) independent of kind.
     const deduped = new Map();
     for (const r of combinedResults) {
         if (isTombstonedNugget(r, pendingTombstones)) continue;
-        const dk = nuggetDedupKey(r, targetProject);
-        const prev = deduped.get(dk);
-        deduped.set(dk, pickAuthoritativeNugget(prev, r));
+        const idk = nuggetIdentityKey(r);
+        if (
+            pgMainQuerySucceeded &&
+            pgRecQuerySucceeded &&
+            String(r.source || '').startsWith('sqlite:') &&
+            Number(r.pg_synced ?? 1) === 1 &&
+            queriedMissingKeys.has(r.key) &&
+            !pgReturnedIdentityKeys.has(idk) &&
+            !pgReconciledIdentityKeys.has(idk)
+        ) {
+            continue;
+        }
+        const prev = deduped.get(idk);
+        deduped.set(idk, pickAuthoritativeNugget(prev, r));
     }
 
     let candidates = [...deduped.values()];
     // Apply project-over-global shadowing by key when kinds is not restricted away from 'project'
-    const allowProjectShadowing = !Array.isArray(kinds) || kinds.length === 0 || kinds.includes('project');
     if (allowProjectShadowing && targetProject) {
         const projectShadowKeys = new Set();
         for (const r of candidates) {
@@ -592,6 +694,11 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
                 return !projectShadowKeys.has(r.key);
             });
         }
+    }
+
+    // Apply kinds filter AFTER storage-identity authority resolution
+    if (hasKindsFilter) {
+        candidates = candidates.filter((r) => kinds.includes(r.kind));
     }
 
     combinedResults = candidates
@@ -671,7 +778,8 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
                 if (res && res.rowCount > 0) {
                     deletedPg = true;
                 }
-                clearNuggetTombstone(localDb, key, targetProject);
+                const activeDb = await ensureOpenProjectDb(localDb, sqliteLookupProject);
+                clearNuggetTombstone(activeDb, key, targetProject);
             } catch (err) {
                 pgError = err?.message || String(err);
             }
@@ -721,7 +829,11 @@ export async function nuggetList({ kinds, active_project, project, _pool = pool 
         } catch {}
     }
 
-    // 1. Fetch from Postgres (scoped by project + global NULL rows; never leak other projects or tombstoned rows)
+    const hasKindsFilter = Array.isArray(kinds) && kinds.length > 0;
+    const pgPresentIdentityKeys = new Set();
+    let pgListSucceeded = false;
+
+    // 1. Fetch from Postgres (all kinds for scoped project + global NULL rows so kind changes & remote deletions reconcile authoritatively)
     if (mode === 'postgres' || !targetProject) {
         let client = null;
         try {
@@ -736,11 +848,6 @@ export async function nuggetList({ kinds, active_project, project, _pool = pool 
                 whereClauses.push(`project IS NULL`);
             }
 
-            if (Array.isArray(kinds) && kinds.length > 0) {
-                params.push(kinds);
-                whereClauses.push(`kind = ANY($${params.length})`);
-            }
-
             const sql = `
                 SELECT key, project, value, kind, created_at, updated_at, 'global' as source
                 FROM ide_agent_nuggets
@@ -748,9 +855,10 @@ export async function nuggetList({ kinds, active_project, project, _pool = pool 
                 ORDER BY updated_at DESC
             `;
             const res = await client.query(sql, params);
+            pgListSucceeded = true;
             if (Array.isArray(res?.rows)) {
                 for (const row of res.rows) {
-                    if (isTombstonedNugget(row, pendingTombstones)) continue;
+                    pgPresentIdentityKeys.add(nuggetIdentityKey(row));
                     combinedResults.push(row);
                 }
             }
@@ -761,37 +869,46 @@ export async function nuggetList({ kinds, active_project, project, _pool = pool 
         }
     }
 
-    // 2. Fetch from Local SQLite (scoped to project + global NULL rows; includes all valid kinds in sqlite mode or on PG outage)
-    if (localDb && shouldQueryLocalSqlite(targetProject, kinds, Boolean(pgError), mode)) {
+    // Reload pending tombstones AFTER remote PG await and immediately before final result resolution
+    if (targetProject) {
+        localDb = await ensureOpenProjectDb(localDb, targetProject);
+        if (localDb) {
+            pendingTombstones = loadPendingNuggetTombstones(localDb, targetProject);
+        }
+    }
+
+    // 2. Fetch from Local SQLite (all valid kinds so dirty global edits & kind changes participate before authority resolution;
+    //    suppress clean cached rows confirmed absent by a complete authoritative PG lookup)
+    if (localDb && shouldQueryLocalSqlite(targetProject, kinds)) {
         try {
-            let sql = `SELECT key, project, value, kind, created_at, updated_at, pg_synced, 'sqlite:' || ? as source FROM ide_agent_nuggets WHERE (project = ? OR project IS NULL)`;
-            const params = [targetProject, targetProject];
-
-            if (Array.isArray(kinds) && kinds.length > 0) {
-                const placeholders = kinds.map(() => '?').join(',');
-                sql += ` AND kind IN (${placeholders})`;
-                params.push(...kinds);
-            }
-
-            sql += ` ORDER BY updated_at DESC`;
-
+            const sql = `SELECT key, project, value, kind, created_at, updated_at, pg_synced, 'sqlite:' || ? as source FROM ide_agent_nuggets WHERE (project = ? OR project IS NULL) ORDER BY updated_at DESC`;
             const stmt = localDb.prepare(sql);
-            const localRows = stmt.all(...params).filter((r) => !isTombstonedNugget(r, pendingTombstones));
+            const localRows = stmt.all(targetProject, targetProject).filter((r) => {
+                if (isTombstonedNugget(r, pendingTombstones)) return false;
+                if (pgListSucceeded && !pgError && Number(r.pg_synced ?? 1) === 1 && !pgPresentIdentityKeys.has(nuggetIdentityKey(r))) {
+                    return false;
+                }
+                return true;
+            });
             combinedResults.push(...localRows);
         } catch (e) {
             console.error(`[krusch-context-mcp] Local SQLite nuggetList warning (${targetProject}):`, e.message);
         }
     }
 
-    // 3. Deduplicate by (scope, key) picking authoritative revision and sort chronologically as UTC
+    // 3. Deduplicate by storage identity (scope, key) independent of kind, apply kinds filter, and sort chronologically as UTC
     const deduped = new Map();
     for (const r of combinedResults) {
         if (isTombstonedNugget(r, pendingTombstones)) continue;
-        const dk = nuggetDedupKey(r, targetProject);
-        const prev = deduped.get(dk);
-        deduped.set(dk, pickAuthoritativeNugget(prev, r));
+        const idk = nuggetIdentityKey(r);
+        const prev = deduped.get(idk);
+        deduped.set(idk, pickAuthoritativeNugget(prev, r));
     }
-    combinedResults = [...deduped.values()].sort((a, b) => toUtcMs(b.updated_at) - toUtcMs(a.updated_at));
+    let resolvedResults = [...deduped.values()];
+    if (hasKindsFilter) {
+        resolvedResults = resolvedResults.filter((r) => kinds.includes(r.kind));
+    }
+    combinedResults = resolvedResults.sort((a, b) => toUtcMs(b.updated_at) - toUtcMs(a.updated_at));
 
     if (combinedResults.length === 0) {
         if (pgError) {
