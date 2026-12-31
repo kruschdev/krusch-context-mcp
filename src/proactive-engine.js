@@ -516,6 +516,23 @@ function compareDeterministicCandidates(a, b) {
     return String(b.id).localeCompare(String(a.id));
 }
 
+function hasTableColumn(db, tableName, colName) {
+    if (!db || typeof db.prepare !== 'function') return false;
+    try {
+        const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+        return cols.some((c) => c && c.name === colName);
+    } catch {
+        return false;
+    }
+}
+
+function projectScopeClause(targetProject, col = 'project') {
+    if (targetProject) {
+        return { sql: `(${col} = ? OR ${col} IS NULL)`, params: [targetProject] };
+    }
+    return { sql: `${col} IS NULL`, params: [] };
+}
+
 /**
  * Record developer feedback on an auditor nudge.
  * Feedback adjusts rule weights to prevent repeated false positives.
@@ -579,14 +596,14 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, idempote
                         INSERT INTO auditor_feedback (project, rule_id, feedback, weight)
                         VALUES (?, ?, ?, ?)
                     `).run(targetProject, normalizedRuleId, cleanFeedback, newWeight);
-                    if (cleanIdemKey) {
-                        if (_seenFeedbackIdempotencyKeys.size >= MAX_SEEN_IDEMPOTENCY_KEYS) {
-                            const firstKey = _seenFeedbackIdempotencyKeys.values().next().value;
-                            _seenFeedbackIdempotencyKeys.delete(firstKey);
-                        }
-                        _seenFeedbackIdempotencyKeys.add(cleanIdemKey);
-                    }
                 });
+                if (!isReplay && cleanIdemKey) {
+                    if (_seenFeedbackIdempotencyKeys.size >= MAX_SEEN_IDEMPOTENCY_KEYS) {
+                        const firstKey = _seenFeedbackIdempotencyKeys.values().next().value;
+                        _seenFeedbackIdempotencyKeys.delete(firstKey);
+                    }
+                    _seenFeedbackIdempotencyKeys.add(cleanIdemKey);
+                }
                 persisted = !isReplay;
             }
         } catch (e) {
@@ -671,7 +688,7 @@ async function getRuleWeights(project) {
  * Capped to 1-3 findings with concrete evidence.
  */
 export async function handleProactiveNudge({
-    action = 'audit',
+    action,
     history,
     code,
     file_path,
@@ -690,9 +707,14 @@ export async function handleProactiveNudge({
     const effectiveTrigger = rawTrigger.toLowerCase();
     const safeFilePath = typeof file_path === 'string' ? file_path : '';
 
-    // 1. If action is feedback, record and return
-    if (action === 'feedback' || (rule_id && feedback)) {
+    // 1. Honor explicit action precedence; only infer feedback when action is omitted
+    const hasExplicitAction = action !== undefined && action !== null && String(action).trim() !== '';
+    const explicitAction = hasExplicitAction ? String(action).trim() : null;
+    if (explicitAction === 'feedback' || (!hasExplicitAction && rule_id && feedback)) {
         return await recordNudgeFeedback({ rule_id, feedback, idempotency_key, project: targetProject });
+    }
+    if (explicitAction && explicitAction !== 'audit') {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid action '${explicitAction}'. Permitted: audit, feedback.`);
     }
 
     // 2. Reject/no-op on every_turn to avoid tool call explosion & audit fatigue
@@ -741,11 +763,19 @@ export async function handleProactiveNudge({
         try {
             projectDb = await getProjectDb(targetProject);
             if (projectDb) {
-                const rows = projectDb.prepare(`
-                    SELECT id, category, content, tags, embedding, embedding_blob, provenance
-                    FROM ide_agent_memory
-                    WHERE status = 'ACTIVE' AND category IN ('invariant', 'blocker', 'bug')
-                `).all();
+                const memHasProject = hasTableColumn(projectDb, 'ide_agent_memory', 'project');
+                const memScope = projectScopeClause(targetProject);
+                const rows = memHasProject
+                    ? projectDb.prepare(`
+                        SELECT id, category, content, tags, embedding, embedding_blob, provenance, project
+                        FROM ide_agent_memory
+                        WHERE status = 'ACTIVE' AND category IN ('invariant', 'blocker', 'bug') AND ${memScope.sql}
+                    `).all(...memScope.params)
+                    : projectDb.prepare(`
+                        SELECT id, category, content, tags, embedding, embedding_blob, provenance
+                        FROM ide_agent_memory
+                        WHERE status = 'ACTIVE' AND category IN ('invariant', 'blocker', 'bug')
+                    `).all();
 
                 for (const r of rows) {
                     const ruleKey = `mem:${r.id}`;
@@ -769,7 +799,11 @@ export async function handleProactiveNudge({
                 }
 
                 // Add active nuggets (excluding structured cochange:* rules evaluated deterministically in step 3c)
-                const nugs = projectDb.prepare(`SELECT key, value, embedding FROM ide_agent_nuggets`).all();
+                const nugHasProject = hasTableColumn(projectDb, 'ide_agent_nuggets', 'project');
+                const nugScope = projectScopeClause(targetProject);
+                const nugs = nugHasProject
+                    ? projectDb.prepare(`SELECT key, value, embedding FROM ide_agent_nuggets WHERE ${nugScope.sql}`).all(...nugScope.params)
+                    : projectDb.prepare(`SELECT key, value, embedding FROM ide_agent_nuggets`).all();
                 for (const n of nugs) {
                     if (/^cochange:/i.test(String(n.key || ''))) continue;
                     const ruleKey = `nug:${n.key}`;
@@ -802,11 +836,12 @@ export async function handleProactiveNudge({
     }
 
     // 3b. Deterministic Lego Toolkit boilerplate-reinvention guard (INV-LEGO-01)
-    const legoFindings = detectHandRolledBoilerplate(queryText, safeFilePath)
+    const legoFindings = detectHandRolledBoilerplate(queryText, safeFilePath, { maxFindings: Infinity })
         .filter((finding) => {
             const w = lookupRuleWeight(ruleWeights, `lego:${finding.id}`, finding.id);
             return w > 0.2;
         })
+        .slice(0, 2)
         .map((finding) => ({
             ...finding,
             ruleKey: `lego:${finding.id}`,
@@ -815,10 +850,10 @@ export async function handleProactiveNudge({
 
     // 3c. Deterministic Co-Change companion-file gate (INV-ALIGN-COCHANGE-03) on pre_commit / multi-file diffs / single-file pre_commit
     const coChangeFindings = [];
+    const coChangeRuleKeys = new Set();
     if (projectDb) {
-        const { rules: coChangeRules, malformedRules } = extractProjectCoChangeRules({ projectDb, ruleWeights });
+        const { rules: coChangeRules, malformedRules } = extractProjectCoChangeRules({ projectDb, ruleWeights, targetProject });
         if (coChangeRules.length > 0 || malformedRules.length > 0) {
-            const coChangeRuleKeys = new Set();
             for (const r of coChangeRules) {
                 coChangeRuleKeys.add(typeof r.id === 'number' || /^\d+$/.test(String(r.id)) ? `mem:${r.id}` : `nug:${r.id}`);
             }
@@ -928,7 +963,7 @@ export async function handleProactiveNudge({
 
     // Collect ALL blame findings before ranking and slicing to top 3
     for (const bf of blameFindings) {
-        if (seenRuleKeys.has(bf.ruleKey) || deterministicSeen.has(bf.ruleKey)) continue;
+        if (coChangeRuleKeys.has(bf.ruleKey) || seenRuleKeys.has(bf.ruleKey) || deterministicSeen.has(bf.ruleKey)) continue;
         deterministicMatches.push({ ...bf, quoteMatched: false });
         deterministicSeen.add(bf.ruleKey);
     }
@@ -1065,8 +1100,13 @@ export async function handleProactiveNudge({
         for (const v of activeViolations) {
             if (v._rawRow && typeof v.provenance?.file === 'string' && v.provenance.file) {
                 try {
+                    const blameCit = typeof v.provenance?.citation === 'string' && /^Blame\s/.test(v.provenance.citation)
+                        ? v.provenance.citation
+                        : null;
                     const driftCheck = evaluateMemorySpanDrift(v._rawRow, targetProject, projectDb);
-                    v.provenance = driftCheck.provenance;
+                    v.provenance = blameCit
+                        ? { ...driftCheck.provenance, citation: blameCit }
+                        : driftCheck.provenance;
                     v.is_drifted = driftCheck.is_drifted;
                 } catch {
                     // Keep stored provenance if live drift check fails (e.g., read-only DB)

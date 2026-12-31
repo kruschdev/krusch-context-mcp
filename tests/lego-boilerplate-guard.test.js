@@ -629,6 +629,63 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         assert.equal(splitFindings.length, 1);
         assert.equal(splitFindings[0].id, 'INV-LEGO-DB');
     });
+
+    await t.test('8. R01-L1 regressions: maxFindings option, React signal/span checks, literal-aware SSE/DB scanning', () => {
+        // #16: includeAll / maxFindings: Infinity returns all matching rules while default stays capped at 2
+        const kitchenSink = [
+            "import { Server } from '@modelcontextprotocol/sdk/server/index.js';",
+            "import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';",
+            "import pg from 'pg';",
+            'const srv = new Server({ name: "x", version: "1.0.0" });',
+            'const transport = new StdioServerTransport();',
+            'const pool = new pg.Pool();',
+            "res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });",
+            'useEffect(() => { fetch("/api/items"); }, []);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(kitchenSink, 'projects/demo/src/all.js').length, 2);
+        const allFindings = detectHandRolledBoilerplate(kitchenSink, 'projects/demo/src/all.js', { maxFindings: Infinity });
+        assert.ok(allFindings.length >= 4, `Expected >=4 rules with maxFindings: Infinity, got ${allFindings.length}`);
+        assert.ok(allFindings.some((f) => f.id === 'INV-LEGO-DB'));
+        assert.ok(allFindings.some((f) => f.id === 'INV-LEGO-REACT-FETCH'));
+
+        // #17a: signal.url in 1st arg is NOT an abort option; quoted 'signal' key in 2nd arg IS
+        assert.equal(
+            detectHandRolledBoilerplate('useEffect(() => { fetch(signal.url); }, []);', 'src/App.jsx')[0]?.id,
+            'INV-LEGO-REACT-FETCH'
+        );
+        assert.deepEqual(
+            detectHandRolledBoilerplate("useEffect(() => { fetch(url, { 'signal': token }); }, []);", 'src/App.jsx'),
+            []
+        );
+
+        // #17b: Unchanged useEffect with unprotected fetch must NOT fire when adding unrelated fetch in sibling handler
+        const unrelatedDiff = [
+            'diff --git a/src/Panel.jsx b/src/Panel.jsx',
+            '--- a/src/Panel.jsx',
+            '+++ b/src/Panel.jsx',
+            '@@ -1,6 +1,7 @@',
+            ' useEffect(() => {',
+            '   fetch("/api/existing");',
+            ' }, []);',
+            ' function onClick() {',
+            '+  fetch("/api/click");',
+            ' }'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(unrelatedDiff), []);
+
+        // #17c: Documentation string with SSE header example must NOT trigger INV-LEGO-SSE
+        const sseDocStr = `export const example = "res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' })";`;
+        assert.deepEqual(detectHandRolledBoilerplate(sseDocStr, 'src/docs.js'), []);
+
+        // #17d: String mentioning require('@krusch/toolkit/pg') must NOT suppress real new pg.Pool()
+        const spoofedToolkitImport = [
+            'const docs = "require(\'@krusch/toolkit/pg\')";',
+            'const pool = new pg.Pool();'
+        ].join('\n');
+        const dbFindings = detectHandRolledBoilerplate(spoofedToolkitImport, 'src/db.js');
+        assert.equal(dbFindings.length, 1);
+        assert.equal(dbFindings[0].id, 'INV-LEGO-DB');
+    });
 });
 
 

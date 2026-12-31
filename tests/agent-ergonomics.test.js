@@ -292,6 +292,65 @@ describe('Agent Ergonomics & Streamlining Suite', () => {
     }
   });
 
+  it('R01-L1 regressions: install_git_hook refuses silent overwrite, CLI health fails when DB unavailable, init respects env aliases', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r01-l1-cli-'));
+    try {
+      const hooksDir = path.join(tmpRepo, '.git', 'hooks');
+      fs.mkdirSync(hooksDir, { recursive: true });
+      const hookPath = path.join(hooksDir, 'post-commit');
+      const customHook = '#!/bin/sh\necho custom-hook\n';
+      fs.writeFileSync(hookPath, customHook, { mode: 0o755 });
+
+      // #4: install_git_hook refuses to overwrite non-Krusch hook without --force
+      const hookScript = path.resolve(path.dirname(CLI_PATH), '..', 'scripts', 'install_git_hook.js');
+      const refuse = spawnSync(process.execPath, [hookScript], { cwd: tmpRepo, encoding: 'utf8', timeout: 10000 });
+      assert.equal(refuse.status, 1, 'install_git_hook must refuse silent overwrite');
+      assert.equal(fs.readFileSync(hookPath, 'utf8'), customHook, 'Existing custom hook must remain intact');
+
+      // With --force, existing custom hook is backed up before replacement
+      const forced = spawnSync(process.execPath, [hookScript, '--force'], { cwd: tmpRepo, encoding: 'utf8', timeout: 10000 });
+      assert.equal(forced.status, 0);
+      assert.ok(fs.readFileSync(hookPath, 'utf8').includes('# Krusch Context Lakebase Auto-Sync'));
+      const backupFiles = fs.readdirSync(hooksDir).filter((f) => f.startsWith('post-commit.backup.'));
+      assert.equal(backupFiles.length, 1, 'Expected backup file when overwriting custom hook with --force');
+      assert.equal(fs.readFileSync(path.join(hooksDir, backupFiles[0]), 'utf8'), customHook);
+
+      // #5: CLI health exits nonzero when SQLITE_PATH points to an existing directory
+      const badDbDir = path.join(tmpRepo, 'db-is-a-dir');
+      fs.mkdirSync(badDbDir, { recursive: true });
+      const healthFail = spawnSync(process.execPath, [CLI_PATH, 'health'], {
+        cwd: tmpRepo,
+        env: { ...process.env, MOCK_EMBEDDINGS: '1', SQLITE_PATH: badDbDir },
+        encoding: 'utf8',
+        timeout: 10000
+      });
+      assert.equal(healthFail.status, 1, 'CLI health must exit nonzero when dbAvailable is false');
+      assert.match(healthFail.stdout, /Unavailable/i);
+
+      // #6: CLI init respects EMBEDDING_MODEL / EMBEDDING_DIM / OLLAMA_BASE_URL aliases
+      const aliasRepo = path.join(tmpRepo, 'alias-repo');
+      fs.mkdirSync(path.join(aliasRepo, '.git'), { recursive: true });
+      fs.writeFileSync(
+        path.join(aliasRepo, '.env'),
+        'OLLAMA_BASE_URL=http://alias-ollama:11434\nEMBEDDING_MODEL=custom-alias-model\nEMBEDDING_DIM=768\n'
+      );
+      const initRes = spawnSync(process.execPath, [CLI_PATH, 'init'], {
+        cwd: aliasRepo,
+        env: { ...process.env, MOCK_EMBEDDINGS: '1' },
+        encoding: 'utf8',
+        timeout: 10000
+      });
+      assert.equal(initRes.status, 0, initRes.stderr || initRes.stdout);
+      const updatedEnv = fs.readFileSync(path.join(aliasRepo, '.env'), 'utf8');
+      assert.equal(/^OLLAMA_URL=/m.test(updatedEnv), false, 'Must not append OLLAMA_URL when OLLAMA_BASE_URL exists');
+      assert.equal(/^EMBED_MODEL=/m.test(updatedEnv), false, 'Must not append EMBED_MODEL when EMBEDDING_MODEL exists');
+      assert.equal(/^EMBED_DIMS=/m.test(updatedEnv), false, 'Must not append EMBED_DIMS when EMBEDDING_DIM exists');
+      assert.ok(/^STORAGE_MODE=sqlite$/m.test(updatedEnv));
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
   after(async () => {
     await pool.end();
   });

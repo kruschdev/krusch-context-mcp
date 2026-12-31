@@ -244,6 +244,8 @@ export class PriorityQueue {
         }
         this.active = 0;
         this.queue = [];
+        this._processScheduled = false;
+        this._endpointGeneration = 0;
         this._useProcessEnv = !options.env;
         this._env = options.env || process.env;
         this._lastEnvSignature = getOllamaEnvSignature(this._env);
@@ -294,6 +296,7 @@ export class PriorityQueue {
             const sig = getOllamaEnvSignature(process.env);
             if (sig !== this._lastEnvSignature) {
                 this._lastEnvSignature = sig;
+                this._endpointGeneration += 1;
                 this.endpoints = this.initEndpoints({ env: process.env });
                 if (this.endpoints.length === 0 || this.rrIndex >= this.endpoints.length) {
                     this.rrIndex = 0;
@@ -301,6 +304,11 @@ export class PriorityQueue {
             }
         }
         this.ensureStats();
+    }
+
+    getEndpointGeneration() {
+        this.syncEndpointsFromEnv();
+        return this._endpointGeneration;
     }
 
     _statKey(endpoint, capability) {
@@ -392,6 +400,9 @@ export class PriorityQueue {
                 taskId,
                 queuedAt,
                 capability: options?.capability || null,
+                expectedEndpointGeneration: Number.isInteger(options?.expectedEndpointGeneration)
+                    ? options.expectedEndpointGeneration
+                    : null,
                 shouldTripCircuitBreaker: typeof options?.shouldTripCircuitBreaker === 'function'
                     ? options.shouldTripCircuitBreaker
                     : null
@@ -401,22 +412,37 @@ export class PriorityQueue {
         });
     }
 
-    async process() {
-        if (this.queue.length === 0) return;
+    _scheduleProcess() {
+        if (this._processScheduled) return;
+        this._processScheduled = true;
+        queueMicrotask(() => {
+            this._processScheduled = false;
+            this.process();
+        });
+    }
 
-        const nextItem = this.queue[0];
-        const effectiveConcurrency = nextItem.priority <= PRIORITY.HIGH ? this.concurrency + 1 : this.concurrency;
+    process() {
+        while (this.queue.length > 0) {
+            const nextItem = this.queue[0];
+            const effectiveConcurrency = nextItem.priority <= PRIORITY.HIGH ? this.concurrency + 1 : this.concurrency;
+            if (this.active >= effectiveConcurrency) return;
+            this.active++;
+            const item = this.queue.shift();
+            this._runItem(item);
+        }
+    }
 
-        if (this.active >= effectiveConcurrency) return;
-
-        this.active++;
-        const item = this.queue.shift();
+    async _runItem(item) {
         try {
             if (item.priority <= PRIORITY.HIGH) {
                 console.error(`[OllamaQueue] 🚀 Starting task ${item.taskId} (Priority: ${item.priority}, Wait time: ${Date.now() - item.queuedAt}ms)`);
             }
 
             this.syncEndpointsFromEnv();
+            if (item.expectedEndpointGeneration !== null && this._endpointGeneration !== item.expectedEndpointGeneration) {
+                item.reject(new Error('[OllamaQueue] Endpoint configuration changed while task was queued'));
+                return;
+            }
             if (this.endpoints.length === 0) {
                 try {
                     const env = this._useProcessEnv ? process.env : this._env;
@@ -436,6 +462,12 @@ export class PriorityQueue {
             let hasAttemptError = false;
 
             while (attempts < maxAttempts && !success) {
+                this.syncEndpointsFromEnv();
+                if (item.expectedEndpointGeneration !== null && this._endpointGeneration !== item.expectedEndpointGeneration) {
+                    lastErr = new Error('Endpoint configuration changed while task was queued');
+                    hasAttemptError = true;
+                    break;
+                }
                 const endpoint = this.getNextEndpoint(attemptedEndpoints, { capability: item.capability });
                 if (!endpoint) {
                     if (!hasAttemptError && !lastErr) {
@@ -490,7 +522,9 @@ export class PriorityQueue {
             item.reject(new Error(`[OllamaQueue] Internal queue error: ${formatErrorMessage(unexpectedErr)}`));
         } finally {
             this.active--;
-            this.process();
+            if (this.queue.length > 0) {
+                this._scheduleProcess();
+            }
         }
     }
 }

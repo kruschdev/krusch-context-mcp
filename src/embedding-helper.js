@@ -248,13 +248,24 @@ export function isOllamaEnvConfigured(env = process.env) {
  * Internal single-chunk Ollama embedding request via modern `/api/embed` with automatic
  * HTTP 404 fallback to legacy `/api/embeddings` and configurable abort timeout.
  */
-async function _embedSingleOllamaChunk(chunkText, priority = PRIORITY.LOW, modelOverride = null) {
+async function _embedSingleOllamaChunk(chunkText, priority = PRIORITY.LOW, modelOverride = null, expectedEndpointGeneration = null) {
     if (!chunkText || typeof chunkText !== 'string' || !chunkText.trim()) {
         return null;
     }
     const timeoutMs = clampTimeoutMs(process.env.OLLAMA_EMBED_TIMEOUT_MS, 8000, 100, 120_000);
+    const enqueueOpts = {
+        shouldTripCircuitBreaker: (err) => err?.status !== 404,
+        ...(Number.isInteger(expectedEndpointGeneration) ? { expectedEndpointGeneration } : {})
+    };
     try {
         return await ollamaQueue.enqueue(async (endpoint) => {
+            if (
+                Number.isInteger(expectedEndpointGeneration) &&
+                typeof ollamaQueue.getEndpointGeneration === 'function' &&
+                ollamaQueue.getEndpointGeneration() !== expectedEndpointGeneration
+            ) {
+                throw new Error('Endpoint configuration changed while embedding task was queued');
+            }
             const baseEndpoint = normalizeEndpointUrl(endpoint);
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -299,12 +310,14 @@ async function _embedSingleOllamaChunk(chunkText, priority = PRIORITY.LOW, model
                     return validateVectorDimension(rawVec, 'Ollama Embed');
                 } else {
                     const errText = await readBoundedResponseText(res);
-                    throw new Error(`Status ${res.status}: ${sliceUtf16Safe(errText, MAX_ERROR_EXCERPT_CHARS)}`);
+                    const httpErr = new Error(`Status ${res.status}: ${sliceUtf16Safe(errText, MAX_ERROR_EXCERPT_CHARS)}`);
+                    httpErr.status = res.status;
+                    throw httpErr;
                 }
             } finally {
                 clearTimeout(timeoutId);
             }
-        }, priority);
+        }, priority, enqueueOpts);
     } catch (e) {
         console.error(`[Ollama Embed] ${formatErrorMessage(e)}`);
         return null;
@@ -332,6 +345,9 @@ export async function getOllamaEmbedding(text, priority = PRIORITY.LOW, options 
     if (!isOllamaEnvConfigured(process.env) && (!ollamaQueue.endpoints || ollamaQueue.endpoints.length === 0)) {
         return null;
     }
+    const expectedEndpointGen = Number.isInteger(options?.expectedEndpointGeneration)
+        ? options.expectedEndpointGeneration
+        : (typeof ollamaQueue.getEndpointGeneration === 'function' ? ollamaQueue.getEndpointGeneration() : null);
     const mode = options?.mode === 'query' ? 'query' : 'document';
     const model = options?.model || process.env.EMBED_MODEL || process.env.EMBEDDING_MODEL || 'snowflake-arctic-embed2';
     const formatOpts = {
@@ -384,7 +400,7 @@ export async function getOllamaEmbedding(text, priority = PRIORITY.LOW, options 
         if (windows.length === 0) return null;
         if (windows.length === 1) {
             const singleInput = mode === 'query' ? formatEmbeddingQuery(windows[0], formatOpts) : windows[0];
-            return await _embedSingleOllamaChunk(singleInput, priority, model);
+            return await _embedSingleOllamaChunk(singleInput, priority, model, expectedEndpointGen);
         }
         const batchSize = Math.max(1, ollamaQueue.concurrency || 2);
         const vectors = [];
@@ -393,7 +409,7 @@ export async function getOllamaEmbedding(text, priority = PRIORITY.LOW, options 
             const results = await Promise.all(
                 batch.map((chunk) => {
                     const input = mode === 'query' ? formatEmbeddingQuery(chunk, formatOpts) : chunk;
-                    return _embedSingleOllamaChunk(input, priority, model);
+                    return _embedSingleOllamaChunk(input, priority, model, expectedEndpointGen);
                 })
             );
             // Do NOT silently cache/return a partial centroid when any window fails
@@ -404,7 +420,7 @@ export async function getOllamaEmbedding(text, priority = PRIORITY.LOW, options 
         }
         return _validateCentroid(vectors, windows.length, 'Ollama Chunked Embed');
     }
-    return await _embedSingleOllamaChunk(effectiveSingle, priority, model);
+    return await _embedSingleOllamaChunk(effectiveSingle, priority, model, expectedEndpointGen);
 }
 
 function _parseStrictPositiveDim(raw) {
@@ -575,9 +591,13 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
     const providerConfigured = isEmbeddingProviderConfigured();
     const useDeterministicMock = Boolean(process.env.CI || process.env.NODE_ENV === 'test') && !providerConfigured;
     let ollamaScope = 'queue';
+    let ollamaGen = null;
     if (!customUrl && !useDeterministicMock && providerConfigured) {
         if (typeof ollamaQueue.syncEndpointsFromEnv === 'function') {
             ollamaQueue.syncEndpointsFromEnv();
+        }
+        if (typeof ollamaQueue.getEndpointGeneration === 'function') {
+            ollamaGen = ollamaQueue.getEndpointGeneration();
         }
         ollamaScope = (Array.isArray(ollamaQueue.endpoints) && ollamaQueue.endpoints.length > 0)
             ? ollamaQueue.endpoints
@@ -711,26 +731,36 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
         }
 
         // Fallback to local Ollama (pass raw text + format options so multi-window queries prefix every window)
+        const expectedOllamaGen = customUrl
+            ? (typeof ollamaQueue.getEndpointGeneration === 'function' ? ollamaQueue.getEndpointGeneration() : null)
+            : ollamaGen;
         const vec = await getOllamaEmbedding(text, resolvedPriority, {
             model,
             mode,
             domain,
-            instruction: instruction || undefined
+            instruction: instruction || undefined,
+            expectedEndpointGeneration: expectedOllamaGen
         });
         if (vec) {
-            if (customUrl) {
-                if (typeof ollamaQueue.syncEndpointsFromEnv === 'function') {
-                    ollamaQueue.syncEndpointsFromEnv();
+            const genUnchanged = !Number.isInteger(expectedOllamaGen)
+                || typeof ollamaQueue.getEndpointGeneration !== 'function'
+                || ollamaQueue.getEndpointGeneration() === expectedOllamaGen;
+            if (genUnchanged) {
+                if (customUrl) {
+                    if (typeof ollamaQueue.syncEndpointsFromEnv === 'function') {
+                        ollamaQueue.syncEndpointsFromEnv();
+                    }
+                    const fallbackScope = (Array.isArray(ollamaQueue.endpoints) && ollamaQueue.endpoints.length > 0)
+                        ? ollamaQueue.endpoints
+                        : 'queue';
+                    const fallbackCacheKey = JSON.stringify([dim, ['ollama', fallbackScope], model, mode, domainKey, instructionKey, text]);
+                    setCachedEmbedding(fallbackCacheKey, vec, reqGen);
+                } else {
+                    setCachedEmbedding(cacheKey, vec, reqGen);
                 }
-                const fallbackScope = (Array.isArray(ollamaQueue.endpoints) && ollamaQueue.endpoints.length > 0)
-                    ? ollamaQueue.endpoints
-                    : 'queue';
-                const fallbackCacheKey = JSON.stringify([dim, ['ollama', fallbackScope], model, mode, domainKey, instructionKey, text]);
-                setCachedEmbedding(fallbackCacheKey, vec, reqGen);
-            } else {
-                setCachedEmbedding(cacheKey, vec, reqGen);
+                return vec;
             }
-            return vec;
+            return null;
         }
 
         return null;
@@ -843,7 +873,11 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
         return null;
     }
     const MAX_CHUNKS = 50;
-    const model = options?.model || process.env.EMBED_MODEL || process.env.EMBEDDING_MODEL || 'snowflake-arctic-embed2';
+    const providerInfo = getEmbeddingProvider();
+    const model = options?.model
+        || (providerInfo && providerInfo.provider !== 'offline' && providerInfo.model && providerInfo.model !== 'none'
+            ? providerInfo.model
+            : (process.env.EMBED_MODEL || process.env.EMBEDDING_MODEL || 'snowflake-arctic-embed2'));
     const bounds = _resolveOllamaChunkBounds(model);
     const CHUNK_SIZE = bounds.chunkChars;
     const OVERLAP = bounds.overlapChars;

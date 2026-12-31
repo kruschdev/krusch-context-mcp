@@ -810,4 +810,101 @@ test('generateTagsFromLLM deduplicates and caps LLM-returned tags (S3B-29)', asy
     }
 });
 
+test('R01-L1 regressions: fleet cache isolation, OpenRouter BGE chunk bounds, and 404 breaker bypass', async () => {
+    const originalFetch = globalThis.fetch;
+    const saved = {
+        OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+        EMBEDDING_URL: process.env.EMBEDDING_URL,
+        EMBED_MODEL: process.env.EMBED_MODEL,
+        EMBEDDING_MODEL: process.env.EMBEDDING_MODEL,
+        EMBED_DIMS: process.env.EMBED_DIMS,
+        OLLAMA_URL: process.env.OLLAMA_URL,
+        OLLAMA_FLEET_URLS: process.env.OLLAMA_FLEET_URLS,
+        OLLAMA_NODES: process.env.OLLAMA_NODES,
+        OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL
+    };
+    const origConcurrency = ollamaQueue.concurrency;
+    try {
+        clearEmbeddingCache();
+        delete process.env.OPENROUTER_API_KEY;
+        delete process.env.EMBEDDING_URL;
+        delete process.env.EMBED_MODEL;
+        delete process.env.EMBEDDING_MODEL;
+        delete process.env.OLLAMA_FLEET_URLS;
+        delete process.env.OLLAMA_NODES;
+        delete process.env.OLLAMA_BASE_URL;
+        process.env.EMBED_DIMS = '2';
+
+        // 1. #20: HTTP 404 on /api/embed and /api/embeddings must NOT trip global Ollama circuit breaker
+        process.env.OLLAMA_URL = 'http://missing-model-node:11434';
+        ollamaQueue.stats.clear();
+        ollamaQueue.ensureStats?.();
+        globalThis.fetch = async () => ({
+            ok: false,
+            status: 404,
+            text: async () => '{"error":"model not found"}'
+        });
+        const missingVec = await getOllamaEmbedding('hello 404');
+        assert.strictEqual(missingVec, null);
+        const healthAfter404 = ollamaQueue.health();
+        assert.strictEqual(healthAfter404.length, 1);
+        assert.strictEqual(healthAfter404[0].healthy, true, 'HTTP 404 must not trip global circuit breaker');
+        assert.strictEqual(healthAfter404[0].failures, 0);
+
+        // 2. #3: Queued embedding must not poison fleet A cache after A -> B -> A switch
+        clearEmbeddingCache();
+        ollamaQueue.concurrency = 1;
+        process.env.OLLAMA_URL = 'http://fleet-a-cache:11434';
+        ollamaQueue.stats.clear();
+        ollamaQueue.ensureStats?.();
+        let releaseFirst;
+        const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+        globalThis.fetch = async (url) => {
+            if (String(url).includes('fleet-a-cache')) {
+                await firstGate;
+                return { ok: true, json: async () => ({ embeddings: [[1, 0]] }) };
+            }
+            return { ok: true, json: async () => ({ embeddings: [[0, 1]] }) };
+        };
+        const pBlocker = getEmbedding('blocker-doc');
+        const pVictim = getEmbedding('shared-doc');
+        process.env.OLLAMA_URL = 'http://fleet-b-cache:11434';
+        ollamaQueue.getEndpointGeneration();
+        process.env.OLLAMA_URL = 'http://fleet-a-cache:11434';
+        ollamaQueue.getEndpointGeneration();
+        releaseFirst();
+        await pBlocker;
+        const victimRes = await pVictim;
+        assert.strictEqual(victimRes, null, 'Queued embedding across config generation change must be rejected, not cached');
+        // Fresh fetch on fleet A must return fleet A vector [1, 0]
+        const freshA = await getEmbedding('shared-doc');
+        assert.deepStrictEqual(freshA, [1, 0]);
+
+        // 3. #19: OpenRouter default model (baai/bge-large-en-v1.5) must use <=1100 char chunk bounds
+        clearEmbeddingCache();
+        process.env.OPENROUTER_API_KEY = 'sk-or-test-key';
+        delete process.env.EMBED_MODEL;
+        delete process.env.EMBEDDING_MODEL;
+        delete process.env.EMBEDDING_URL;
+        const sentLens = [];
+        globalThis.fetch = async (_url, opts) => {
+            const body = JSON.parse(opts.body);
+            sentLens.push(body.input.length);
+            return { ok: true, json: async () => ({ data: [{ embedding: [0.6, 0.8] }] }) };
+        };
+        const openRouterRes = await getChunkedCentroidEmbedding('X'.repeat(1500));
+        assert.ok(Array.isArray(openRouterRes));
+        assert.ok(sentLens.length >= 2, `Expected 1500-char OpenRouter input to chunk for bge-large, got lens=${JSON.stringify(sentLens)}`);
+        assert.ok(sentLens.every((len) => len <= 1100), `Expected all OpenRouter bge-large chunks <= 1100 chars, got ${JSON.stringify(sentLens)}`);
+    } finally {
+        ollamaQueue.concurrency = origConcurrency;
+        globalThis.fetch = originalFetch;
+        for (const [k, v] of Object.entries(saved)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+        clearEmbeddingCache();
+    }
+});
+
 

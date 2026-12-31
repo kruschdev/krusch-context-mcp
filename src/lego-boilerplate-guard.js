@@ -291,7 +291,7 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
     const maskTemplateBody = () => {
         while (i < len) {
             if (text[i] === '\\' && i + 1 < len) {
-                out += text[i + 1] === '\n' ? '\n' : '  ';
+                out += text[i + 1] === '\n' ? ' \n' : '  ';
                 i += 2;
                 continue;
             }
@@ -329,7 +329,7 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
             i += 3;
             while (i < len) {
                 if (text[i] === '\\' && i + 1 < len) {
-                    out += text[i + 1] === '\n' ? '\n' : '  ';
+                    out += text[i + 1] === '\n' ? ' \n' : '  ';
                     i += 2;
                     continue;
                 }
@@ -409,7 +409,7 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
                 if (text[i] === '\\' && i + 1 < len) {
                     out += keepQuotedStrings
                         ? text[i] + text[i + 1]
-                        : (text[i + 1] === '\n' ? '\n' : '  ');
+                        : (text[i + 1] === '\n' ? ' \n' : '  ');
                     i += 2;
                     continue;
                 }
@@ -536,6 +536,7 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
                 filePath: defaultPath,
                 addedCode: boundedText,
                 survivingCode: boundedText,
+                addedLineNumbers: null,
                 deleted: false
             }]
         };
@@ -547,12 +548,12 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
 
     const getOrCreateEntry = (fp) => {
         if (!fp) {
-            const entry = { filePath: defaultPath, addedLines: [], survivingLines: [], deleted: false };
+            const entry = { filePath: defaultPath, addedLines: [], survivingLines: [], addedLineNumbers: [], deleted: false };
             anonymousHunks.push(entry);
             return entry;
         }
         if (!fileMap.has(fp)) {
-            fileMap.set(fp, { filePath: fp, addedLines: [], survivingLines: [], deleted: false });
+            fileMap.set(fp, { filePath: fp, addedLines: [], survivingLines: [], addedLineNumbers: [], deleted: false });
         }
         return fileMap.get(fp);
     };
@@ -592,6 +593,7 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
                     currentEntry = getOrCreateEntry(pendingHeaderPath || defaultPath);
                 }
                 const content = line.slice(1);
+                currentEntry.addedLineNumbers.push(currentEntry.survivingLines.length);
                 currentEntry.addedLines.push(content);
                 currentEntry.survivingLines.push(content);
                 continue;
@@ -680,6 +682,7 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
                 currentEntry = getOrCreateEntry(pendingHeaderPath || defaultPath);
             }
             const content = line.slice(1);
+            currentEntry.addedLineNumbers.push(currentEntry.survivingLines.length);
             currentEntry.addedLines.push(content);
             currentEntry.survivingLines.push(content);
         } else if (line.startsWith(' ')) {
@@ -698,6 +701,7 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
             filePath: entry.filePath,
             addedCode: entry.addedLines.join('\n'),
             survivingCode: entry.survivingLines.join('\n'),
+            addedLineNumbers: new Set(entry.addedLineNumbers),
             deleted: false
         }));
 
@@ -751,15 +755,111 @@ const MCP_NEW_SERVER_RE = /\bnew\s+Server\s*\(/;
 const MCP_STDIO_TRANSPORT_RE = /\bStdioServerTransport\b/;
 const MCP_TOOLKIT_ROOT_SYMBOLS_RE = /\b(?:createMcpServer|defineMcpTool)\b/;
 
-function hasToolkitModuleImport(source, specifierPattern) {
-    if (!source) return false;
-    const esmNamedRe = new RegExp(
-        `(?:^|[;\\n])\\s*(?:import|export)\\s+[^;'"\`]+\\bfrom\\s+['"]${specifierPattern}['"]`,
-        'm'
-    );
-    const esmSideRe = new RegExp(`(?:^|[;\\n])\\s*import\\s+['"]${specifierPattern}['"]`, 'm');
-    const callRe = new RegExp(`\\b(?:require|import)\\s*\\(\\s*['"]${specifierPattern}['"]\\s*\\)`);
-    return esmNamedRe.test(source) || esmSideRe.test(source) || callRe.test(source);
+function readQuotedLiteralAt(source, quoteIdx) {
+    if (!source || quoteIdx < 0 || quoteIdx >= source.length) return null;
+    const quote = source[quoteIdx];
+    if (quote !== "'" && quote !== '"') return null;
+    let i = quoteIdx + 1;
+    let value = '';
+    while (i < source.length) {
+        const ch = source[i];
+        if (ch === '\\' && i + 1 < source.length) {
+            value += source[i + 1];
+            i += 2;
+            continue;
+        }
+        if (ch === '\n' || ch === quote) {
+            return ch === quote ? value : null;
+        }
+        value += ch;
+        i += 1;
+    }
+    return null;
+}
+
+function buildLineStarts(text) {
+    const starts = [0];
+    for (let i = 0; i < text.length; i++) {
+        if (text.charCodeAt(i) === 10) starts.push(i + 1);
+    }
+    return starts;
+}
+
+function lineNumberForOffset(lineStarts, offset) {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineStarts[mid] <= offset) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+function rangeOverlapsAddedLines(addedLineSet, startLine, endLine) {
+    if (!addedLineSet) return true;
+    for (let ln = startLine; ln <= endLine; ln++) {
+        if (addedLineSet.has(ln)) return true;
+    }
+    return false;
+}
+
+function findMatchingDelim(source, openIdx, openCh, closeCh) {
+    let depth = 1;
+    let i = openIdx + 1;
+    while (i < source.length && depth > 0) {
+        const ch = source[i];
+        if (ch === openCh) depth += 1;
+        else if (ch === closeCh) depth -= 1;
+        i += 1;
+    }
+    return depth === 0 ? i - 1 : source.length - 1;
+}
+
+function hasExecutableModuleImport(maskedSource, cleanSource, specifierPattern) {
+    if (!maskedSource || !cleanSource) return false;
+    const specRe = new RegExp(`^(?:${specifierPattern})$`);
+    const patterns = [
+        /(?:^|[;\n])\s*(?:import|export)\s+[^;'"`]+\bfrom\s*(['"])/gm,
+        /(?:^|[;\n])\s*import\s*(['"])/gm,
+        /\b(?:require|import)\s*\(\s*(['"])/gm
+    ];
+    for (const re of patterns) {
+        let m;
+        while ((m = re.exec(maskedSource)) !== null) {
+            const quoteIdx = m.index + m[0].length - 1;
+            const spec = readQuotedLiteralAt(cleanSource, quoteIdx);
+            if (spec !== null && specRe.test(spec)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, addedLineSet) {
+    if (!maskedSurviving || !cleanSurviving) return false;
+    const siteRe = /(?:\b(?:writeHead|setHeader|new\s+Headers|new\s+Response|StreamingResponse|Response)\s*\(|\.(?:set|append)\s*\(|\bheaders\s*[:=]\s*[\[{])/gi;
+    const lineStarts = addedLineSet ? buildLineStarts(maskedSurviving) : null;
+    const slices = [];
+    let m;
+    while ((m = siteRe.exec(maskedSurviving)) !== null) {
+        const opener = m[0][m[0].length - 1];
+        const openIdx = m.index + m[0].length - 1;
+        const closeCh = opener === '(' ? ')' : (opener === '{' ? '}' : ']');
+        const closeIdx = findMatchingDelim(maskedSurviving, openIdx, opener, closeCh);
+        const text = cleanSurviving.slice(m.index, closeIdx + 1);
+        const startLine = lineStarts ? lineNumberForOffset(lineStarts, m.index) : 0;
+        const endLine = lineStarts ? lineNumberForOffset(lineStarts, closeIdx) : 0;
+        const overlapsAdded = !addedLineSet || rangeOverlapsAddedLines(addedLineSet, startLine, endLine);
+        slices.push({ text, overlapsAdded });
+    }
+    if (slices.length === 0) return false;
+    const combined = slices.map((s) => s.text).join('\n');
+    if (!SSE_MIME_RE.test(combined) || !SSE_BUFFER_OR_CACHE_RE.test(combined)) {
+        return false;
+    }
+    return slices.some((s) => s.overlapsAdded && (SSE_MIME_RE.test(s.text) || SSE_BUFFER_OR_CACHE_RE.test(s.text)));
 }
 
 function hasPythonToolkitImport(docMaskedSource, modulePattern, symbolPattern = null) {
@@ -773,16 +873,22 @@ function hasPythonToolkitImport(docMaskedSource, modulePattern, symbolPattern = 
     return false;
 }
 
-function extractNodeSqliteBindings(source) {
+function extractNodeSqliteBindings(maskedSource, cleanSource = maskedSource) {
     const localNames = new Set();
     const nsNames = new Set();
     let hasImport = false;
-    if (!source) return { hasImport, localNames, nsNames };
+    if (!maskedSource) return { hasImport, localNames, nsNames };
+
+    const isNodeSqliteFromMatch = (matchEndIdx) => {
+        const spec = readQuotedLiteralAt(cleanSource, matchEndIdx - 1);
+        return spec === 'node:sqlite';
+    };
 
     // Named ESM imports: `import { DatabaseSync, DatabaseSync as DB } from 'node:sqlite'`
-    const namedImportRe = /(?:^|[;\n])\s*import\s+(?:type\s+)?\{([^}]*)\}\s*from\s*['"]node:sqlite['"]/gm;
+    const namedImportRe = /(?:^|[;\n])\s*import\s+(?:type\s+)?\{([^}]*)\}\s*from\s*(['"])/gm;
     let m;
-    while ((m = namedImportRe.exec(source)) !== null) {
+    while ((m = namedImportRe.exec(maskedSource)) !== null) {
+        if (!isNodeSqliteFromMatch(m.index + m[0].length)) continue;
         hasImport = true;
         for (const rawPart of m[1].split(',')) {
             const part = rawPart.trim();
@@ -792,22 +898,25 @@ function extractNodeSqliteBindings(source) {
     }
 
     // Namespace ESM import: `import * as sql from 'node:sqlite'`
-    const nsImportRe = /(?:^|[;\n])\s*import\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['"]node:sqlite['"]/gm;
-    while ((m = nsImportRe.exec(source)) !== null) {
+    const nsImportRe = /(?:^|[;\n])\s*import\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*(['"])/gm;
+    while ((m = nsImportRe.exec(maskedSource)) !== null) {
+        if (!isNodeSqliteFromMatch(m.index + m[0].length)) continue;
         hasImport = true;
         nsNames.add(m[1]);
     }
 
     // Default ESM import: `import sql from 'node:sqlite'`
-    const defImportRe = /(?:^|[;\n])\s*import\s+([A-Za-z_$][\w$]*)\s+from\s*['"]node:sqlite['"]/gm;
-    while ((m = defImportRe.exec(source)) !== null) {
+    const defImportRe = /(?:^|[;\n])\s*import\s+([A-Za-z_$][\w$]*)\s+from\s*(['"])/gm;
+    while ((m = defImportRe.exec(maskedSource)) !== null) {
+        if (!isNodeSqliteFromMatch(m.index + m[0].length)) continue;
         hasImport = true;
         nsNames.add(m[1]);
     }
 
     // CommonJS destructured require: `const { DatabaseSync: DB } = require('node:sqlite')`
-    const cjsNamedRe = /\{([^}]*)\}\s*=\s*require\s*\(\s*['"]node:sqlite['"]\s*\)/g;
-    while ((m = cjsNamedRe.exec(source)) !== null) {
+    const cjsNamedRe = /\{([^}]*)\}\s*=\s*require\s*\(\s*(['"])/g;
+    while ((m = cjsNamedRe.exec(maskedSource)) !== null) {
+        if (!isNodeSqliteFromMatch(m.index + m[0].length)) continue;
         hasImport = true;
         for (const rawPart of m[1].split(',')) {
             const part = rawPart.trim();
@@ -817,14 +926,15 @@ function extractNodeSqliteBindings(source) {
     }
 
     // CommonJS namespace require: `const sql = require('node:sqlite')`
-    const cjsNsRe = /\b([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['"]node:sqlite['"]\s*\)/g;
-    while ((m = cjsNsRe.exec(source)) !== null) {
+    const cjsNsRe = /\b([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*(['"])/g;
+    while ((m = cjsNsRe.exec(maskedSource)) !== null) {
+        if (!isNodeSqliteFromMatch(m.index + m[0].length)) continue;
         hasImport = true;
         nsNames.add(m[1]);
     }
 
     // Side-effect import / bare require('node:sqlite')
-    if (!hasImport && hasToolkitModuleImport(source, 'node:sqlite')) {
+    if (!hasImport && hasExecutableModuleImport(maskedSource, cleanSource, 'node:sqlite')) {
         hasImport = true;
     }
 
@@ -870,8 +980,8 @@ const BOILERPLATE_RULES = [
             if (!addedTrigger) return false;
 
             const hasToolkitMcp =
-                hasToolkitModuleImport(survivingCode, MCP_TOOLKIT_SPEC) ||
-                (hasToolkitModuleImport(survivingCode, TOOLKIT_JS_ROOT_SPEC) && MCP_TOOLKIT_ROOT_SYMBOLS_RE.test(maskedSurviving));
+                hasExecutableModuleImport(maskedSurviving, survivingCode, MCP_TOOLKIT_SPEC) ||
+                (hasExecutableModuleImport(maskedSurviving, survivingCode, TOOLKIT_JS_ROOT_SPEC) && MCP_TOOLKIT_ROOT_SYMBOLS_RE.test(maskedSurviving));
             return !hasToolkitMcp;
         }
     },
@@ -883,22 +993,15 @@ const BOILERPLATE_RULES = [
         toolkitAnchor: 'lib/spec.md#INV-LEGO-03 (@krusch/toolkit/streaming | @krusch/toolkit/edge)',
         content:
             'Avoid manual SSE header blocks (`text/event-stream` + `Cache-Control` / `X-Accel-Buffering`). Use `sseResponse` / `streamChat` (`@krusch/toolkit/streaming`), `edgeSseResponse` (`@krusch/toolkit/edge`), or `sse_event_response` (`krusch_toolkit.fastapi_app`).',
-        matches(addedCode, survivingCode, _maskedAdded = addedCode, _maskedSurviving = survivingCode, docMaskedAdded = addedCode, docMaskedSurviving = survivingCode) {
-            const hasHeaders =
-                SSE_MIME_RE.test(docMaskedSurviving) &&
-                SSE_BUFFER_OR_CACHE_RE.test(docMaskedSurviving) &&
-                SSE_EXEC_CONTEXT_RE.test(docMaskedSurviving);
-            if (!hasHeaders) return false;
-
-            const addedTrigger =
-                SSE_MIME_RE.test(docMaskedAdded) ||
-                SSE_BUFFER_OR_CACHE_RE.test(docMaskedAdded);
-            if (!addedTrigger) return false;
+        matches(_addedCode, survivingCode, _maskedAdded = _addedCode, maskedSurviving = survivingCode, _docMaskedAdded = _addedCode, docMaskedSurviving = survivingCode, addedLineSet = null) {
+            if (!hasExecutableSseHeaderBoilerplate(maskedSurviving, survivingCode, addedLineSet)) {
+                return false;
+            }
 
             const hasToolkitSse =
-                hasToolkitModuleImport(docMaskedSurviving, SSE_TOOLKIT_NODE_SPEC) ||
+                hasExecutableModuleImport(maskedSurviving, survivingCode, SSE_TOOLKIT_NODE_SPEC) ||
                 hasPythonToolkitImport(docMaskedSurviving, 'krusch_toolkit\\.fastapi_app', 'fastapi_app|sse_event_response') ||
-                (hasToolkitModuleImport(docMaskedSurviving, TOOLKIT_JS_ROOT_SPEC) && SSE_TOOLKIT_NODE_SYMBOLS_RE.test(docMaskedSurviving));
+                (hasExecutableModuleImport(maskedSurviving, survivingCode, TOOLKIT_JS_ROOT_SPEC) && SSE_TOOLKIT_NODE_SYMBOLS_RE.test(maskedSurviving));
             return !hasToolkitSse;
         }
     },
@@ -916,11 +1019,11 @@ const BOILERPLATE_RULES = [
                 PG_QUALIFIED_POOL_RE.test(maskedAdded);
             const hasImportedPgPool =
                 PG_UNQUALIFIED_POOL_RE.test(maskedSurviving) &&
-                PG_DRIVER_IMPORT_RE.test(survivingCode) &&
-                (PG_UNQUALIFIED_POOL_RE.test(maskedAdded) || PG_DRIVER_IMPORT_RE.test(addedCode));
+                hasExecutableModuleImport(maskedSurviving, survivingCode, 'pg') &&
+                (PG_UNQUALIFIED_POOL_RE.test(maskedAdded) || hasExecutableModuleImport(maskedAdded, addedCode, 'pg'));
             const hasToolkitPg =
-                hasToolkitModuleImport(survivingCode, PG_TOOLKIT_SPEC) ||
-                (hasToolkitModuleImport(survivingCode, TOOLKIT_JS_ROOT_SPEC) && PG_TOOLKIT_SYMBOLS_RE.test(maskedSurviving));
+                hasExecutableModuleImport(maskedSurviving, survivingCode, PG_TOOLKIT_SPEC) ||
+                (hasExecutableModuleImport(maskedSurviving, survivingCode, TOOLKIT_JS_ROOT_SPEC) && PG_TOOLKIT_SYMBOLS_RE.test(maskedSurviving));
 
             if ((hasQualifiedPg || hasImportedPgPool) && !hasToolkitPg) {
                 return true;
@@ -928,17 +1031,17 @@ const BOILERPLATE_RULES = [
 
             const hasRawBetterSqlite =
                 SQLITE_RAW_DB_RE.test(maskedSurviving) &&
-                SQLITE_DRIVER_IMPORT_RE.test(survivingCode) &&
-                (SQLITE_RAW_DB_RE.test(maskedAdded) || SQLITE_DRIVER_IMPORT_RE.test(addedCode));
-            const nodeSqliteBindings = extractNodeSqliteBindings(survivingCode);
-            const addedNodeSqliteImport = extractNodeSqliteBindings(addedCode).hasImport;
+                hasExecutableModuleImport(maskedSurviving, survivingCode, 'better-sqlite3') &&
+                (SQLITE_RAW_DB_RE.test(maskedAdded) || hasExecutableModuleImport(maskedAdded, addedCode, 'better-sqlite3'));
+            const nodeSqliteBindings = extractNodeSqliteBindings(maskedSurviving, survivingCode);
+            const addedNodeSqliteImport = extractNodeSqliteBindings(maskedAdded, addedCode).hasImport;
             const hasRawNodeSqlite =
                 nodeSqliteBindings.hasImport &&
                 matchesNodeSqliteNewExpr(maskedSurviving, nodeSqliteBindings) &&
                 (matchesNodeSqliteNewExpr(maskedAdded, nodeSqliteBindings) || addedNodeSqliteImport);
             const hasToolkitSqlite =
-                hasToolkitModuleImport(survivingCode, SQLITE_TOOLKIT_SPEC) ||
-                (hasToolkitModuleImport(survivingCode, TOOLKIT_JS_ROOT_SPEC) && SQLITE_TOOLKIT_SYMBOLS_RE.test(maskedSurviving));
+                hasExecutableModuleImport(maskedSurviving, survivingCode, SQLITE_TOOLKIT_SPEC) ||
+                (hasExecutableModuleImport(maskedSurviving, survivingCode, TOOLKIT_JS_ROOT_SPEC) && SQLITE_TOOLKIT_SYMBOLS_RE.test(maskedSurviving));
 
             return (hasRawBetterSqlite || hasRawNodeSqlite) && !hasToolkitSqlite;
         }
@@ -978,10 +1081,10 @@ const BOILERPLATE_RULES = [
         toolkitAnchor: 'lib/spec.md#INV-LEGO-03 (@krusch/toolkit/react)',
         content:
             'Avoid un-aborted `fetch(` inside React `useEffect`. Use `useApiQuery`, `useSSEStream`, or `fetchApiJson` from `@krusch/toolkit/react` (or wire `AbortController` `signal` teardown).',
-        matches(addedCode, survivingCode, maskedAdded = addedCode, maskedSurviving = survivingCode) {
+        matches(addedCode, survivingCode, maskedAdded = addedCode, maskedSurviving = survivingCode, _docMaskedAdded = addedCode, _docMaskedSurviving = survivingCode, addedLineSet = null) {
             const hasToolkitReact =
-                hasToolkitModuleImport(survivingCode, REACT_TOOLKIT_SPEC) ||
-                (hasToolkitModuleImport(survivingCode, TOOLKIT_JS_ROOT_SPEC) && REACT_TOOLKIT_SYMBOLS_RE.test(maskedSurviving));
+                hasExecutableModuleImport(maskedSurviving, survivingCode, REACT_TOOLKIT_SPEC) ||
+                (hasExecutableModuleImport(maskedSurviving, survivingCode, TOOLKIT_JS_ROOT_SPEC) && REACT_TOOLKIT_SYMBOLS_RE.test(maskedSurviving));
             if (hasToolkitReact) return false;
 
             const addedTrigger =
@@ -989,7 +1092,7 @@ const BOILERPLATE_RULES = [
                 REACT_RAW_FETCH_RE.test(maskedAdded);
             if (!addedTrigger) return false;
 
-            return hasUnabortedFetchInsideUseEffect(maskedSurviving);
+            return hasUnabortedFetchInsideUseEffect(maskedSurviving, survivingCode, addedLineSet);
         }
     },
     {
@@ -1012,8 +1115,8 @@ const BOILERPLATE_RULES = [
             if (!addedTrigger) return false;
 
             const hasToolkitWebhooks =
-                hasToolkitModuleImport(survivingCode, WEBHOOK_TOOLKIT_SPEC) ||
-                (hasToolkitModuleImport(survivingCode, TOOLKIT_JS_ROOT_SPEC) && WEBHOOK_TOOLKIT_SYMBOLS_RE.test(maskedSurviving));
+                hasExecutableModuleImport(maskedSurviving, survivingCode, WEBHOOK_TOOLKIT_SPEC) ||
+                (hasExecutableModuleImport(maskedSurviving, survivingCode, TOOLKIT_JS_ROOT_SPEC) && WEBHOOK_TOOLKIT_SYMBOLS_RE.test(maskedSurviving));
             return !hasToolkitWebhooks;
         }
     }
@@ -1032,240 +1135,134 @@ function isSpaceCode(c) {
     return c === 32 || c === 10 || c === 13 || c === 9 || c === 12 || c === 11;
 }
 
-function hasUnabortedFetchInsideUseEffect(cleaned) {
-    if (!REACT_USE_EFFECT_RE.test(cleaned) || !REACT_RAW_FETCH_RE.test(cleaned)) {
+function splitTopLevelArgs(maskedArgList, cleanArgList) {
+    const args = [];
+    let start = 0;
+    let pDepth = 0;
+    let bDepth = 0;
+    let cDepth = 0;
+    for (let i = 0; i < maskedArgList.length; i++) {
+        const ch = maskedArgList[i];
+        if (ch === '(') pDepth += 1;
+        else if (ch === ')' && pDepth > 0) pDepth -= 1;
+        else if (ch === '[') bDepth += 1;
+        else if (ch === ']' && bDepth > 0) bDepth -= 1;
+        else if (ch === '{') cDepth += 1;
+        else if (ch === '}' && cDepth > 0) cDepth -= 1;
+        else if (ch === ',' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            args.push({
+                masked: maskedArgList.slice(start, i),
+                clean: cleanArgList.slice(start, i)
+            });
+            start = i + 1;
+        }
+    }
+    const tailMasked = maskedArgList.slice(start);
+    const tailClean = cleanArgList.slice(start);
+    if (tailMasked.trim() || tailClean.trim() || args.length > 0) {
+        args.push({ masked: tailMasked, clean: tailClean });
+    }
+    return args;
+}
+
+function hasTopLevelSignalProperty(maskedArg, cleanArg) {
+    const trimmedClean = String(cleanArg || '').trim();
+    if (!trimmedClean.startsWith('{') || !trimmedClean.endsWith('}')) {
+        return false;
+    }
+    const innerOpenClean = cleanArg.indexOf('{');
+    const innerCloseClean = cleanArg.lastIndexOf('}');
+    const innerOpenMasked = maskedArg.indexOf('{');
+    const innerCloseMasked = maskedArg.lastIndexOf('}');
+    if (innerOpenClean === -1 || innerCloseClean <= innerOpenClean || innerOpenMasked === -1 || innerCloseMasked <= innerOpenMasked) {
+        return false;
+    }
+    const bodyMasked = maskedArg.slice(innerOpenMasked + 1, innerCloseMasked);
+    const bodyClean = cleanArg.slice(innerOpenClean + 1, innerCloseClean);
+    const entries = splitTopLevelArgs(bodyMasked, bodyClean);
+    for (const entry of entries) {
+        const rawEntry = entry.clean.trim();
+        if (!rawEntry) continue;
+        if (/^(?:signal|['"]signal['"])\s*:/.test(rawEntry)) {
+            return true;
+        }
+        if (/^signal$/.test(rawEntry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function hasUnabortedFetchInsideUseEffect(maskedSource, cleanSource = maskedSource, addedLineSet = null) {
+    if (!REACT_USE_EFFECT_RE.test(maskedSource) || !REACT_RAW_FETCH_RE.test(maskedSource)) {
         return false;
     }
 
+    const lineStarts = addedLineSet ? buildLineStarts(maskedSource) : null;
     const useEffectRe = /\buseEffect\s*\(/g;
-    const len = cleaned.length;
+    const len = maskedSource.length;
     let cursor = 0;
     let match;
 
-    while ((match = useEffectRe.exec(cleaned)) !== null) {
+    while ((match = useEffectRe.exec(maskedSource)) !== null) {
         if (match.index < cursor) continue;
+        const useEffectStartLine = lineStarts ? lineNumberForOffset(lineStarts, match.index) : 0;
         const openParenIdx = match.index + match[0].length - 1;
         let i = openParenIdx + 1;
         let depth = 1;
         let braceDepth = 0;
         let bracketDepth = 0;
-        let firstArgEnd = -1;
-        const tplBraceStack = [];
-        let lastSigChar = '(';
-        let lastWord = '';
-        let wordBuf = '';
-        let codeSpan = '(';
-
-        const flushWord = () => {
-            if (wordBuf) {
-                lastWord = wordBuf;
-                wordBuf = '';
-            }
-        };
-
-        const skipTemplateLiteral = () => {
-            while (i < len) {
-                const tc = cleaned.charCodeAt(i);
-                if (tc === 92 && i + 1 < len) {
-                    i += 2;
-                    continue;
-                }
-                if (tc === 36 && cleaned.charCodeAt(i + 1) === 123) {
-                    tplBraceStack.push(0);
-                    lastSigChar = '{';
-                    lastWord = '';
-                    codeSpan += ' {';
-                    i += 2;
-                    return;
-                }
-                if (tc === 96) {
-                    lastSigChar = '`';
-                    lastWord = '';
-                    codeSpan += ' ';
-                    i += 1;
-                    return;
-                }
-                i += 1;
-            }
-        };
+        let firstArgEndOffset = -1;
 
         while (i < len && depth > 0) {
-            const code = cleaned.charCodeAt(i);
-            const ch = cleaned[i];
-
-            if (code === 47 && (i === 0 || cleaned.charCodeAt(i - 1) !== 60)) {
-                flushWord();
-                const lastSigCode = lastSigChar ? lastSigChar.charCodeAt(0) : 0;
-                const canStartRegex =
-                    lastSigChar === '' ||
-                    '(,[=:{;!&|?+-*~^%>'.includes(lastSigChar) ||
-                    (((lastSigCode >= 97 && lastSigCode <= 122) ||
-                        (lastSigCode >= 65 && lastSigCode <= 90) ||
-                        lastSigCode === 95 ||
-                        lastSigCode === 36) &&
-                        JS_REGEX_PREFIX_KEYWORDS.has(lastWord));
-                if (canStartRegex) {
-                    const regexEnd = tryScanJsRegex(cleaned, i);
-                    if (regexEnd > i) {
-                        i = regexEnd;
-                        lastSigChar = '/';
-                        lastWord = '';
-                        codeSpan += ' ';
-                        continue;
-                    }
-                }
-                lastSigChar = '/';
-                codeSpan += '/';
-                i += 1;
-                continue;
-            }
-
-            if (code === 96) {
-                flushWord();
-                codeSpan += ' ';
-                i += 1;
-                skipTemplateLiteral();
-                continue;
-            }
-
-            if (code === 39 || code === 34) {
-                flushWord();
-                const quoteCode = code;
-                i += 1;
-                while (i < len) {
-                    const qc = cleaned.charCodeAt(i);
-                    if (qc === 92 && i + 1 < len) {
-                        i += 2;
-                        continue;
-                    }
-                    if (qc === 10) break;
-                    i += 1;
-                    if (qc === quoteCode) break;
-                }
-                lastSigChar = ch;
-                lastWord = '';
-                codeSpan += ' ';
-                continue;
-            }
-
-            if (tplBraceStack.length > 0) {
-                if (code === 123) {
-                    flushWord();
-                    tplBraceStack[tplBraceStack.length - 1] += 1;
-                    lastSigChar = '{';
-                    codeSpan += '{';
-                    i += 1;
-                    continue;
-                }
-                if (code === 125) {
-                    flushWord();
-                    if (tplBraceStack[tplBraceStack.length - 1] > 0) {
-                        tplBraceStack[tplBraceStack.length - 1] -= 1;
-                        lastSigChar = '}';
-                        codeSpan += '}';
-                        i += 1;
-                        continue;
-                    }
-                    tplBraceStack.pop();
-                    codeSpan += '} ';
-                    i += 1;
-                    skipTemplateLiteral();
-                    continue;
-                }
-            }
-
-            if (code === 123) {
-                flushWord();
+            const ch = maskedSource[i];
+            if (ch === '{') {
                 braceDepth += 1;
-                lastSigChar = '{';
-                codeSpan += '{';
-                i += 1;
-                continue;
-            }
-            if (code === 125) {
-                flushWord();
+            } else if (ch === '}') {
                 if (braceDepth > 0) braceDepth -= 1;
-                lastSigChar = '}';
-                codeSpan += '}';
-                i += 1;
-                continue;
-            }
-            if (code === 91) {
-                flushWord();
+            } else if (ch === '[') {
                 bracketDepth += 1;
-                lastSigChar = '[';
-                codeSpan += '[';
-                i += 1;
-                continue;
-            }
-            if (code === 93) {
-                flushWord();
+            } else if (ch === ']') {
                 if (bracketDepth > 0) bracketDepth -= 1;
-                lastSigChar = ']';
-                codeSpan += ']';
-                i += 1;
-                continue;
-            }
-            if (code === 44 && depth === 1 && braceDepth === 0 && bracketDepth === 0 && firstArgEnd === -1) {
-                flushWord();
-                firstArgEnd = codeSpan.length;
-                lastSigChar = ',';
-                codeSpan += ',';
-                i += 1;
-                continue;
-            }
-            if (code === 40) {
-                flushWord();
+            } else if (ch === ',' && depth === 1 && braceDepth === 0 && bracketDepth === 0 && firstArgEndOffset === -1) {
+                firstArgEndOffset = i;
+            } else if (ch === '(') {
                 depth += 1;
-                lastSigChar = '(';
-                codeSpan += '(';
-                i += 1;
-                continue;
-            }
-            if (code === 41) {
-                flushWord();
+            } else if (ch === ')') {
                 depth -= 1;
-                lastSigChar = ')';
-                codeSpan += ')';
-                i += 1;
-                continue;
             }
-
-            if (isWordOrDotCode(code)) {
-                wordBuf += ch;
-                lastSigChar = ch;
-            } else {
-                flushWord();
-                if (!isSpaceCode(code)) {
-                    lastSigChar = ch;
-                }
-            }
-            codeSpan += ch;
             i += 1;
         }
 
-        // If EOF is reached before depth === 0 (truncated diff hunk), codeSpan contains remaining span
         cursor = i;
-        // Inspect ONLY the first argument (the effect callback), ignoring dependency arrays like `[signal]`
-        const callbackSpan = firstArgEnd === -1
-            ? codeSpan.slice(1)
-            : codeSpan.slice(1, firstArgEnd);
+        const callbackStartOffset = openParenIdx + 1;
+        const callbackEndOffset = firstArgEndOffset === -1 ? (depth === 0 ? i - 1 : len) : firstArgEndOffset;
+        const maskedCallback = maskedSource.slice(callbackStartOffset, callbackEndOffset);
+        const cleanCallback = cleanSource.slice(callbackStartOffset, callbackEndOffset);
 
         const fetchCallRe = /(?:^|[^.\w$])(?:\(\s*)*(?:(?:window|globalThis|self)\s*\.\s*)?fetch(?:\s*\))*\s*\(/g;
         let fetchMatch;
-        while ((fetchMatch = fetchCallRe.exec(callbackSpan)) !== null) {
+        while ((fetchMatch = fetchCallRe.exec(maskedCallback)) !== null) {
+            const fetchRelStart = fetchMatch.index + (fetchMatch[0].length - fetchMatch[0].trimStart().length);
             const callOpenParen = fetchMatch.index + fetchMatch[0].length - 1;
-            let pDepth = 1;
-            let k = callOpenParen + 1;
-            while (k < callbackSpan.length && pDepth > 0) {
-                const kc = callbackSpan.charCodeAt(k);
-                if (kc === 40) pDepth += 1;
-                else if (kc === 41) pDepth -= 1;
-                k += 1;
-            }
-            const callArgs = callbackSpan.slice(callOpenParen + 1, pDepth === 0 ? k - 1 : callbackSpan.length);
-            if (!/\bsignal\b/.test(callArgs)) {
-                return true;
+            const callCloseParen = findMatchingDelim(maskedCallback, callOpenParen, '(', ')');
+            const maskedArgsStr = maskedCallback.slice(callOpenParen + 1, maskedCallback[callCloseParen] === ')' ? callCloseParen : maskedCallback.length);
+            const cleanArgsStr = cleanCallback.slice(callOpenParen + 1, maskedCallback[callCloseParen] === ')' ? callCloseParen : cleanCallback.length);
+            const callArgs = splitTopLevelArgs(maskedArgsStr, cleanArgsStr);
+            const secondArg = callArgs.length >= 2 ? callArgs[1] : null;
+            const hasSignal = Boolean(secondArg && hasTopLevelSignalProperty(secondArg.masked, secondArg.clean));
+            if (!hasSignal) {
+                if (!addedLineSet) return true;
+                const fetchAbsStart = callbackStartOffset + fetchRelStart;
+                const fetchAbsEnd = callbackStartOffset + callCloseParen;
+                const fetchStartLine = lineNumberForOffset(lineStarts, fetchAbsStart);
+                const fetchEndLine = lineNumberForOffset(lineStarts, fetchAbsEnd);
+                if (
+                    addedLineSet.has(useEffectStartLine) ||
+                    rangeOverlapsAddedLines(addedLineSet, fetchStartLine, fetchEndLine)
+                ) {
+                    return true;
+                }
             }
         }
     }
@@ -1287,10 +1284,16 @@ function hasUnabortedFetchInsideUseEffect(cleaned) {
  *   provenance: { file: string, citation: string }
  * }>}
  */
-export function detectHandRolledBoilerplate(code = '', filePath = '') {
+export function detectHandRolledBoilerplate(code = '', filePath = '', options = {}) {
     if (typeof code !== 'string' || !code.trim()) {
         return [];
     }
+
+    const rawMax = options?.maxFindings;
+    const maxFindings = rawMax === Infinity
+        ? Infinity
+        : (Number.isFinite(rawMax) && rawMax >= 0 ? Math.floor(rawMax) : 2);
+    if (maxFindings === 0) return [];
 
     const boundedCode = sliceUtf16Safe(code, MAX_INSPECT_CHARS);
     const callerPath = typeof filePath === 'string' ? filePath.trim() : '';
@@ -1313,12 +1316,12 @@ export function detectHandRolledBoilerplate(code = '', filePath = '') {
                 : maskStringLiterals(cleanSurviving, { isPython });
             const docMaskedAdded = isPython
                 ? maskStringLiterals(cleanAdded, { isPython: true, keepQuotedStrings: true })
-                : cleanAdded;
+                : maskedAdded;
             const docMaskedSurviving = hunk.survivingCode === hunk.addedCode
                 ? docMaskedAdded
                 : (isPython
                     ? maskStringLiterals(cleanSurviving, { isPython: true, keepQuotedStrings: true })
-                    : cleanSurviving);
+                    : maskedSurviving);
             return {
                 ...hunk,
                 cleanAdded,
@@ -1351,7 +1354,8 @@ export function detectHandRolledBoilerplate(code = '', filePath = '') {
                 segment.maskedAdded,
                 segment.maskedSurviving,
                 segment.docMaskedAdded,
-                segment.docMaskedSurviving
+                segment.docMaskedSurviving,
+                segment.addedLineNumbers
             )) {
                 const targetFile = segment.filePath || normalizeFilePath(callerPath) || rule.toolkitFile;
                 const citation = segment.filePath || callerPath
@@ -1370,7 +1374,7 @@ export function detectHandRolledBoilerplate(code = '', filePath = '') {
                 break;
             }
         }
-        if (findings.length >= 2) {
+        if (findings.length >= maxFindings) {
             break;
         }
     }

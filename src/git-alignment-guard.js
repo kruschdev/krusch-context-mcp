@@ -74,6 +74,23 @@ function isGitTimeoutError(err) {
     return err.code === 'ETIMEDOUT' || err.killed === true || /timed?\s*out/i.test(String(err.message || ''));
 }
 
+function hasTableColumn(db, tableName, colName) {
+    if (!db || typeof db.prepare !== 'function') return false;
+    try {
+        const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+        return cols.some((c) => c && c.name === colName);
+    } catch {
+        return false;
+    }
+}
+
+function projectScopeClause(targetProject, col = 'project') {
+    if (targetProject) {
+        return { sql: `(${col} = ? OR ${col} IS NULL)`, params: [targetProject] };
+    }
+    return { sql: `${col} IS NULL`, params: [] };
+}
+
 function lookupWeightedRule(ruleWeights, namespace, rawId) {
     if (!ruleWeights || typeof ruleWeights.has !== 'function') return 1.0;
     const rawKey = String(rawId);
@@ -376,7 +393,7 @@ export function parseDiffOldHunks(diffText, { maxHunkLines = MAX_HUNK_LINES } = 
  * @param {string} snippetText
  * @returns {Array<[number, number]>}
  */
-function findExactSnippetRanges(sourceText, snippetText) {
+function findExactSnippetRanges(sourceText, snippetText, maxMatches = MAX_SNIPPET_OCCURRENCES) {
     if (!sourceText || !snippetText) return [];
     const cur = String(sourceText).replace(/\r\n/g, '\n');
     const snip = String(snippetText).replace(/\r\n/g, '\n').replace(/\n+$/, '');
@@ -396,7 +413,7 @@ function findExactSnippetRanges(sourceText, snippetText) {
         if (!needle) continue;
         const lineSpan = needle.split('\n').length - 1;
         let pos = cur.indexOf(needle);
-        while (pos !== -1 && exactRanges.length < MAX_SNIPPET_OCCURRENCES) {
+        while (pos !== -1 && exactRanges.length < maxMatches) {
             const startLine = lineNumberAt(cur, pos);
             exactRanges.push([startLine, Math.min(startLine + lineSpan, startLine + MAX_HUNK_LINES - 1)]);
             pos = cur.indexOf(needle, pos + needle.length);
@@ -404,6 +421,29 @@ function findExactSnippetRanges(sourceText, snippetText) {
         if (exactRanges.length > 0) return exactRanges;
     }
     return [];
+}
+
+/**
+ * Resolves a quote span inside `HEAD` file text without attributing an unrelated duplicate
+ * occurrence. Prefers a unique match or a unique match overlapping recorded provenance lines;
+ * treats ambiguous repeated occurrences as unresolved.
+ */
+function resolveAnchoredQuoteRanges(headText, quotedSentence, { startLine = null, endLine = null } = {}) {
+    const matches = findExactSnippetRanges(headText, quotedSentence, 256);
+    if (matches.length === 0) {
+        return { ranges: [], ambiguous: false };
+    }
+    if (matches.length === 1) {
+        return { ranges: matches, ambiguous: false };
+    }
+    if (Number.isInteger(startLine) && startLine >= 1) {
+        const recEnd = Number.isInteger(endLine) && endLine >= startLine ? endLine : startLine;
+        const overlapping = matches.filter(([s, e]) => s <= recEnd && e >= startLine);
+        if (overlapping.length === 1) {
+            return { ranges: overlapping, ambiguous: false };
+        }
+    }
+    return { ranges: [], ambiguous: true };
 }
 
 /**
@@ -423,7 +463,7 @@ export function resolvePreEditSnippetRanges(currentFileText, snippetText) {
     const snip = String(snippetText).replace(/\r\n/g, '\n').replace(/\n+$/, '');
     if (!snip.trim()) return [];
 
-    // 2. Full-file replacement prefix/suffix trim (identifies the exact replaced middle region)
+    // 2. Full-file replacement prefix/suffix trim (only when snippet plausibly covers the file)
     const curLines = cur.replace(/\n+$/, '').split('\n');
     const nextLines = snip.split('\n');
     if (nextLines.length >= 2 && curLines.length >= 2) {
@@ -439,7 +479,11 @@ export function resolvePreEditSnippetRanges(currentFileText, snippetText) {
         ) {
             tail += 1;
         }
-        if (head > 0 || tail > 0) {
+        const minLen = Math.min(curLines.length, nextLines.length);
+        const isPlausibleFullFile =
+            nextLines.length >= Math.floor(curLines.length * 0.5) &&
+            ((head > 0 && tail > 0) || (head + tail) >= Math.max(2, Math.floor(minLen * 0.25)));
+        if (isPlausibleFullFile) {
             const endLine = curLines.length - tail;
             if (endLine >= head + 1) {
                 return [[head + 1, Math.min(endLine, head + MAX_HUNK_LINES)]];
@@ -714,13 +758,17 @@ function touchedMatchesSuffixGlob(file, compiledGlob) {
  * @param {{ projectDb: any, ruleWeights?: Map<string, number> }} params
  * @returns {{ rules: Array<object>, malformedRules: Array<{ id: string, error: string }> }}
  */
-export function extractProjectCoChangeRules({ projectDb, ruleWeights = new Map() } = {}) {
+export function extractProjectCoChangeRules({ projectDb, ruleWeights = new Map(), targetProject = null } = {}) {
     if (!projectDb) return { rules: [], malformedRules: [] };
     const rules = [];
     const malformedRules = [];
 
     try {
-        const nugRows = projectDb.prepare(`SELECT key, value FROM ide_agent_nuggets WHERE LOWER(key) LIKE 'cochange:%'`).all();
+        const nugHasProject = hasTableColumn(projectDb, 'ide_agent_nuggets', 'project');
+        const nugScope = projectScopeClause(targetProject);
+        const nugRows = (nugHasProject && targetProject)
+            ? projectDb.prepare(`SELECT key, value FROM ide_agent_nuggets WHERE LOWER(key) LIKE 'cochange:%' AND ${nugScope.sql}`).all(...nugScope.params)
+            : projectDb.prepare(`SELECT key, value FROM ide_agent_nuggets WHERE LOWER(key) LIKE 'cochange:%'`).all();
         for (const n of nugRows) {
             const weight = lookupWeightedRule(ruleWeights, 'nug', n.key);
             if (weight <= 0.2) continue;
@@ -744,11 +792,19 @@ export function extractProjectCoChangeRules({ projectDb, ruleWeights = new Map()
     }
 
     try {
-        const memRows = projectDb.prepare(`
-            SELECT id, category, content, tags, provenance
-            FROM ide_agent_memory
-            WHERE status = 'ACTIVE' AND category IN ('invariant', 'blocker')
-        `).all();
+        const memHasProject = hasTableColumn(projectDb, 'ide_agent_memory', 'project');
+        const memScope = projectScopeClause(targetProject);
+        const memRows = (memHasProject && targetProject)
+            ? projectDb.prepare(`
+                SELECT id, category, content, tags, provenance
+                FROM ide_agent_memory
+                WHERE status = 'ACTIVE' AND category IN ('invariant', 'blocker') AND ${memScope.sql}
+            `).all(...memScope.params)
+            : projectDb.prepare(`
+                SELECT id, category, content, tags, provenance
+                FROM ide_agent_memory
+                WHERE status = 'ACTIVE' AND category IN ('invariant', 'blocker')
+            `).all();
 
         for (const m of memRows) {
             const idStr = String(m.id);
@@ -856,12 +912,20 @@ function parseCoChangeMemoryRow(row) {
     }
 
     const content = String(row.content || '');
+    const hasExplicitCoChangeMarker =
+        tags.some((t) => /^co-?change$/i.test(t.trim())) ||
+        /\bco-?change\b/i.test(content);
     if (whenGlobs.length === 0 || requireGlobs.length === 0) {
         const cliFlags = extractCliCoChangeFlags(content);
-        if (cliFlags.sawWhenMarker) sawWhenMarker = true;
-        if (cliFlags.sawRequireMarker) sawRequireMarker = true;
-        if (whenGlobs.length === 0) whenGlobs.push(...cliFlags.whenGlobs);
-        if (requireGlobs.length === 0) requireGlobs.push(...cliFlags.requireGlobs);
+        const allowCliFlags =
+            (cliFlags.sawWhenMarker && cliFlags.sawRequireMarker) ||
+            hasExplicitCoChangeMarker;
+        if (allowCliFlags) {
+            if (cliFlags.sawWhenMarker) sawWhenMarker = true;
+            if (cliFlags.sawRequireMarker) sawRequireMarker = true;
+            if (whenGlobs.length === 0) whenGlobs.push(...cliFlags.whenGlobs);
+            if (requireGlobs.length === 0) requireGlobs.push(...cliFlags.requireGlobs);
+        }
     }
 
     if (whenGlobs.length === 0 && requireGlobs.length === 0) {
@@ -963,8 +1027,47 @@ function resolveProjectGitContext(targetProject) {
     return { gitRoot: realGitRoot, projectRoot: realProjectRoot };
 }
 
-function resolveSafeRepoFile(relCandidate, { gitRoot, projectRoot }) {
-    const norm = normalizeRepoRelativePath(relCandidate);
+function normalizeRepoOrAbsPath(rawPath, gitCtx) {
+    if (!rawPath || typeof rawPath !== 'string') return null;
+    const unquoted = unquoteGitPath(rawPath);
+    if (!unquoted || unquoted === '/dev/null' || /[\x00-\x1f\x7f]/.test(unquoted)) return null;
+    if (gitCtx && path.isAbsolute(unquoted)) {
+        const resolvedAbs = path.resolve(unquoted);
+        let realTarget = resolvedAbs;
+        try {
+            if (fs.existsSync(resolvedAbs)) realTarget = fs.realpathSync(resolvedAbs);
+        } catch {
+            realTarget = resolvedAbs;
+        }
+        const gitRel = path.relative(gitCtx.gitRoot, realTarget).replace(/\\/g, '/');
+        if (!gitRel || gitRel.startsWith('..') || path.isAbsolute(gitRel)) return null;
+        return normalizeRepoRelativePath(gitRel);
+    }
+    return normalizeRepoRelativePath(unquoted);
+}
+
+function resolveSafeRepoFile(rawCandidate, { gitRoot, projectRoot }) {
+    if (!rawCandidate || typeof rawCandidate !== 'string') return null;
+    const unquoted = unquoteGitPath(rawCandidate);
+    if (!unquoted || unquoted === '/dev/null' || /[\x00-\x1f\x7f]/.test(unquoted)) return null;
+
+    if (path.isAbsolute(unquoted)) {
+        const absCandidate = path.resolve(unquoted);
+        try {
+            if (!fs.existsSync(absCandidate)) return null;
+            const realAbs = fs.realpathSync(absCandidate);
+            const gitRel = path.relative(gitRoot, realAbs).replace(/\\/g, '/');
+            if (!gitRel || gitRel.startsWith('..') || path.isAbsolute(gitRel)) return null;
+            if (isProseOrGeneratedFile(gitRel)) return null;
+            const st = fs.statSync(realAbs);
+            if (!st.isFile() || st.size === 0 || st.size > MAX_BLAMEABLE_FILE_BYTES) return null;
+            return { absPath: realAbs, gitRelPath: gitRel };
+        } catch {
+            return null;
+        }
+    }
+
+    const norm = normalizeRepoRelativePath(unquoted);
     if (!norm || isProseOrGeneratedFile(norm)) return null;
 
     for (const base of [projectRoot, gitRoot]) {
@@ -984,21 +1087,38 @@ function resolveSafeRepoFile(relCandidate, { gitRoot, projectRoot }) {
     return null;
 }
 
-function resolveSafeHeadRepoFile(relCandidate, { gitRoot, projectRoot }, { runGit, remainingMs }) {
-    const norm = normalizeRepoRelativePath(relCandidate);
-    if (!norm || isProseOrGeneratedFile(norm)) return null;
+function resolveSafeHeadRepoFile(rawCandidate, { gitRoot, projectRoot }, { runGit, remainingMs }) {
+    if (!rawCandidate || typeof rawCandidate !== 'string') return null;
+    const unquoted = unquoteGitPath(rawCandidate);
+    if (!unquoted || unquoted === '/dev/null' || /[\x00-\x1f\x7f]/.test(unquoted)) return null;
 
     const candidates = [];
-    for (const base of [projectRoot, gitRoot]) {
-        const candidateAbs = path.resolve(base, norm);
+    if (path.isAbsolute(unquoted)) {
+        const candidateAbs = path.resolve(unquoted);
         const gitRel = path.relative(gitRoot, candidateAbs).replace(/\\/g, '/');
-        if (!gitRel || gitRel.startsWith('..') || path.isAbsolute(gitRel)) continue;
+        if (!gitRel || gitRel.startsWith('..') || path.isAbsolute(gitRel)) return null;
+        if (isProseOrGeneratedFile(gitRel)) return null;
         try {
-            if (fs.lstatSync(candidateAbs).isSymbolicLink()) continue;
+            if (fs.lstatSync(candidateAbs).isSymbolicLink()) return null;
         } catch {
-            // File absent from working tree (e.g., deleted or renamed locally) — verify via HEAD tree
+            // File absent from working tree - verify via HEAD tree
         }
-        if (!candidates.includes(gitRel)) candidates.push(gitRel);
+        candidates.push(gitRel);
+    } else {
+        const norm = normalizeRepoRelativePath(unquoted);
+        if (!norm || isProseOrGeneratedFile(norm)) return null;
+
+        for (const base of [projectRoot, gitRoot]) {
+            const candidateAbs = path.resolve(base, norm);
+            const gitRel = path.relative(gitRoot, candidateAbs).replace(/\\/g, '/');
+            if (!gitRel || gitRel.startsWith('..') || path.isAbsolute(gitRel)) continue;
+            try {
+                if (fs.lstatSync(candidateAbs).isSymbolicLink()) continue;
+            } catch {
+                // File absent from working tree (e.g., deleted or renamed locally) - verify via HEAD tree
+            }
+            if (!candidates.includes(gitRel)) candidates.push(gitRel);
+        }
     }
 
     for (const gitRel of candidates) {
@@ -1016,7 +1136,7 @@ function resolveSafeHeadRepoFile(relCandidate, { gitRoot, projectRoot }, { runGi
             if (isGitTimeoutError(err)) {
                 return { gitRelPath: null, budgetExceeded: true };
             }
-            continue;
+            return { gitRelPath: null, gitError: true };
         }
     }
     return null;
@@ -1027,6 +1147,9 @@ function resolveSafeHeadRepoFile(relCandidate, { gitRoot, projectRoot }, { runGi
  * bleed when multiple projects share a monorepo `.agent/context.db`).
  */
 function isRowInProjectScope(row, prov, targetProject) {
+    if (targetProject && row && typeof row.project === 'string' && row.project && row.project !== targetProject) {
+        return false;
+    }
     if (!targetProject || targetProject === 'default' || targetProject === 'homelab') {
         return true;
     }
@@ -1445,11 +1568,19 @@ export function findBlamedDiffMemories(codeOrDiff, {
 
     let rows = [];
     try {
-        rows = projectDb.prepare(`
-            SELECT id, category, status, content, tags, provenance
-            FROM ide_agent_memory
-            WHERE category IN ('decision', 'invariant', 'blocker', 'bug')
-        `).all();
+        const memHasProject = hasTableColumn(projectDb, 'ide_agent_memory', 'project');
+        const memScope = projectScopeClause(targetProject);
+        rows = (memHasProject && targetProject)
+            ? projectDb.prepare(`
+                SELECT id, category, status, content, tags, provenance, project
+                FROM ide_agent_memory
+                WHERE category IN ('decision', 'invariant', 'blocker', 'bug') AND ${memScope.sql}
+            `).all(...memScope.params)
+            : projectDb.prepare(`
+                SELECT id, category, status, content, tags, provenance
+                FROM ide_agent_memory
+                WHERE category IN ('decision', 'invariant', 'blocker', 'bug')
+            `).all();
     } catch {
         return [];
     }
@@ -1519,7 +1650,7 @@ export function findBlamedDiffMemories(codeOrDiff, {
 
             // 2. Provenance file + overlapping line-span match on blamed old hunk (only when blame succeeded)
             if (entry.commits.size > 0 && prov?.file && Number.isInteger(prov.start_line)) {
-                const provNorm = normalizeRepoRelativePath(prov.file);
+                const provNorm = normalizeRepoOrAbsPath(prov.file, gitCtx);
                 const fileMatches = provNorm && (
                     provNorm === entry.gitRelPath ||
                     entry.gitRelPath.endsWith('/' + provNorm) ||
@@ -1550,7 +1681,8 @@ export function findBlamedDiffMemories(codeOrDiff, {
                 provenance: {
                     ...(prov || {}),
                     citation: `Blame ${matchedCitation}`
-                }
+                },
+                _rawRow: row
             });
         }
     }
@@ -1654,10 +1786,10 @@ function resolveTerminalReplacement(rowId, byIdMap) {
  * the exact same file hash or verbatim `quoted_sentence` as the superseded memory
  * (e.g., milestone rollups `#1072 -> #1073` where the code span remains authoritative).
  */
-function isCodeReRatifiedByReplacement(oldProv, replProv) {
+function isCodeReRatifiedByReplacement(oldProv, replProv, gitCtx = null) {
     if (!oldProv?.file || !replProv?.file) return false;
-    const oldFile = normalizeRepoRelativePath(oldProv.file);
-    const replFile = normalizeRepoRelativePath(replProv.file);
+    const oldFile = normalizeRepoOrAbsPath(oldProv.file, gitCtx);
+    const replFile = normalizeRepoOrAbsPath(replProv.file, gitCtx);
     if (!oldFile || !replFile) return false;
     const sameFile = oldFile === replFile || oldFile.endsWith('/' + replFile) || replFile.endsWith('/' + oldFile);
     if (!sameFile) return false;
@@ -1692,21 +1824,39 @@ export function scanSupersededStaleCode({
     runGit = defaultRunGit
 } = {}) {
     if (!projectDb) {
-        return { findings: [], totalStaleLines: 0, budgetExceeded: false };
-    }
-    const gitCtx = resolveProjectGitContext(targetProject);
-    if (!gitCtx) {
-        return { findings: [], totalStaleLines: 0, budgetExceeded: false };
+        return { findings: [], totalStaleLines: 0, budgetExceeded: false, scanIncomplete: false, scanErrorCount: 0 };
     }
 
     let rows = [];
     try {
-        rows = projectDb.prepare(`
-            SELECT id, category, content, status, superseded_by, provenance
-            FROM ide_agent_memory
-        `).all();
+        const memHasProject = hasTableColumn(projectDb, 'ide_agent_memory', 'project');
+        const memScope = projectScopeClause(targetProject);
+        rows = (memHasProject && targetProject)
+            ? projectDb.prepare(`
+                SELECT id, category, content, status, superseded_by, provenance, project
+                FROM ide_agent_memory
+                WHERE ${memScope.sql}
+            `).all(...memScope.params)
+            : projectDb.prepare(`
+                SELECT id, category, content, status, superseded_by, provenance
+                FROM ide_agent_memory
+            `).all();
     } catch {
-        return { findings: [], totalStaleLines: 0, budgetExceeded: false };
+        return { findings: [], totalStaleLines: 0, budgetExceeded: false, scanIncomplete: true, scanErrorCount: 1 };
+    }
+
+    const gitCtx = resolveProjectGitContext(targetProject);
+    if (!gitCtx) {
+        const hasEligibleSuperseded = rows.some(
+            (r) => String(r.status || '').toUpperCase() === 'SUPERSEDED' && Boolean(r.superseded_by)
+        );
+        return {
+            findings: [],
+            totalStaleLines: 0,
+            budgetExceeded: false,
+            scanIncomplete: hasEligibleSuperseded,
+            scanErrorCount: hasEligibleSuperseded ? 1 : 0
+        };
     }
 
     const byId = new Map();
@@ -1718,6 +1868,7 @@ export function scanSupersededStaleCode({
     const globalStaleLinesByFile = new Map();
     const findings = [];
     let budgetExceeded = false;
+    let scanErrorCount = 0;
 
     for (const row of rows) {
         if (String(row.status || '').toUpperCase() !== 'SUPERSEDED' || !row.superseded_by) continue;
@@ -1751,7 +1902,7 @@ export function scanSupersededStaleCode({
             }
         }
 
-        if (isCodeReRatifiedByReplacement(prov, replProv)) continue;
+        if (isCodeReRatifiedByReplacement(prov, replProv, gitCtx)) continue;
 
         const replSha = extractCommitShaFromRecord(replProv, replacement.content);
         if (
@@ -1772,6 +1923,10 @@ export function scanSupersededStaleCode({
                 if (headSafe?.budgetExceeded || (Date.now() >= deadline && !headSafe)) {
                     budgetExceeded = true;
                     break;
+                }
+                if (headSafe?.gitError) {
+                    scanErrorCount += 1;
+                    continue;
                 }
                 safe = headSafe;
             }
@@ -1795,15 +1950,23 @@ export function scanSupersededStaleCode({
                                 budgetExceeded = true;
                                 break;
                             }
+                            scanErrorCount += 1;
                             continue;
                         }
                     }
-                    const quoteRanges = findExactSnippetRanges(headText, prov.quoted_sentence);
-                    if (quoteRanges.length === 0) {
+                    const quoteResolution = resolveAnchoredQuoteRanges(headText, prov.quoted_sentence, {
+                        startLine: prov.start_line,
+                        endLine: prov.end_line
+                    });
+                    if (quoteResolution.ambiguous) {
+                        scanErrorCount += 1;
+                        continue;
+                    }
+                    if (quoteResolution.ranges.length === 0) {
                         // Quoted sentence was already removed/replaced in HEAD -> no longer stale!
                         continue;
                     }
-                    scopedRanges = quoteRanges;
+                    scopedRanges = quoteResolution.ranges;
                 } else if (Number.isInteger(prov.start_line) && prov.start_line >= 1) {
                     const endLine = Number.isInteger(prov.end_line) && prov.end_line >= prov.start_line
                         ? prov.end_line
@@ -1838,6 +2001,10 @@ export function scanSupersededStaleCode({
                             budgetExceeded = true;
                             break;
                         }
+                        if (headSafe?.gitError) {
+                            scanErrorCount += 1;
+                            continue;
+                        }
                         safe = headSafe;
                     }
                     if (safe) {
@@ -1853,6 +2020,7 @@ export function scanSupersededStaleCode({
                     budgetExceeded = true;
                     break;
                 }
+                scanErrorCount += 1;
                 continue;
             }
         }
@@ -1892,6 +2060,7 @@ export function scanSupersededStaleCode({
                         budgetExceeded = true;
                         break;
                     }
+                    scanErrorCount += 1;
                     continue;
                 }
             }
@@ -1939,5 +2108,11 @@ export function scanSupersededStaleCode({
         totalStaleLines += unioned.reduce((acc, [s, e]) => acc + (e - s + 1), 0);
     }
 
-    return { findings, totalStaleLines, budgetExceeded };
+    return {
+        findings,
+        totalStaleLines,
+        budgetExceeded,
+        scanIncomplete: budgetExceeded || scanErrorCount > 0,
+        scanErrorCount
+    };
 }

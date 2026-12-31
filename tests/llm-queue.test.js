@@ -293,5 +293,72 @@ describe('llm-queue Wave 1A hardening (MG-03, MG-04, MG-05, MG-28, MG-29)', () =
             /byte limit/
         );
     });
+
+    it('drains 6,000 queued items iteratively without overflowing the call stack (R01-L1 #2)', async () => {
+        const q = new PriorityQueue(1, {
+            env: { OLLAMA_URL: 'http://stack-node:11434' },
+            maxQueueSize: 6000
+        });
+        let releaseFirst;
+        const first = q.enqueue(
+            () => new Promise((_, reject) => {
+                releaseFirst = () => reject(new Error('sole endpoint down'));
+            }),
+            2
+        );
+        const rest = [];
+        for (let i = 0; i < 6000; i++) {
+            rest.push(q.enqueue(async () => 'never-runs', 2));
+        }
+        releaseFirst();
+        const settled = await Promise.allSettled([first, ...rest]);
+        assert.equal(settled.length, 6001);
+        assert.ok(settled.every((s) => s.status === 'rejected'));
+        assert.equal(q.active, 0);
+        assert.equal(q.queue.length, 0);
+    });
+
+    it('rejects queued jobs whose endpoint configuration generation changed before dispatch (R01-L1 #3)', async () => {
+        const savedEnv = {
+            OLLAMA_URL: process.env.OLLAMA_URL,
+            OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL,
+            OLLAMA_FLEET_URLS: process.env.OLLAMA_FLEET_URLS,
+            OLLAMA_NODES: process.env.OLLAMA_NODES
+        };
+        try {
+            delete process.env.OLLAMA_BASE_URL;
+            delete process.env.OLLAMA_FLEET_URLS;
+            delete process.env.OLLAMA_NODES;
+            process.env.OLLAMA_URL = 'http://fleet-a:11434';
+            const q = new PriorityQueue(1);
+            const genA = q.getEndpointGeneration();
+            let releaseBlocker;
+            const blocker = q.enqueue(
+                () => new Promise((resolve) => { releaseBlocker = () => resolve('a-done'); }),
+                2,
+                { expectedEndpointGeneration: genA }
+            );
+            let queuedRan = false;
+            const queued = q.enqueue(
+                async () => { queuedRan = true; return 'wrong-fleet'; },
+                2,
+                { expectedEndpointGeneration: genA }
+            );
+            // Switch A -> B -> A before queued task dispatches
+            process.env.OLLAMA_URL = 'http://fleet-b:11434';
+            assert.ok(q.getEndpointGeneration() > genA);
+            process.env.OLLAMA_URL = 'http://fleet-a:11434';
+            q.getEndpointGeneration();
+            releaseBlocker();
+            assert.equal(await blocker, 'a-done');
+            await assert.rejects(() => queued, /configuration changed/i);
+            assert.equal(queuedRan, false);
+        } finally {
+            for (const [k, v] of Object.entries(savedEnv)) {
+                if (v === undefined) delete process.env[k];
+                else process.env[k] = v;
+            }
+        }
+    });
 });
 

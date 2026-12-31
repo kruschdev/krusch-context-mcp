@@ -581,6 +581,35 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
       if (hasOwn(args, 'governance')) {
         validateGovernanceArg(args.governance);
       }
+      if (args.mode === 'state' && args.category !== undefined && args.category !== null && !args.governance) {
+        const targetProject = args.project || args.active_project;
+        const rawLimit = Number(args.limit_tokens);
+        const safeLimitTokens = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 4000;
+        const stateRes = await compileProjectState({
+          project: targetProject,
+          category: args.category,
+          max_tokens: safeLimitTokens,
+          reserve_chars: 0
+        });
+        const stateText = stateRes?.content?.[0]?.text || '';
+        const maxChars = Math.max(1, safeLimitTokens * 4);
+        const boundedStateText = stateText.length > maxChars ? stateText.slice(0, maxChars) : stateText;
+        return {
+          content: [{ type: 'text', text: boundedStateText }],
+          citations: [{ type: 'state', project: targetProject || null }],
+          epistemic_status: 'SUPPORTED',
+          conflicts: [],
+          chronological_order: [],
+          attribute_grounding: {
+            status: 'GROUNDED',
+            attested_anchors: [],
+            unattested_user_terms: [],
+            unlinked_attribute_terms: [],
+            max_joint_user_coverage: 1,
+            max_raw_cosine: 1
+          }
+        };
+      }
       return await unifiedRetrieve(args);
     }
 
@@ -702,6 +731,12 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
       if (args.action === 'feedback') {
         assertEnumArg(args.feedback, VALID_FEEDBACK_VALUES, 'feedback');
       }
+      if (args.action === 'audit' && ((hasOwn(args, 'feedback') && args.feedback !== undefined) || (hasOwn(args, 'rule_id') && args.rule_id !== undefined))) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Conflicting parameters: 'rule_id' and 'feedback' cannot be combined with action 'audit'. Use action 'feedback' to record nudge feedback.`
+        );
+      }
       const normalizedTrigger = args.trigger ?? args.hook;
       return await handleProactiveNudge({
         ...args,
@@ -730,6 +765,12 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
       }
       if (args.action === 'feedback') {
         assertEnumArg(args.feedback, VALID_FEEDBACK_VALUES, 'feedback');
+      }
+      if (args.action === 'audit' && ((hasOwn(args, 'feedback') && args.feedback !== undefined) || (hasOwn(args, 'rule_id') && args.rule_id !== undefined))) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Conflicting parameters: 'rule_id' and 'feedback' cannot be combined with action 'audit'. Use action 'feedback' to record nudge feedback.`
+        );
       }
       const normalizedTrigger = args.trigger ?? args.hook;
       console.warn(`[krusch-context-mcp] ⚠️ DEPRECATED: 'krusch_context_proactive_nudge' is deprecated in v1.8.0. Use 'krusch_context_nudge({ trigger: "pre_commit", code })' instead.`);

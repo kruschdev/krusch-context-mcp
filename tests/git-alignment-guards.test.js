@@ -623,4 +623,113 @@ test('Zero-LLM Git & Co-Change Alignment Guards (INV-ALIGN-BLAME-01 / STALE-02 /
             `Expected diff-tree --root call, got: ${JSON.stringify(staleArgs)}`
         );
     });
+
+    await t.test('R01-L1 regressions: partial snippet trim, project isolation, node --require, abs paths, ambiguous quotes & incomplete git scan', async () => {
+        const {
+            extractProjectCoChangeRules,
+            findBlamedDiffMemories,
+            scanSupersededStaleCode
+        } = await import('../src/git-alignment-guard.js');
+        const { getProjectDb } = await import('../src/sqlite-engine.js');
+        const db = await getProjectDb(projName);
+
+        // #18: Partial snippets sharing line 1 or final '}' must NOT over-blame 200 unrelated lines
+        const largeFile = [
+            "import fs from 'node:fs';",
+            ...Array.from({ length: 498 }, (_, i) => `const value_${i} = ${i};`),
+            '}'
+        ].join('\n');
+        assert.deepEqual(
+            resolvePreEditSnippetRanges(largeFile, 'const totallyDifferentA = 1;\nconst totallyDifferentB = 2;\n}'),
+            []
+        );
+        // Sharing line 1 must fall through to step 3 (matching only line 1, NOT [[2, 201]])
+        assert.deepEqual(
+            resolvePreEditSnippetRanges(largeFile, "import fs from 'node:fs';\nconst newLineNotInFile = true;"),
+            [[1, 1]]
+        );
+
+        // #11: Ordinary node --require CLI option must NOT trigger malformed co-change rule
+        db.prepare(`
+            INSERT INTO ide_agent_memory (project, category, content, status)
+            VALUES (?, 'invariant', 'Always run node --require ./bootstrap.cjs before starting', 'ACTIVE')
+        `).run(projName);
+        const coParsed = extractProjectCoChangeRules({ projectDb: db, targetProject: projName });
+        assert.equal(
+            coParsed.malformedRules.some((r) => r.error && /when.*require/i.test(r.error)),
+            false,
+            'Ordinary node --require must not emit malformed co-change rule'
+        );
+
+        // #1 (git-alignment side): Project B rows must be excluded from A's co-change, blame, and stale-code queries
+        db.prepare(`
+            INSERT INTO ide_agent_nuggets (project, key, value, kind)
+            VALUES ('other_proj_r01', 'cochange:other-proj-only', 'when: src/** | require: docs/other.md', 'project')
+        `).run();
+        const scopedCo = extractProjectCoChangeRules({ projectDb: db, targetProject: projName });
+        assert.equal(scopedCo.rules.some((r) => r.id === 'cochange:other-proj-only'), false);
+
+        // #13: Absolute in-repo file_path & absolute prov.file resolve cleanly for pre-edit blame attribution
+        const absFilePath = path.join(repoDir, 'src', 'pool-config.js');
+        db.prepare(`
+            INSERT INTO ide_agent_memory (project, category, content, status, provenance)
+            VALUES (?, 'invariant', 'Absolute provenance path test rule', 'ACTIVE', ?)
+        `).run(projName, JSON.stringify({ file: absFilePath, start_line: 3, end_line: 3 }));
+        const absBlame = findBlamedDiffMemories('    maxConnections: 24,', {
+            filePath: absFilePath,
+            targetProject: projName,
+            projectDb: db
+        });
+        assert.ok(absBlame.some((m) => m.content.includes('Absolute provenance path test rule')), 'Expected absolute in-repo file_path & prov.file to resolve blame attribution');
+        assert.ok(absBlame.every((m) => !m.ruleKey.startsWith('mem:') || Boolean(m._rawRow)), 'Blame memory entries must attach _rawRow');
+
+        // #14: Ambiguous repeated duplicate quotations must NOT blame an unrelated occurrence
+        const dupSha = 'd'.repeat(40);
+        const dupOld = db.prepare(`
+            INSERT INTO ide_agent_memory (project, category, content, status, superseded_by, provenance)
+            VALUES (?, 'decision', 'Dup decision', 'SUPERSEDED', NULL, ?)
+        `).run(
+            projName,
+            JSON.stringify({
+                file: 'src/pool-config.js',
+                start_line: 2,
+                end_line: 2,
+                quoted_sentence: 'return null;',
+                commit: dupSha
+            })
+        ).lastInsertRowid;
+        const dupRepl = db.prepare(`
+            INSERT INTO ide_agent_memory (project, category, content, status)
+            VALUES (?, 'decision', 'Dup replacement', 'ACTIVE')
+        `).run(projName).lastInsertRowid;
+        db.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(dupRepl, dupOld);
+
+        const ambigRes = scanSupersededStaleCode({
+            targetProject: projName,
+            projectDb: db,
+            runGit: (args) => {
+                if (args[0] === 'show') {
+                    return 'function a() {\n  const x = 1;\n}\nfunction b() {\n  return null;\n}\nfunction c() {\n  return null;\n}\n';
+                }
+                if (args[0] === 'blame') {
+                    return `${dupSha} 5 5 1\nsummary old\n`;
+                }
+                return '';
+            }
+        });
+        assert.equal(ambigRes.findings.some((f) => f.supersededId === dupOld), false, 'Ambiguous duplicate quote must not attribute unrelated line');
+        assert.equal(ambigRes.scanIncomplete, true);
+
+        // #15: Non-timeout git error reports budgetExceeded: false, scanIncomplete: true, scanErrorCount > 0
+        const gitErrRes = scanSupersededStaleCode({
+            targetProject: projName,
+            projectDb: db,
+            runGit: () => {
+                throw new Error('git binary unavailable');
+            }
+        });
+        assert.equal(gitErrRes.budgetExceeded, false);
+        assert.equal(gitErrRes.scanIncomplete, true);
+        assert.ok(gitErrRes.scanErrorCount >= 1);
+    });
 });

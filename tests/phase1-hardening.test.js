@@ -563,6 +563,181 @@ test('Phase 1 Production Hardening Suite (Zero-GPU Offline, Token Budget, Hybrid
     assert.match(blobNudge.content[0].text, new RegExp(`Rule #${blobId}\\b`));
   });
 
+  await t.test('6. R01-L1 regressions: shared-DB isolation, failed commit idempotency, blame cochange exclusion, live drift heal & suppressed Lego cap', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r01-l1-proactive-'));
+    const prevSqlite = process.env.SQLITE_PATH;
+    const prevHomelab = process.env.HOMELAB_PATH;
+    try {
+      process.env.SQLITE_PATH = path.join(tmpRoot, 'shared.db');
+      process.env.HOMELAB_PATH = tmpRoot;
+      const projA = 'proj_alpha_r01';
+      const projB = 'proj_beta_r01';
+      const dirA = path.join(tmpRoot, 'projects', projA);
+      const dirB = path.join(tmpRoot, 'projects', projB);
+      fs.mkdirSync(path.join(dirA, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(dirB, 'src'), { recursive: true });
+      const { execFileSync } = await import('node:child_process');
+      execFileSync('git', ['init'], { cwd: dirA, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dirA, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dirA, stdio: 'ignore' });
+      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: dirA, stdio: 'ignore' });
+      const trackedFile = path.join(dirA, 'src', 'app.js');
+      fs.writeFileSync(trackedFile, 'export const threshold = 42;\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: dirA, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init threshold rule'], { cwd: dirA, stdio: 'ignore' });
+      const commitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dirA, encoding: 'utf8' }).trim();
+
+      const sharedDb = await getProjectDb(projA);
+      // #1: Project B owns invariant + nugget matching Project A's edit
+      sharedDb.prepare(
+        `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'invariant', 'BETA_SECRET_INVARIANT threshold check', 'ACTIVE', ?)`
+      ).run(projB, JSON.stringify({ file: 'src/app.js', start_line: 1, end_line: 1, commit: commitSha }));
+      sharedDb.prepare(
+        `INSERT INTO ide_agent_nuggets (project, key, value, kind) VALUES (?, 'beta_secret_key', 'threshold BETA_SECRET_NUGGET', 'project')`
+      ).run(projB);
+      sharedDb.prepare(
+        `INSERT INTO ide_agent_nuggets (project, key, value, kind) VALUES (?, 'cochange:beta-doc', 'when: src/** | require: docs/beta.md', 'project')`
+      ).run(projB);
+
+      const isolatedAudit = await handleProactiveNudge({
+        trigger: 'pre_commit',
+        project: projA,
+        file_path: 'src/app.js',
+        code: 'export const threshold = 99;'
+      });
+      const isolatedText = isolatedAudit.content[0].text;
+      assert.doesNotMatch(isolatedText, /BETA_SECRET_INVARIANT/);
+      assert.doesNotMatch(isolatedText, /BETA_SECRET_NUGGET/);
+      assert.doesNotMatch(isolatedText, /cochange:beta-doc/);
+
+      // #9: Failed SQLite COMMIT must NOT cache idempotency key as a successful replay
+      const { recordNudgeFeedback } = await import('../src/proactive-engine.js');
+      let failOnce = true;
+      const fakeDb = {
+        exec(sql) {
+          if (sql === 'COMMIT' && failOnce) {
+            failOnce = false;
+            throw new Error('simulated commit disk error');
+          }
+        },
+        prepare() {
+          return {
+            get: () => null,
+            run: () => ({ changes: 1 })
+          };
+        }
+      };
+      const failedFb = await recordNudgeFeedback({
+        project: projA,
+        rule_id: 'mem:999',
+        feedback: 'false_positive',
+        idempotency_key: 'idem-commit-fail-test',
+        getDbFn: async () => fakeDb
+      });
+      assert.equal(failedFb.isError, true);
+      const retryFb = await recordNudgeFeedback({
+        project: projA,
+        rule_id: 'mem:999',
+        feedback: 'false_positive',
+        idempotency_key: 'idem-commit-fail-test',
+        getDbFn: async () => fakeDb
+      });
+      assert.equal(retryFb.isError, undefined);
+      assert.doesNotMatch(retryFb.content[0].text, /idempotent replay/i);
+
+      // #10: Blame must NOT reintroduce skipped (pre_edit) or satisfied (pre_commit) co-change rules
+      const coChangeMemId = sharedDb.prepare(
+        `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'invariant', 'COCHANGE_RULE_ALPHA --when src/** --require docs/api.md', 'ACTIVE', ?)`
+      ).run(projA, JSON.stringify({ file: 'src/app.js', start_line: 1, end_line: 1, commit: commitSha })).lastInsertRowid;
+      const preEditDiff = [
+        'diff --git a/src/app.js b/src/app.js',
+        '--- a/src/app.js',
+        '+++ b/src/app.js',
+        '@@ -1 +1 @@',
+        '-export const threshold = 42;',
+        '+export const threshold = 43;'
+      ].join('\n');
+      const preEditRes = await handleProactiveNudge({
+        trigger: 'pre_edit',
+        project: projA,
+        code: preEditDiff
+      });
+      assert.doesNotMatch(preEditRes.content[0].text, /COCHANGE_RULE_ALPHA/);
+
+      const satisfiedDiff = [
+        preEditDiff,
+        'diff --git a/docs/api.md b/docs/api.md',
+        '--- a/docs/api.md',
+        '+++ b/docs/api.md',
+        '@@ -1 +1 @@',
+        '-old',
+        '+new'
+      ].join('\n');
+      const satisfiedRes = await handleProactiveNudge({
+        trigger: 'pre_commit',
+        project: projA,
+        code: satisfiedDiff
+      });
+      assert.doesNotMatch(satisfiedRes.content[0].text, /COCHANGE_RULE_ALPHA/);
+      assert.doesNotMatch(satisfiedRes.content[0].text, new RegExp(`Rule #${coChangeMemId}\\b`));
+
+      // #12: Blame-selected drifted memory self-heals when anchored line is restored on disk
+      const driftedId = sharedDb.prepare(
+        `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'invariant', 'HEAL_BLAME_RULE keep threshold at 42', 'ACTIVE', ?)`
+      ).run(
+        projA,
+        JSON.stringify({
+          file: 'src/app.js',
+          start_line: 1,
+          end_line: 1,
+          quoted_sentence: 'export const threshold = 42;',
+          commit: commitSha,
+          is_drifted: true,
+          drift_reason: 'span_changed'
+        })
+      ).lastInsertRowid;
+      const healRes = await handleProactiveNudge({
+        trigger: 'pre_commit',
+        project: projA,
+        code: preEditDiff
+      });
+      const healText = healRes.content[0].text;
+      assert.match(healText, new RegExp(`Rule #${driftedId}\\b`));
+      assert.doesNotMatch(healText, /\[DRIFTED:/);
+
+      // #16: Suppressing INV-LEGO-MCP and INV-LEGO-SSE still surfaces INV-LEGO-DB
+      await recordNudgeFeedback({ project: projA, rule_id: 'lego:INV-LEGO-MCP', feedback: 'false_positive' });
+      await recordNudgeFeedback({ project: projA, rule_id: 'lego:INV-LEGO-MCP', feedback: 'false_positive' });
+      await recordNudgeFeedback({ project: projA, rule_id: 'lego:INV-LEGO-SSE', feedback: 'false_positive' });
+      await recordNudgeFeedback({ project: projA, rule_id: 'lego:INV-LEGO-SSE', feedback: 'false_positive' });
+      const legoRes = await handleProactiveNudge({
+        trigger: 'pre_commit',
+        project: projA,
+        file_path: 'src/server.js',
+        code: [
+          "import { Server } from '@modelcontextprotocol/sdk/server/index.js';",
+          "import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';",
+          "import pg from 'pg';",
+          'const s = new Server({ name: "x", version: "1" });',
+          'const t = new StdioServerTransport();',
+          "res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });",
+          'const p = new pg.Pool();'
+        ].join('\n')
+      });
+      const legoText = legoRes.content[0].text;
+      assert.match(legoText, /INV-LEGO-DB/);
+      assert.doesNotMatch(legoText, /INV-LEGO-MCP/);
+      assert.doesNotMatch(legoText, /INV-LEGO-SSE/);
+    } finally {
+      closeAllDatabases();
+      if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+      else process.env.SQLITE_PATH = prevSqlite;
+      if (prevHomelab === undefined) delete process.env.HOMELAB_PATH;
+      else process.env.HOMELAB_PATH = prevHomelab;
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   t.after(async () => {
     closeAllDatabases();
     for (const proj of createdProjects) {

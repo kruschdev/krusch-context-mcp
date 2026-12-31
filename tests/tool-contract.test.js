@@ -618,6 +618,83 @@ describe('Tool Contract & Invariant Suite', () => {
       try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
     }
   });
+
+  it('R01-L1 regressions: state category filter and explicit action:audit vs feedback', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r01-l1-contract-'));
+    const prevSqlite = process.env.SQLITE_PATH;
+    const prevHomelab = process.env.HOMELAB_PATH;
+    const dbPath = path.join(tmpRoot, 'shared.db');
+    try {
+      process.env.SQLITE_PATH = dbPath;
+      process.env.HOMELAB_PATH = tmpRoot;
+      const projDir = path.join(tmpRoot, 'projects', 'r01_contract_proj');
+      fs.mkdirSync(projDir, { recursive: true });
+      const proj = 'r01_contract_proj';
+
+      await dispatchContextTool('krusch_context_remember', {
+        project: proj,
+        category: 'decision',
+        content: 'Unique decision alpha token for state filter test',
+        force: true
+      });
+      await dispatchContextTool('krusch_context_remember', {
+        project: proj,
+        category: 'invariant',
+        content: 'Unique invariant beta token for state filter test',
+        force: true
+      });
+      await dispatchContextTool('krusch_context_remember', {
+        project: proj,
+        category: 'blocker',
+        content: 'Unique blocker gamma token for state filter test',
+        force: true
+      });
+
+      // #7: mode: 'state' forwards category filter cleanly
+      const blockerState = await dispatchContextTool('krusch_context_retrieve', {
+        project: proj,
+        query: '*',
+        mode: 'state',
+        category: 'blocker'
+      });
+      const stateText = blockerState?.content?.[0]?.text || '';
+      assert.match(stateText, /Unique blocker gamma token/);
+      assert.doesNotMatch(stateText, /Unique decision alpha token/);
+      assert.doesNotMatch(stateText, /Unique invariant beta token/);
+
+      // #8: Explicit action: 'audit' rejects contradictory feedback fields in dispatcher
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_nudge', {
+          project: proj,
+          action: 'audit',
+          code: 'new pg.Pool()',
+          rule_id: 'mem:1',
+          feedback: 'false_positive'
+        }),
+        /Conflicting parameters/i
+      );
+
+      // Direct handleProactiveNudge honors explicit action: 'audit' without mutating feedback
+      const { handleProactiveNudge } = await import('../src/proactive-engine.js');
+      const directRes = await handleProactiveNudge({
+        project: proj,
+        action: 'audit',
+        code: "import pg from 'pg';\nexport const pool = new pg.Pool();",
+        rule_id: 'mem:1',
+        feedback: 'false_positive'
+      });
+      const directText = directRes?.content?.[0]?.text || '';
+      assert.match(directText, /INV-LEGO-DB/);
+      assert.doesNotMatch(directText, /Recorded 'false_positive'/i);
+    } finally {
+      closeAllDatabases();
+      if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+      else process.env.SQLITE_PATH = prevSqlite;
+      if (prevHomelab === undefined) delete process.env.HOMELAB_PATH;
+      else process.env.HOMELAB_PATH = prevHomelab;
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+    }
+  });
 });
 
 after(() => {

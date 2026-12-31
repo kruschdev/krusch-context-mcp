@@ -55,11 +55,55 @@ else
 fi
 `;
 
+const forceOverwrite = process.argv.slice(2).includes('--force');
+const MANAGED_HOOK_MARKER = '# Krusch Context Lakebase Auto-Sync';
+
 try {
-    fs.writeFileSync(hookPath, hookContent, { mode: 0o755 });
+    let existingStat = null;
+    try {
+        existingStat = fs.lstatSync(hookPath);
+    } catch (statErr) {
+        if (statErr?.code !== 'ENOENT') throw statErr;
+    }
+
+    if (existingStat) {
+        let existingContent = '';
+        if (existingStat.isFile() && !existingStat.isSymbolicLink()) {
+            existingContent = fs.readFileSync(hookPath, 'utf8');
+        }
+        const isManagedHook = existingContent.includes(MANAGED_HOOK_MARKER);
+        if (!isManagedHook && !forceOverwrite) {
+            console.error(`Error: existing git post-commit hook at ${hookPath} is not Krusch-managed. Refusing to overwrite (re-run with --force to back up and replace).`);
+            process.exit(1);
+        }
+        if (!isManagedHook && forceOverwrite) {
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+            let backupPath = `${hookPath}.backup.${stamp}`;
+            let attempt = 0;
+            while (fs.existsSync(backupPath)) {
+                attempt += 1;
+                backupPath = `${hookPath}.backup.${stamp}-${attempt}`;
+            }
+            if (existingStat.isFile() && !existingStat.isSymbolicLink()) {
+                fs.copyFileSync(hookPath, backupPath, fs.constants.COPYFILE_EXCL);
+                console.log(`Backed up existing post-commit hook to ${backupPath}`);
+            } else {
+                const target = existingStat.isSymbolicLink() ? fs.readlinkSync(hookPath) : '<non-regular-file>';
+                console.warn(`Warning: existing post-commit hook at ${hookPath} is not a regular file (${target}); replacing due to --force.`);
+                fs.unlinkSync(hookPath);
+            }
+        }
+        fs.writeFileSync(hookPath, hookContent, { mode: 0o755 });
+    } else {
+        fs.writeFileSync(hookPath, hookContent, { flag: 'wx', mode: 0o755 });
+    }
     console.log(`Successfully installed git post-commit hook at ${hookPath}`);
     console.log('Commits will now automatically sync your project to Lakebase in the background.');
 } catch (error) {
-    console.error('Error installing git hook:', error.message);
+    if (error?.code === 'EEXIST') {
+        console.error(`Error: post-commit hook at ${hookPath} was created concurrently. Re-run with --force to back up and replace.`);
+    } else {
+        console.error('Error installing git hook:', error.message);
+    }
     process.exit(1);
 }

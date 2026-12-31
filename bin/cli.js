@@ -389,16 +389,16 @@ async function runInit() {
         const existingEnvKeys = new Set(Object.keys(dotenv.parse(envContent)));
 
         const defaultVars = [
-            ['STORAGE_MODE', 'sqlite'],
-            ['OLLAMA_URL', 'http://127.0.0.1:11434'],
-            ['EMBED_MODEL', 'snowflake-arctic-embed2'],
-            ['EMBED_DIMS', '1024']
+            { key: 'STORAGE_MODE', value: 'sqlite', aliases: ['STORAGE_MODE'] },
+            { key: 'OLLAMA_URL', value: 'http://127.0.0.1:11434', aliases: ['OLLAMA_URL', 'OLLAMA_BASE_URL', 'OLLAMA_FLEET_URLS', 'OLLAMA_NODES'] },
+            { key: 'EMBED_MODEL', value: 'snowflake-arctic-embed2', aliases: ['EMBED_MODEL', 'EMBEDDING_MODEL'] },
+            { key: 'EMBED_DIMS', value: '1024', aliases: ['EMBED_DIMS', 'EMBEDDING_DIM'] }
         ];
 
         const missingLines = [];
-        for (const [k, v] of defaultVars) {
-            if (!existingEnvKeys.has(k)) {
-                missingLines.push(`${k}=${v}`);
+        for (const { key, value, aliases } of defaultVars) {
+            if (!aliases.some((alias) => existingEnvKeys.has(alias))) {
+                missingLines.push(`${key}=${value}`);
             }
         }
 
@@ -484,7 +484,7 @@ async function runInit() {
         console.log(`   Optional IDE rules are also available in templates/.cursorrules and templates/CLAUDE.md.\n`);
         console.log(`========================================================================\n`);
 
-        if (health?.isError) {
+        if (health?.isError || health?.stats?.dbAvailable === false) {
             process.exitCode = 1;
         }
     } finally {
@@ -514,7 +514,7 @@ async function runCliHealth() {
         const projectName = detectCurrentProject();
         const health = await getHealthStats({ project: projectName });
         console.log(health.content[0].text);
-        if (health?.isError) {
+        if (health?.isError || health?.stats?.dbAvailable === false) {
             process.exitCode = 1;
         }
     } finally {
