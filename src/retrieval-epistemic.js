@@ -289,7 +289,6 @@ const METRIC_EXTRACT_REGEX = new RegExp(
     `((?:[$€£]\\s*)?)((?<![a-z0-9_])-)?(?<![a-z0-9_])(\\d+(?:\\.\\d+)?)(${METRIC_UNIT_PATTERN})?(?=$|[^a-z0-9_])`,
     'gi'
 );
-const STANDALONE_YEAR_REGEX = /(?:([$€£])\s*|(\b(?:limit|max|min|port|cap|budget|quota|size|count|cost|price|tokens?|bytes?|timeout|offset|target|threshold|window)\s+(?:(?:of|is|to|at|=)\s+)?))?((?<![\w.])(?:19|20)\d{2}\b)/gi;
 const METRIC_LABEL_LINK_WORDS = new Set(['is', 'was', 'are', 'were', 'be', 'been', 'being', 'to', 'at', 'of', 'by', 'as', 'in', 'on', 'for', 'from', 'now', 'equals', 'equal']);
 const METRIC_QUALIFIER_WORDS = new Set([
     'number', 'numbers', 'num', 'val', 'value', 'values',
@@ -299,6 +298,16 @@ const METRIC_QUALIFIER_WORDS = new Set([
     'threshold', 'setting', 'settings', 'config', 'configuration',
     'option', 'param', 'parameter', 'flag'
 ]);
+const YEAR_METRIC_QUALIFIER_PATTERN = [...METRIC_QUALIFIER_WORDS].sort((a, b) => b.length - a.length).join('|');
+const YEAR_METRIC_LABEL_PATTERN = [...new Set([
+    ...EXPLICIT_METRIC_LABELS,
+    'limit', 'max', 'min', 'port', 'cap', 'budget', 'quota', 'size', 'count',
+    'cost', 'price', 'token', 'tokens', 'byte', 'bytes', 'timeout', 'offset', 'target', 'threshold', 'window'
+])].sort((a, b) => b.length - a.length).join('|');
+const STANDALONE_YEAR_REGEX = new RegExp(
+    `(?:([$€£])\\s*|(\\b(?:${YEAR_METRIC_LABEL_PATTERN})(?:\\s+(?:(?:of|is|to|at|=)\\s+)?(?:${YEAR_METRIC_QUALIFIER_PATTERN})){0,2}\\s+(?:(?:of|is|to|at|=)\\s+)?))?((?<![\\w.])(?:19|20)\\d{2}\\b)`,
+    'gi'
+);
 const METRIC_CONTEXT_SCAN_WINDOW = 48;
 
 function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
@@ -352,18 +361,24 @@ function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
         }
         // Resolve compound explicit metric labels with intervening qualifiers
         // (e.g., "port number 9090" -> "port", "retry count 5" -> "retry", "timeout limit 30" -> "timeout").
+        // Stop at any substantive non-qualifier token so unrelated nouns cannot bridge metrics.
         if (effectivePrevWord && METRIC_QUALIFIER_WORDS.has(effectivePrevWord) && effectivePrevIdx > 0) {
             for (let back = effectivePrevIdx - 1; back >= Math.max(0, effectivePrevIdx - 2); back--) {
                 const candidate = prevTokens[back];
                 if (
-                    candidate.length >= 3 &&
-                    !METRIC_LABEL_LINK_WORDS.has(candidate) &&
-                    !STOP_WORDS.has(candidate) &&
-                    !ordinalWords.has(candidate) &&
-                    !/^\d+$/.test(candidate) &&
-                    EXPLICIT_METRIC_LABEL_STEMS.has(stemToken(candidate))
+                    candidate.length < 3 ||
+                    METRIC_LABEL_LINK_WORDS.has(candidate) ||
+                    STOP_WORDS.has(candidate) ||
+                    ordinalWords.has(candidate) ||
+                    /^\d+$/.test(candidate)
                 ) {
+                    continue;
+                }
+                if (EXPLICIT_METRIC_LABEL_STEMS.has(stemToken(candidate))) {
                     effectivePrevWord = candidate;
+                    break;
+                }
+                if (!METRIC_QUALIFIER_WORDS.has(candidate)) {
                     break;
                 }
             }
@@ -1055,14 +1070,18 @@ export function evaluateAttributeGrounding(
                 ? r.lineage
                 : ((Array.isArray(r._lineageChain) && r._lineageChain.length > 1) ? r._lineageChain : null))
             : null;
+        const hasExplicitRenderedLineage = typeof r._renderedLineageText === 'string';
+        const lineageSourceText = isTruncated
+            ? (hasExplicitRenderedLineage ? r._renderedLineageText : '')
+            : (hasExplicitRenderedLineage ? r._renderedLineageText : (r._lineageText || r.lineageText || ''));
         const lineageUserLower = structuredChain
             ? structuredChain
                 .filter(s => String(s?.status || 'ACTIVE').toUpperCase() !== 'INVALIDATED')
                 .map(s => extractUserSegmentOnly(s?.content || ''))
                 .join(' ')
                 .toLowerCase()
-            : ((r._lineageText || r.lineageText)
-                ? extractUserSegmentOnly(r._lineageText || r.lineageText).toLowerCase()
+            : (lineageSourceText
+                ? extractUserSegmentOnly(lineageSourceText).toLowerCase()
                 : '');
 
         const rawContent = String(r.content || '');
@@ -1233,6 +1252,7 @@ export function evaluateAttributeGrounding(
     // truncated excerpts nor unpacked candidate rows can inflate joint coverage or anchor linkage.
     // Corpus-wide dfUser remains computed from rowQueryStems above.
     const deliveredRowQueryStems = new Array(corpusN);
+    const deliveredRowFlags = new Uint8Array(corpusN);
     const matchedCandidateIdKeys = new Set();
     for (let i = 0; i < corpusN; i++) {
         const entry = annotatedRows[i];
@@ -1243,6 +1263,7 @@ export function evaluateAttributeGrounding(
         const rowIdKey = normalizeEpistemicIdKey(entry.r.id);
         const dStems = deliveredPackedById.get(rowIdKey);
         if (dStems) {
+            deliveredRowFlags[i] = 1;
             matchedCandidateIdKeys.add(rowIdKey);
             let dMatched = null;
             for (const s of queryStemSet) {
@@ -1299,6 +1320,10 @@ export function evaluateAttributeGrounding(
 
     const windows = new Array(corpusN);
     for (let k = 0; k < corpusN; k++) {
+        if (!deliveredRowFlags[k]) {
+            windows[k] = null;
+            continue;
+        }
         const currSet = deliveredRowQueryStems[k];
         const prevSet = areAdjacentSameSessionTurns(k, k - 1)
             ? deliveredRowQueryStems[k - 1]

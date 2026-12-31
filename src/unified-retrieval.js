@@ -410,7 +410,10 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
         }
 
         const packedItem = item.type === 'memory'
-            ? buildRetainedEvidenceItem(item, retainedBodyForGrounding, renderedLineageText)
+            ? buildRetainedEvidenceItem(item, retainedBodyForGrounding, {
+                stripLineage: !allowItemLineage,
+                renderedLineageText
+            })
             : item;
         packed.push(entryText);
         currentTokens += itemTokens;
@@ -511,27 +514,35 @@ function hasMemoryProjectColumn(db) {
     return hasCol;
 }
 
-function buildRetainedEvidenceItem(item, retainedBody, renderedLineageText = null) {
+function buildRetainedEvidenceItem(item, retainedBody, { stripTags = false, stripLineage = false, renderedLineageText = null } = {}) {
     const cleanBody = String(retainedBody ?? '');
     const origContent = String(item?.content ?? '').trim();
-    if (cleanBody === origContent) return item;
+    const bodyTruncated = cleanBody !== origContent;
+    if (!bodyTruncated && !stripTags && !stripLineage && renderedLineageText === null) {
+        return item;
+    }
     const parsed = extractDialogueTurns(cleanBody);
     const lineageIds = Array.isArray(item?._lineageIds)
         ? item._lineageIds
         : (Array.isArray(item?.lineage) ? item.lineage.map(l => l.id) : undefined);
-    const safeLineageText = (renderedLineageText && String(renderedLineageText).trim())
+    const shouldStripTags = bodyTruncated || stripTags;
+    const shouldStripLineage = bodyTruncated || stripLineage || renderedLineageText !== null;
+    const safeLineageText = (!stripLineage && renderedLineageText && String(renderedLineageText).trim())
         ? String(renderedLineageText).trim()
         : '';
     return {
         ...item,
         content: cleanBody,
-        tags: null,
-        lineage: undefined,
-        _lineageChain: undefined,
-        _lineageText: safeLineageText,
-        lineageText: safeLineageText,
+        ...(shouldStripTags ? { tags: null } : {}),
+        ...(shouldStripLineage ? {
+            lineage: undefined,
+            _lineageChain: undefined,
+            _lineageText: safeLineageText,
+            lineageText: safeLineageText,
+            _renderedLineageText: safeLineageText
+        } : {}),
         ...(lineageIds ? { _lineageIds: lineageIds } : {}),
-        _wasTruncated: true,
+        _wasTruncated: bodyTruncated,
         _stems: undefined,
         _userStems: undefined,
         _userRaw: undefined,
@@ -4493,7 +4504,7 @@ export async function unifiedRetrieve({
                 .map(it => {
                     const retainedSnippet = extractRetainedStateSnippet(stateHeader, it);
                     if (retainedSnippet === null) return null;
-                    return buildRetainedEvidenceItem(it, retainedSnippet);
+                    return buildRetainedEvidenceItem(it, retainedSnippet, { stripTags: true, stripLineage: true });
                 })
                 .filter(Boolean)
             : [];

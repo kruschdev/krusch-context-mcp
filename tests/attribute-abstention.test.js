@@ -961,6 +961,136 @@ test('Pillar 3: Compositional Attribute-Level Epistemic Grounding Suite (evaluat
             'port 8080 vs foo count 5 must remain independent'
         );
     });
+
+    await t.test('19. R04 Lens 3 regressions: delivered center-turn adjacency, truncated lineage fallback exclusion, qualifier stop & compound year preservation', () => {
+        // Astra #1: Unpacked middle turn must NOT bridge delivered turns 1 and 3 in the same session
+        const turn1 = { id: 1, type: 'memory', status: 'ACTIVE', tags: '["session-1"]', content: 'Orion' };
+        const turn2 = { id: 2, type: 'memory', status: 'ACTIVE', tags: '["session-1"]', content: 'unrelated' };
+        const turn3 = { id: 3, type: 'memory', status: 'ACTIVE', tags: '["session-1"]', content: 'quartz deployment' };
+        const unpackedMid = evaluateAttributeGrounding(
+            ['orion', 'quartz', 'deployment'],
+            [turn1, turn3],
+            [turn1, turn2, turn3],
+            { maxRawCosine: 0 }
+        );
+        assert.equal(unpackedMid.status, 'UNATTESTED_ATTRIBUTE');
+        assert.equal(unpackedMid.max_joint_user_coverage, 0.3333, 'Unpacked middle turn must not bridge delivered turns 1 and 3');
+        assert.deepEqual(unpackedMid.attested_anchors, ['orion', 'deployment', 'quartz']);
+
+        // When turn 2 IS delivered (even with zero query stems), it legitimately bridges delivered turns 1 and 3
+        const packedMid = evaluateAttributeGrounding(
+            ['orion', 'quartz', 'deployment'],
+            [turn1, turn2, turn3],
+            [turn1, turn2, turn3],
+            { maxRawCosine: 0 }
+        );
+        assert.equal(packedMid.status, 'GROUNDED');
+        assert.equal(packedMid.max_joint_user_coverage, 1);
+
+        // Astra #2: Truncated items must ignore _lineageText and lineageText unless _renderedLineageText is explicitly provided
+        for (const field of ['_lineageText', 'lineageText']) {
+            const truncFallback = {
+                id: 1,
+                type: 'memory',
+                status: 'ACTIVE',
+                content: 'Orion',
+                [field]: 'quartz deployment',
+                _wasTruncated: true
+            };
+            const fbRes = evaluateAttributeGrounding(
+                ['orion', 'quartz', 'deployment'],
+                [truncFallback],
+                [{ id: 1, status: 'ACTIVE', content: 'Orion quartz deployment' }],
+                { maxRawCosine: 0 }
+            );
+            assert.notEqual(fbRes.status, 'GROUNDED', `Truncated item must ignore hidden ${field}`);
+            assert.equal(fbRes.max_joint_user_coverage, 0.3333, `Expected 0.3333 coverage when only ${field} has attributes`);
+            assert.deepEqual(fbRes.attested_anchors, ['orion']);
+        }
+        const truncWithRendered = {
+            id: 1,
+            type: 'memory',
+            status: 'ACTIVE',
+            content: 'Orion',
+            _renderedLineageText: 'quartz deployment',
+            _wasTruncated: true
+        };
+        const renderedRes = evaluateAttributeGrounding(
+            ['orion', 'quartz', 'deployment'],
+            [truncWithRendered],
+            [{ id: 1, status: 'ACTIVE', content: 'Orion quartz deployment' }],
+            { maxRawCosine: 0 }
+        );
+        assert.equal(renderedRes.status, 'GROUNDED', 'Explicit _renderedLineageText must still be credited');
+        assert.equal(renderedRes.max_joint_user_coverage, 1);
+
+        // Astra #4 & Carbon #2: Qualifier lookback must stop at any intervening substantive non-qualifier word
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway port error count 5' }
+            ], ['aurora', 'gateway']).length,
+            0,
+            'port 8080 vs port error count 5 must remain independent'
+        );
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway port alpha limit 30' }
+            ], ['aurora', 'gateway']).length,
+            0,
+            'port 8080 vs port alpha limit 30 must remain independent'
+        );
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway port max limit 9090' }
+            ], ['aurora', 'gateway']).length,
+            1,
+            'port 8080 vs port max limit 9090 must still conflict via qualifier chain'
+        );
+
+        // Astra #5: Preserve year-shaped numeric values associated with compound explicit metric labels
+        const portYearCompound = detectActiveConflicts([
+            { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+            { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway port number 2024' }
+        ], ['aurora', 'gateway']);
+        assert.equal(portYearCompound.length, 1, 'port 8080 vs port number 2024 must detect value_contradiction');
+        assert.equal(portYearCompound[0].conflict_type, 'value_contradiction');
+
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway port 2024' }
+            ], ['aurora', 'gateway']).length,
+            1,
+            'port 8080 vs port 2024 must remain a contradiction'
+        );
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway port max limit 2024' }
+            ], ['aurora', 'gateway']).length,
+            1,
+            'port 8080 vs port max limit 2024 must detect contradiction'
+        );
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway port error count 2024' }
+            ], ['aurora', 'gateway']).length,
+            0,
+            'port 8080 vs port error count 2024 must remain independent'
+        );
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway updated in 2024' }
+            ], ['aurora', 'gateway']).length,
+            0,
+            'Standalone year 2024 must still be suppressed'
+        );
+    });
 });
 
 

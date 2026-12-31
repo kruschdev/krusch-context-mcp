@@ -1497,6 +1497,163 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
             try { fs.rmSync(r3DbPath, { force: true }); } catch {}
         }
     });
+
+    await t.test('11. R04 Lens 3 regressions: unchanged primary body lineage clipping, unrendered lineage & stateHeader tags/lineage stripping', async () => {
+        const { DatabaseSync } = await import('node:sqlite');
+        const prevSqlitePath = process.env.SQLITE_PATH;
+        const prevHydraUrl = process.env.HYDRADB_BASE_URL;
+        const prevHydraKey = process.env.HYDRADB_API_KEY;
+        const prevMockEmb = process.env.MOCK_EMBEDDINGS;
+        const prevOllamaUrl = process.env.OLLAMA_URL;
+        const prevEmbedUrl = process.env.EMBEDDING_URL;
+        const prevOpenRouter = process.env.OPENROUTER_API_KEY;
+
+        const r4DbPath = path.join(os.tmpdir(), `krusch_r4_l3_${Date.now()}_${process.pid}.db`);
+        try {
+            process.env.MOCK_EMBEDDINGS = '1';
+            delete process.env.OLLAMA_URL;
+            delete process.env.EMBEDDING_URL;
+            delete process.env.OPENROUTER_API_KEY;
+            process.env.HYDRADB_BASE_URL = '';
+            delete process.env.HYDRADB_API_KEY;
+
+            const r4Db = new DatabaseSync(r4DbPath);
+            r4Db.exec(`
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    status TEXT,
+                    sync_uuid TEXT,
+                    supersedes_id INTEGER,
+                    superseded_by INTEGER,
+                    invalidated_reason TEXT,
+                    provenance TEXT,
+                    embedding TEXT,
+                    embedding_blob BLOB,
+                    created_at TEXT,
+                    updated_at TEXT
+                );
+                CREATE VIRTUAL TABLE ide_agent_memory_fts USING fts5(content, tags, content='ide_agent_memory', content_rowid='id');
+                CREATE TRIGGER ide_mem_ai AFTER INSERT ON ide_agent_memory BEGIN
+                    INSERT INTO ide_agent_memory_fts(rowid, content, tags) VALUES (new.id, new.content, COALESCE(new.tags, ''));
+                END;
+                CREATE TABLE ide_agent_nuggets (
+                    key TEXT,
+                    project TEXT,
+                    value TEXT,
+                    kind TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    PRIMARY KEY (key, project)
+                );
+            `);
+            // Astra #3: Active body is short/unchanged ('Orion'); predecessor pushes 'quartz deployment' past its 240-char rendered excerpt
+            const longPredecessor = `${'Background archival note filler text for predecessor version. '.repeat(6)}quartz deployment`;
+            r4Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, superseded_by, created_at, updated_at) VALUES (1, 'projR4Clip', 'decision', ?, '[]', 'SUPERSEDED', 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run(longPredecessor);
+            r4Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, created_at, updated_at) VALUES (2, 'projR4Clip', 'decision', 'Orion', '[]', 'ACTIVE', 1, '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')`).run();
+
+            // Carbon #1 (packTokenBudget path): Short active body, _temporalMode: false (include_lineage: false), unrendered predecessor
+            r4Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, superseded_by, created_at, updated_at) VALUES (3, 'projR4NoLin', 'decision', 'Orion quartz deployment predecessor', '[]', 'SUPERSEDED', 4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+            r4Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, created_at, updated_at) VALUES (4, 'projR4NoLin', 'decision', 'Orion active status', '[]', 'ACTIVE', 3, '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')`).run();
+
+            // Carbon #1 (stateHeader path): Invariant memory whose stateHeader renders only content verbatim (no tags or lineage)
+            r4Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, superseded_by, created_at, updated_at) VALUES (5, 'projR4State', 'invariant', 'Orion quartz deployment predecessor', '[]', 'SUPERSEDED', 6, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+            r4Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, created_at, updated_at) VALUES (6, 'projR4State', 'invariant', 'Orion active status', '["quartz","deployment"]', 'ACTIVE', 5, '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')`).run();
+            r4Db.close();
+
+            process.env.SQLITE_PATH = r4DbPath;
+
+            // Astra #3 E2E
+            const clipRes = await unifiedRetrieve({
+                query: 'Orion quartz deployment',
+                project: 'projR4Clip',
+                limit_tokens: 1000,
+                include_lineage: true
+            });
+            const lineageLine = clipRes.content[0].text.split('\n').find(l => l.includes('Lineage History')) || '';
+            assert.ok(lineageLine.length > 0, 'Expected Lineage History line to be rendered');
+            assert.ok(!lineageLine.includes('quartz deployment'), 'Predecessor tail beyond 240 chars must be clipped in rendered lineage');
+            assert.equal(clipRes.attribute_grounding.status, 'UNATTESTED_ATTRIBUTE', `Clipped lineage excerpt must not credit tail terms: ${JSON.stringify(clipRes.attribute_grounding)}`);
+            assert.equal(clipRes.attribute_grounding.max_joint_user_coverage, 0.3333);
+            assert.deepEqual(clipRes.attribute_grounding.attested_anchors, ['orion']);
+
+            // Carbon #1 (packTokenBudget path) E2E
+            const noLinRes = await unifiedRetrieve({
+                query: 'Orion quartz deployment',
+                project: 'projR4NoLin',
+                limit_tokens: 1000,
+                include_lineage: false
+            });
+            assert.notEqual(noLinRes.attribute_grounding.status, 'GROUNDED', `Unrendered lineage must not be credited when include_lineage is false: ${JSON.stringify(noLinRes.attribute_grounding)}`);
+            assert.equal(noLinRes.attribute_grounding.max_joint_user_coverage, 0.3333);
+            assert.deepEqual(noLinRes.attribute_grounding.attested_anchors, ['orion']);
+
+            // Carbon #1 (stateHeader path) E2E + buildRetainedEvidenceItem unit verification (tags/lineage stripped, _lineageIds kept)
+            const stateRes = await unifiedRetrieve({
+                query: 'Orion quartz deployment',
+                project: 'projR4State',
+                limit_tokens: 1000,
+                include_state: true,
+                include_lineage: false
+            });
+            assert.equal(stateRes.attribute_grounding.status, 'UNATTESTED_ATTRIBUTE', `Unrendered stateHeader tags/lineage must not be credited: ${JSON.stringify(stateRes.attribute_grounding)}`);
+            assert.equal(stateRes.attribute_grounding.max_joint_user_coverage, 0.3333);
+            assert.deepEqual(stateRes.attribute_grounding.attested_anchors, ['orion']);
+
+            const srcFile = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'src', 'unified-retrieval.js'), 'utf8');
+            const fnMatch = srcFile.match(/function buildRetainedEvidenceItem[\s\S]*?\n\}/);
+            assert.ok(fnMatch, 'buildRetainedEvidenceItem must exist');
+            const extractDlgFn = new Function('return (t) => ({ hasDialogue: /^user:/im.test(String(t || "")) })')();
+            const buildRetained = new Function('extractDialogueTurns', `return ${fnMatch[0]};`)(extractDlgFn);
+            const rawItem = {
+                type: 'memory',
+                id: 6,
+                content: 'Orion active status',
+                tags: '["quartz","deployment"]',
+                lineage: [{ id: 5, status: 'SUPERSEDED', content: 'Orion quartz deployment predecessor' }, { id: 6, status: 'ACTIVE', content: 'Orion active status' }],
+                _lineageChain: [{ id: 5, status: 'SUPERSEDED', content: 'Orion quartz deployment predecessor' }, { id: 6, status: 'ACTIVE', content: 'Orion active status' }],
+                _lineageText: 'Orion quartz deployment predecessor',
+                lineageText: 'Orion quartz deployment predecessor',
+                _userStems: new Set(['orion', 'quartz', 'deploy'])
+            };
+            const strippedStateItem = buildRetained(rawItem, 'Orion active status', { stripTags: true, stripLineage: true });
+            assert.equal(strippedStateItem.tags, null);
+            assert.equal(strippedStateItem.lineage, undefined);
+            assert.equal(strippedStateItem._lineageChain, undefined);
+            assert.equal(strippedStateItem._lineageText, '');
+            assert.equal(strippedStateItem.lineageText, '');
+            assert.equal(strippedStateItem._renderedLineageText, '');
+            assert.equal(strippedStateItem._userStems, undefined);
+            assert.deepEqual(strippedStateItem._lineageIds, [5, 6], '_lineageIds must be preserved for conflict suppression');
+            assert.equal(strippedStateItem._wasTruncated, false);
+
+            const strippedPackItem = buildRetained(rawItem, 'Orion active status', { stripLineage: true, renderedLineageText: '' });
+            assert.equal(strippedPackItem.lineage, undefined);
+            assert.equal(strippedPackItem._lineageText, '');
+            assert.equal(strippedPackItem.lineageText, '');
+            assert.equal(strippedPackItem._renderedLineageText, '');
+            assert.deepEqual(strippedPackItem._lineageIds, [5, 6]);
+        } finally {
+            if (prevSqlitePath === undefined) delete process.env.SQLITE_PATH;
+            else process.env.SQLITE_PATH = prevSqlitePath;
+            if (prevHydraUrl === undefined) delete process.env.HYDRADB_BASE_URL;
+            else process.env.HYDRADB_BASE_URL = prevHydraUrl;
+            if (prevHydraKey === undefined) delete process.env.HYDRADB_API_KEY;
+            else process.env.HYDRADB_API_KEY = prevHydraKey;
+            if (prevMockEmb === undefined) delete process.env.MOCK_EMBEDDINGS;
+            else process.env.MOCK_EMBEDDINGS = prevMockEmb;
+            if (prevOllamaUrl === undefined) delete process.env.OLLAMA_URL;
+            else process.env.OLLAMA_URL = prevOllamaUrl;
+            if (prevEmbedUrl === undefined) delete process.env.EMBEDDING_URL;
+            else process.env.EMBEDDING_URL = prevEmbedUrl;
+            if (prevOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+            else process.env.OPENROUTER_API_KEY = prevOpenRouter;
+            try { fs.rmSync(r4DbPath, { force: true }); } catch {}
+        }
+    });
 });
 
 
