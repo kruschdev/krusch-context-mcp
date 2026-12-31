@@ -1478,6 +1478,48 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R14 FP failed: ${snippet}`);
         }
     });
+
+    await t.test('22. R15-L1 regressions: nested conditional evidence in object types, indexed generic callees, and runtime assignment rejection', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        const mustFlag = [
+            // Astra P1-1: nested conditional type inside { ... } preserves header alignment
+            'res.writeHead(200, ["X", read<Config, T, "Cache-Control", Options<{ mode: T extends string ? A : B }>>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            // Astra P1-2: indexed generic callees in Headers tuple
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", readers["policy"]<Config, string>()]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", readers["policy"]<Config, Other>(cfg)]]);',
+            // JS indexed comparison control
+            'res.writeHead(200, ["X-A", arr[0]<min, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "X-B", arr[1]>(0)]);',
+            // Astra P1-3: runtime assignment inside generic arguments
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (ttl = cfg.ttl)>(0) && cfg.policy || fallback, "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", ttl = cfg.ttl, "Y", c>(0) && cfg.policy || fallback, "Content-Type", "text/event-stream"]);',
+            // Valid generic function type default param control
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<(<T = string>(x: T) => T), string>(cfg)]]);'
+        ];
+        for (const snippet of mustFlag) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R15 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R15 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R15 FN failed: ${snippet}`);
+        }
+
+        const mustPass = [
+            // Astra P1-1 inverse 3-arg control
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Options<{ mode: T extends string ? A : B }>>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            // Astra P1-2 zero-arg indexed generic callee control
+            'res.writeHead(200, ["X", readers["policy"]<Config, "Cache-Control", Policy>() ? "yes" : "no", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of mustPass) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R15 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R15 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R15 FP failed: ${snippet}`);
+        }
+    });
 });
 
 

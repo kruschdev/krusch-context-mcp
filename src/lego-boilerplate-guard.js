@@ -993,7 +993,7 @@ function isDefinitelyTsTypeArg(arg) {
         TS_DEFINITE_TYPE_PREFIX_RE.test(m) ||
         TS_UTILITY_GENERIC_RE.test(m) ||
         TS_INDEXED_TYPE_RE.test(m) ||
-        (!/(?<![.$\w])class(?![\w$])/.test(mTop) && /(?<![.$\w])extends(?![\w$])/.test(mTop) && mTop.includes('?')) ||
+        (!/(?<![.$\w])class(?![\w$])/.test(mTop) && /(?<![.$\w])extends(?![\w$])/.test(m) && m.includes('?')) ||
         m.includes('=>') ||
         TS_UNION_INTERSECT_TYPE_RE.test(m)
     );
@@ -1168,12 +1168,13 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
 function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call') {
     if (openIdx <= 0) return -1;
     const isAdjacentIdent = /[\w$]/.test(masked[openIdx - 1]);
+    const isIndexedGenericCallee = !isAdjacentIdent && masked[openIdx - 1] === ']';
     const preSlice = masked.slice(Math.max(0, openIdx - 96), openIdx);
     const preTrimmed = preSlice.trimEnd();
-    const isOptionalGenericCall = !isAdjacentIdent && preTrimmed.endsWith('?.');
-    const isSpacedTsTypeAssert = !isAdjacentIdent && !isOptionalGenericCall && /\s/.test(masked[openIdx - 1]) &&
+    const isOptionalGenericCall = !isAdjacentIdent && !isIndexedGenericCallee && preTrimmed.endsWith('?.');
+    const isSpacedTsTypeAssert = !isAdjacentIdent && !isIndexedGenericCallee && !isOptionalGenericCall && /\s/.test(masked[openIdx - 1]) &&
         /\b(?:as|satisfies)\s+(?:(?:readonly|keyof|typeof|infer|unique|new|abstract)\s+)*[A-Za-z_$][\w$.]*\s+$/.test(preSlice);
-    if (!isAdjacentIdent && !isOptionalGenericCall && !isSpacedTsTypeAssert) return -1;
+    if (!isAdjacentIdent && !isIndexedGenericCallee && !isOptionalGenericCall && !isSpacedTsTypeAssert) return -1;
     const isInTsTypeContext = isSpacedTsTypeAssert ||
         /\b(?:as|satisfies)\s+(?:(?:readonly|keyof|typeof|infer|unique|new|abstract)\s+)*[A-Za-z_$][\w$.]*$/.test(preTrimmed);
 
@@ -1234,7 +1235,11 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
             if (ch === '-' && /[\w$)\]]/.test(prevNonWs)) return -1;
             if ((ch === '&' && masked[i + 1] === '&') || (ch === '|' && masked[i + 1] === '|')) return -1;
             if (ch === '?' && masked[i + 1] === '?') return -1;
-            if ((ch === '=' || ch === '!') && masked[i + 1] === '=') return -1;
+            if (ch === '=' && masked[i + 1] === '=') return -1;
+            if (ch === '!' && masked[i + 1] === '=') return -1;
+            if (ch === '=' && masked[i + 1] !== '>' && (delimStack.length === 0 || delimStack[delimStack.length - 1].kind !== '<')) {
+                return -1;
+            }
             if (
                 delimStack.length > 0 &&
                 ch === 'e' &&
@@ -1259,7 +1264,7 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
             if (ch === ';' || ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '%') return -1;
             if ((ch === '&' && masked[i + 1] === '&') || (ch === '|' && masked[i + 1] === '|')) return -1;
             if (ch === '?' && masked[i + 1] === '?') return -1;
-            if (ch === '=' && masked[i + 1] === '=') return -1;
+            if (ch === '=' && masked[i + 1] !== '>') return -1;
             if (ch === '!' && masked[i + 1] === '=') return -1;
             if (
                 ch === 'e' &&
@@ -1335,6 +1340,14 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                     while (nextIdx < masked.length && /\s/.test(masked[nextIdx])) nextIdx += 1;
                     if (isOptionalGenericCall) {
                         return (nextIdx < masked.length && masked[nextIdx] === '(') ? i : -1;
+                    }
+                    if (isIndexedGenericCallee) {
+                        if (nextIdx >= masked.length || masked[nextIdx] !== '(') return -1;
+                        const closeP = findMatchingDelim(masked, nextIdx, '(', ')');
+                        const isZeroArgCall = closeP > nextIdx && masked[closeP] === ')' && !masked.slice(nextIdx + 1, closeP).trim();
+                        if (contextKind !== 'nestedPair' && !isZeroArgCall && !topArgs.some(isDefinitelyTsTypeArg)) {
+                            return -1;
+                        }
                     }
                     if (!isInTsTypeContext && hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, openIdx, nextIdx)) {
                         return -1;
