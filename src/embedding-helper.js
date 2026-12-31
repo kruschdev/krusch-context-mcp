@@ -703,6 +703,7 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
         ? expectedSnapshot.baseUrl
         : (rawCustomUrl || (openrouterKey ? 'https://openrouter.ai/api/v1/embeddings' : null));
     const targetIsOpenRouter = isOpenRouterUrl(customUrl);
+    const disallowOllamaFallback = Boolean(targetIsOpenRouter || expectedSnapshot?.provider === 'custom');
     const explicitApiKey = (typeof process.env.EMBEDDING_API_KEY === 'string' && process.env.EMBEDDING_API_KEY.trim())
         ? process.env.EMBEDDING_API_KEY.trim()
         : null;
@@ -732,6 +733,7 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
     const domainKey = mode === 'query' ? String(domain) : '';
     const instructionKey = mode === 'query' ? instruction : '';
     const cacheKey = JSON.stringify([dim, cacheScope, model, mode, domainKey, instructionKey, text]);
+    const inFlightKey = disallowOllamaFallback ? JSON.stringify(['strict', cacheKey]) : cacheKey;
 
     // Always serve LRU cache hits for all providers
     const cached = getCachedEmbedding(cacheKey);
@@ -740,9 +742,9 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
         return cached;
     }
 
-    // Singleflight promise coalescing for concurrent identical requests
-    if (inFlightEmbeddings.has(cacheKey)) {
-        const shared = await inFlightEmbeddings.get(cacheKey);
+    // Singleflight promise coalescing for concurrent identical requests (isolated by fallback eligibility)
+    if (inFlightEmbeddings.has(inFlightKey)) {
+        const shared = await inFlightEmbeddings.get(inFlightKey);
         if (expectedSnapshot) _assertEmbeddingConfigUnchanged(expectedSnapshot);
         return shared ? shared.slice() : null;
     }
@@ -840,7 +842,7 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
                 throw new Error('Could not parse embedding array from custom response');
             } catch (e) {
                 const safeUrl = sanitizeUrlForLog(customUrl);
-                if (targetIsOpenRouter || expectedSnapshot?.provider === 'custom') {
+                if (disallowOllamaFallback) {
                     const label = targetIsOpenRouter ? 'OpenRouter ' : '';
                     console.error(`[Custom Embed] ${label}${safeUrl} error: ${formatErrorMessage(e)} (returning null; refusing incompatible fallback)`);
                     return null;
@@ -894,7 +896,7 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
         return null;
     })();
 
-    inFlightEmbeddings.set(cacheKey, workPromise);
+    inFlightEmbeddings.set(inFlightKey, workPromise);
     try {
         const result = await workPromise;
         if (expectedSnapshot) {
@@ -902,8 +904,8 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
         }
         return result ? result.slice() : null;
     } finally {
-        if (reqGen === cacheGeneration && inFlightEmbeddings.get(cacheKey) === workPromise) {
-            inFlightEmbeddings.delete(cacheKey);
+        if (reqGen === cacheGeneration && inFlightEmbeddings.get(inFlightKey) === workPromise) {
+            inFlightEmbeddings.delete(inFlightKey);
         }
     }
 }
@@ -1045,9 +1047,10 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
 
     const defaultStep = Math.max(1, CHUNK_SIZE - OVERLAP);
     const chunks = [];
+    let traversedWindows = 0;
     let start = 0;
     let lastCoveredEnd = 0;
-    while (start < text.length && chunks.length < MAX_CHUNKS) {
+    while (start < text.length && traversedWindows < MAX_CHUNKS) {
         const rawSlice = sliceUtf16Safe(text.slice(start, start + CHUNK_SIZE + 1), CHUNK_SIZE, false);
         const actualEnd = start + rawSlice.length;
         if (actualEnd <= start) {
@@ -1055,6 +1058,7 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
                 `[Chunked Centroid Embed] Unable to advance across UTF-16 boundary at offset ${start} with chunk size ${CHUNK_SIZE} for ${model}.`
             );
         }
+        traversedWindows += 1;
         if (rawSlice.trim()) {
             chunks.push(rawSlice);
         }
@@ -1062,7 +1066,7 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
         if (actualEnd >= text.length) {
             break;
         }
-        const nextChunksLeft = MAX_CHUNKS - chunks.length;
+        const nextChunksLeft = MAX_CHUNKS - traversedWindows;
         if (nextChunksLeft <= 0) {
             break;
         }

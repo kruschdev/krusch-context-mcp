@@ -1025,6 +1025,60 @@ test('R01-L1 regressions: fleet cache isolation, OpenRouter BGE chunk bounds, an
             () => getChunkedCentroidEmbedding('Z'.repeat(95000), { mode: 'query', instruction: r04LongInstr }),
             /exceeds contiguous 50-chunk capacity/i
         );
+
+        // 10. R05-L1 Carbon #1 / Astra #1: Concurrent direct getEmbedding() Ollama fallback must NOT leak into strict centroid singleflight
+        clearEmbeddingCache();
+        delete process.env.OPENROUTER_API_KEY;
+        process.env.EMBEDDING_URL = 'http://custom-r05-sf.invalid/v1/embeddings';
+        process.env.OLLAMA_URL = 'http://ollama-r05-sf.invalid:11434';
+        process.env.EMBED_MODEL = 'qwen/qwen3-embedding-0.6b';
+        process.env.EMBED_DIMS = '2';
+        ollamaQueue.stats.clear();
+        ollamaQueue.ensureStats?.();
+        let releaseFirstCustom;
+        let sfCustomCalls = 0;
+        const sfChunkA = 'A'.repeat(1800);
+        const sfCombined = sfChunkA + 'B'.repeat(700);
+        globalThis.fetch = async (url, opts) => {
+            const u = String(url);
+            if (u.includes('custom-r05-sf')) {
+                const body = JSON.parse(opts.body);
+                sfCustomCalls += 1;
+                if (body.input === sfChunkA) {
+                    if (sfCustomCalls === 1) {
+                        await new Promise((resolve) => { releaseFirstCustom = resolve; });
+                    }
+                    return { ok: false, status: 503, text: async () => 'custom chunk 1 down' };
+                }
+                return { ok: true, json: async () => ({ data: [{ embedding: [1, 0] }] }) };
+            }
+            return { ok: true, json: async () => ({ embeddings: [[0, 1]] }) };
+        };
+        const directPromise = getEmbedding(sfChunkA);
+        const centroidPromise = getChunkedCentroidEmbedding(sfCombined);
+        // Wait a microtask so both requests register in-flight before releasing the first custom 503
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (releaseFirstCustom) releaseFirstCustom();
+        const [directVec, centroidVec] = await Promise.all([directPromise, centroidPromise]);
+        assert.deepStrictEqual(directVec, [0, 1], 'Direct non-strict getEmbedding may still fall back to Ollama');
+        assert.strictEqual(centroidVec, null, 'Strict centroid must NEVER coalesce onto direct Ollama fallback');
+
+        // 11. R05-L1 Astra #2: Whitespace-only windows MUST consume MAX_CHUNKS=50 budget
+        clearEmbeddingCache();
+        delete process.env.OLLAMA_URL;
+        process.env.EMBEDDING_URL = 'http://custom-r05-ws.invalid/v1/embeddings';
+        process.env.EMBED_MODEL = 'qwen/qwen3-embedding-0.6b';
+        process.env.EMBED_DIMS = '2';
+        globalThis.fetch = async () => ({
+            ok: true,
+            json: async () => ({ data: [{ embedding: [1, 0] }] })
+        });
+        const wsBypassInput = 'x'.repeat(1800) + ' '.repeat(1800) + 'y'.repeat(88200);
+        assert.strictEqual(wsBypassInput.length, 91800);
+        await assert.rejects(
+            () => getChunkedCentroidEmbedding(wsBypassInput),
+            /exceeds contiguous 50-chunk capacity/i
+        );
     } finally {
         ollamaQueue.concurrency = origConcurrency;
         globalThis.fetch = originalFetch;

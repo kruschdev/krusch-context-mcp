@@ -1118,6 +1118,118 @@ test('Zero-LLM Git & Co-Change Alignment Guards (INV-ALIGN-BLAME-01 / STALE-02 /
                     }
                 });
                 assert.equal(r04TimeoutRes.budgetExceeded, true, 'Timeout during HEAD-only re-ratification must set budgetExceeded');
+
+                // R05-L1 Carbon #3 / Astra #3: Per-runtime value flags, case-sensitive short flags, and Node --disable-warning
+                const r05Db = new DatabaseSync(':memory:');
+                try {
+                    r05Db.exec(`
+                        CREATE TABLE ide_agent_memory (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            project TEXT,
+                            category TEXT,
+                            content TEXT,
+                            tags TEXT,
+                            status TEXT,
+                            superseded_by INTEGER,
+                            provenance TEXT
+                        );
+                    `);
+                    r05Db.prepare(`
+                        INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                        VALUES ('projA', 'invariant', 'Update --require docs/dw.md and run node --disable-warning ExperimentalWarning --require ./boot.cjs app.js', '["when:src/**"]', 'ACTIVE')
+                    `).run();
+                    r05Db.prepare(`
+                        INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                        VALUES ('projA', 'invariant', 'node -c check.js --when src/** --require docs/node-c.md', '[]', 'ACTIVE')
+                    `).run();
+                    r05Db.prepare(`
+                        INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                        VALUES ('projA', 'invariant', 'node -E check.js --when src/** --require docs/node-E.md', '[]', 'ACTIVE')
+                    `).run();
+                    r05Db.prepare(`
+                        INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                        VALUES ('projA', 'invariant', 'Update --require docs/bun-c.md and run bun -c bunfig.toml --require ./bun-boot.cjs app.ts', '["when:src/**"]', 'ACTIVE')
+                    `).run();
+                    // R05-L1 Carbon #2 / Astra #4: Unquoted --flag="value" and quoted executable tokens
+                    r05Db.prepare(`
+                        INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                        VALUES ('projA', 'invariant', 'Update --require docs/eqq.md and run node --require="./first.cjs" --env-file=".env" --eval="1" --require ./eqq-boot.cjs app.js', '["when:src/**"]', 'ACTIVE')
+                    `).run();
+                    r05Db.prepare(`
+                        INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                        VALUES ('projA', 'invariant', 'Update --require docs/qexe.md and run "/usr/bin/node" --require ./qexe-boot.cjs app.js', '["when:src/**"]', 'ACTIVE')
+                    `).run();
+
+                    const r05Rules = extractProjectCoChangeRules({ projectDb: r05Db, targetProject: 'projA' }).rules;
+                    for (const doc of ['docs/dw.md', 'docs/node-c.md', 'docs/node-E.md', 'docs/bun-c.md', 'docs/eqq.md', 'docs/qexe.md']) {
+                        const rule = r05Rules.find((r) => r.description.includes(doc));
+                        assert.ok(rule, `Expected rule for ${doc}`);
+                        assert.deepEqual(rule.requireGlobs, [doc], `Runtime preload must not contaminate ${doc}`);
+                    }
+                    assert.equal(r05Rules.some((r) => r.requireGlobs.includes('./boot.cjs')), false);
+                    assert.equal(r05Rules.some((r) => r.requireGlobs.includes('./bun-boot.cjs')), false);
+                    assert.equal(r05Rules.some((r) => r.requireGlobs.includes('./eqq-boot.cjs')), false);
+                    assert.equal(r05Rules.some((r) => r.requireGlobs.includes('./qexe-boot.cjs')), false);
+
+                    // R05-L1 Astra #5: Root worktree file must NOT shadow nested HEAD-only file during re-ratification or stale-scan target selection
+                    const rootOnlyShadow = path.join(repoDir, 'src', 'shadow.js');
+                    const nestedHeadShadow = path.join(nestedProjDir, 'src', 'shadow.js');
+                    fs.writeFileSync(rootOnlyShadow, 'export const rootShadow = 1;\n');
+                    assert.equal(fs.existsSync(nestedHeadShadow), false);
+
+                    const r05Sha = 'b'.repeat(40);
+                    // Case 1: Superseded abs nested (HEAD-only) + replacement rel src/shadow.js -> MUST re-ratify (not stale!)
+                    const shOld1 = r05Db.prepare(
+                        `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Old nested abs shadow', 'SUPERSEDED', ?)`
+                    ).run(realNestedName, JSON.stringify({ file: nestedHeadShadow, start_line: 1, end_line: 1, quoted_sentence: 'export const sharedShadow = 1;', commit: r05Sha })).lastInsertRowid;
+                    const shNew1 = r05Db.prepare(
+                        `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'New nested rel shadow', 'ACTIVE', ?)`
+                    ).run(realNestedName, JSON.stringify({ file: 'src/shadow.js', start_line: 1, end_line: 1, quoted_sentence: 'export const sharedShadow = 1;' })).lastInsertRowid;
+                    r05Db.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(shNew1, shOld1);
+
+                    // Case 2: Superseded abs root (worktree) + replacement rel src/shadow.js -> MUST NOT re-ratify (stale!)
+                    const shOld2 = r05Db.prepare(
+                        `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Old root abs shadow', 'SUPERSEDED', ?)`
+                    ).run(realNestedName, JSON.stringify({ file: rootOnlyShadow, start_line: 1, end_line: 1, quoted_sentence: 'export const sharedShadow = 1;', commit: r05Sha })).lastInsertRowid;
+                    const shNew2 = r05Db.prepare(
+                        `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'New nested rel shadow 2', 'ACTIVE', ?)`
+                    ).run(realNestedName, JSON.stringify({ file: 'src/shadow.js', start_line: 1, end_line: 1, quoted_sentence: 'export const sharedShadow = 1;' })).lastInsertRowid;
+                    r05Db.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(shNew2, shOld2);
+
+                    // Case 3: Stale-scan target selection for rel src/shadow.js MUST blame packages/app/src/shadow.js (HEAD), not root src/shadow.js
+                    const shOld3 = r05Db.prepare(
+                        `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Old nested rel target', 'SUPERSEDED', ?)`
+                    ).run(realNestedName, JSON.stringify({ file: 'src/shadow.js', start_line: 1, end_line: 1, quoted_sentence: 'export const sharedShadow = 1;', commit: r05Sha })).lastInsertRowid;
+                    const shNew3 = r05Db.prepare(
+                        `INSERT INTO ide_agent_memory (project, category, content, status) VALUES (?, 'decision', 'New unanchored target', 'ACTIVE')`
+                    ).run(realNestedName).lastInsertRowid;
+                    r05Db.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(shNew3, shOld3);
+
+                    const r05ShadowRes = scanSupersededStaleCode({
+                        targetProject: realNestedName,
+                        projectDb: r05Db,
+                        runGit: (args) => {
+                            if (args[0] === 'ls-tree') {
+                                const target = args[args.length - 1];
+                                if (target === 'packages/app/src/shadow.js' || target === 'src/shadow.js') {
+                                    return `100644 blob ${'e'.repeat(40)} 32\t${target}\n`;
+                                }
+                                return '';
+                            }
+                            if (args[0] === 'show') return 'export const sharedShadow = 1;\n';
+                            if (args[0] === 'blame') return `${r05Sha} 1 1 1\nsummary old\n`;
+                            return '';
+                        }
+                    });
+                    assert.equal(r05ShadowRes.scanIncomplete, false);
+                    assert.equal(r05ShadowRes.findings.some((f) => f.supersededId === shOld1), false, 'Nested HEAD file must beat root worktree file for re-ratification');
+                    assert.ok(r05ShadowRes.findings.some((f) => f.supersededId === shOld2), 'Nested HEAD rel path must NOT re-ratify root worktree abs path');
+                    const relTargetFinding = r05ShadowRes.findings.find((f) => f.supersededId === shOld3);
+                    assert.ok(relTargetFinding, 'Expected stale finding for nested rel target');
+                    assert.equal(relTargetFinding.files[0].file, 'packages/app/src/shadow.js', 'Stale-scan target selection must pick nested HEAD file before root worktree file');
+                } finally {
+                    r05Db.close();
+                }
             } finally {
                 r04RealDb.close();
                 if (prevProjDir === undefined) delete process.env.KRUSCH_PROJECTS_DIR;

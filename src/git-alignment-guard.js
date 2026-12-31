@@ -1008,30 +1008,63 @@ function parseCoChangeMemoryRow(row) {
 
 const JS_RUNTIME_NAMES = new Set(['node', 'nodejs', 'tsx', 'ts-node', 'bun', 'deno', 'mocha']);
 
-const JS_RUNTIME_VALUE_FLAGS = new Set([
-    // Node.js / common preload & runtime options taking 1 separate argument when no `=` is used
+const NODE_RUNTIME_VALUE_FLAGS = new Set([
+    // Node.js preload & runtime options taking 1 separate argument when no `=` is used
+    // Note: `-c` is boolean (`--check`) in Node.js and must NOT be listed here.
     '-r', '--require', '--import', '--loader', '--experimental-loader',
-    '-c', '-C', '--conditions', '--env-file', '--env-file-if-exists',
-    '--input-type', '--title', '--redirect-warnings', '--diagnostic-dir',
-    '--report-dir', '--report-directory', '--report-filename', '--report-signal',
-    '--heapsnapshot-signal', '--openssl-config', '--tls-cipher-list', '--tls-keylog',
+    '-C', '--conditions', '--env-file', '--env-file-if-exists',
+    '--input-type', '--title', '--redirect-warnings', '--disable-warning',
+    '--diagnostic-dir', '--report-dir', '--report-directory', '--report-filename', '--report-signal',
+    '--heapsnapshot-signal', '--heapsnapshot-near-heap-limit',
+    '--openssl-config', '--tls-cipher-list', '--tls-keylog',
     '--max-http-header-size', '--dns-result-order', '--secure-heap', '--secure-heap-min',
-    '--test-name-pattern', '--test-reporter', '--test-reporter-destination',
-    '--test-shard', '--test-concurrency', '--test-timeout', '--watch-path',
+    '--network-family-autoselection-attempt-timeout', '--unhandled-rejections',
+    '--use-largepages', '--localstorage-file', '--trace-require-module',
+    '--test-name-pattern', '--test-skip-pattern', '--test-reporter', '--test-reporter-destination',
+    '--test-shard', '--test-concurrency', '--test-timeout',
+    '--test-coverage-branches', '--test-coverage-exclude', '--test-coverage-functions',
+    '--test-coverage-include', '--test-coverage-lines',
+    '--experimental-test-isolation', '--experimental-config-file', '--experimental-sea-config',
+    '--build-snapshot-config', '--allow-fs-read', '--allow-fs-write',
+    '--watch-path', '--watch-kill-signal', '--run',
     '--v8-pool-size', '--icu-data-dir', '--disable-proto', '--snapshot-blob',
     '--cpu-prof-dir', '--cpu-prof-name', '--cpu-prof-interval',
     '--heap-prof-dir', '--heap-prof-name', '--heap-prof-interval',
     '--trace-event-categories', '--trace-event-file-pattern',
     '--experimental-default-type', '--experimental-specifier-resolution',
-    '--experimental-policy', '--policy-integrity', '--inspect-port',
-    '-e', '--eval', '-p', '--print',
-    // tsx / ts-node / bun / deno / mocha options taking 1 separate argument
-    '-P', '--project', '--compiler', '--transpiler', '--tsconfig',
-    '--preload', '--config', '--spec', '-g', '--grep', '-f', '--fgrep',
-    '-t', '--timeout', '-s', '--slow', '-R', '--reporter', '-O', '--reporter-option',
-    '-u', '--ui', '--extension', '--ignore', '--exclude', '--file',
-    '-j', '--jobs', '--retries', '--package', '--dir', '--env', '--cwd'
+    '--experimental-policy', '--policy-integrity', '--inspect-port', '--inspect-publish-uid',
+    '--max-old-space-size-percentage',
+    '-e', '--eval', '-p', '--print'
 ]);
+
+const JS_RUNTIME_VALUE_FLAGS_BY_RUNTIME = {
+    node: NODE_RUNTIME_VALUE_FLAGS,
+    nodejs: NODE_RUNTIME_VALUE_FLAGS,
+    tsx: new Set([...NODE_RUNTIME_VALUE_FLAGS, '--tsconfig']),
+    'ts-node': new Set([
+        ...NODE_RUNTIME_VALUE_FLAGS,
+        '-P', '--project', '--compiler', '--transpiler', '--dir', '--cwd', '--ignore'
+    ]),
+    bun: new Set([
+        '-r', '--preload', '--require', '--import',
+        '-c', '--config', '--conditions', '--env-file', '--cwd',
+        '--tsconfig-override', '--tsconfig', '--loader',
+        '-e', '--eval', '-p', '--print'
+    ]),
+    deno: new Set([
+        '-c', '--config', '--import-map', '--env-file', '--env',
+        '--conditions', '--lock', '--location', '--seed', '--preload', '--ext', '--cwd'
+    ]),
+    mocha: new Set([
+        // Note: `-c` is boolean (`--color`) in mocha and must NOT be listed here.
+        '-r', '--require', '--import', '--loader', '--experimental-loader',
+        '--conditions', '--env-file', '--env-file-if-exists',
+        '--config', '--spec', '-g', '--grep', '-f', '--fgrep',
+        '-t', '--timeout', '-s', '--slow', '-R', '--reporter', '-O', '--reporter-option',
+        '-u', '--ui', '--extension', '--ignore', '--exclude', '--file',
+        '-j', '--jobs', '--retries', '--package', '--node-option', '--globals'
+    ])
+};
 
 function tokenizeShellCommandSegment(input) {
     let slice = String(input || '');
@@ -1039,14 +1072,16 @@ function tokenizeShellCommandSegment(input) {
         let tokens = [];
         let cur = null;
         let curQuoted = false;
+        let curStartedQuoted = false;
         let quote = null;
         let lastQuotePos = -1;
 
         const flush = () => {
             if (cur !== null) {
-                tokens.push({ value: cur, quoted: curQuoted });
+                tokens.push({ value: cur, quoted: curQuoted, startedQuoted: curStartedQuoted });
                 cur = null;
                 curQuoted = false;
+                curStartedQuoted = false;
             }
         };
 
@@ -1093,7 +1128,10 @@ function tokenizeShellCommandSegment(input) {
                     continue;
                 }
                 if (ch === '"' || ch === "'" || ch === '`') {
-                    if (cur === null) cur = '';
+                    if (cur === null) {
+                        cur = '';
+                        curStartedQuoted = true;
+                    }
                     curQuoted = true;
                     quote = ch;
                     lastQuotePos = i;
@@ -1134,49 +1172,48 @@ function tokenizeShellCommandSegment(input) {
     return [];
 }
 
-function isJsRuntimeToken(tok) {
-    if (!tok || tok.quoted) return false;
+function getJsRuntimeName(tok) {
+    if (!tok || !tok.value) return null;
     const clean = tok.value.replace(/^\(+/, '').replace(/\)+$/, '');
-    if (!clean) return false;
+    if (!clean) return null;
     const base = clean.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
-    return JS_RUNTIME_NAMES.has(base);
+    return JS_RUNTIME_NAMES.has(base) ? base : null;
 }
 
 function isPrecededByJsRuntimeInvocation(src, matchIndex) {
     const tokens = tokenizeShellCommandSegment(src.slice(0, matchIndex));
     if (tokens.length === 0) return false;
-    let inRuntime = false;
+    let activeRuntime = null;
     for (let i = 0; i < tokens.length; i++) {
         const tok = tokens[i];
-        if (!inRuntime) {
-            if (isJsRuntimeToken(tok)) {
-                inRuntime = true;
-            }
+        if (!activeRuntime) {
+            activeRuntime = getJsRuntimeName(tok);
             continue;
         }
-        if (tok.quoted) {
+        if (tok.startedQuoted) {
             // Quoted positional operand stops runtime option parsing
-            inRuntime = false;
+            activeRuntime = null;
             continue;
         }
         if (tok.value === '--') {
-            inRuntime = false;
+            activeRuntime = null;
             continue;
         }
         if (tok.value.startsWith('-')) {
             if (tok.value.includes('=')) {
                 continue;
             }
-            if (JS_RUNTIME_VALUE_FLAGS.has(tok.value) || JS_RUNTIME_VALUE_FLAGS.has(tok.value.toLowerCase())) {
+            const valueFlags = JS_RUNTIME_VALUE_FLAGS_BY_RUNTIME[activeRuntime];
+            if (valueFlags && valueFlags.has(tok.value)) {
                 // Consume the option's argument token
                 i += 1;
             }
             continue;
         }
         // Unquoted non-flag positional token is the script operand; runtime options have ended
-        inRuntime = false;
+        activeRuntime = null;
     }
-    return inRuntime;
+    return Boolean(activeRuntime);
 }
 
 function extractCliCoChangeFlags(text) {
@@ -1269,7 +1306,17 @@ function normalizeRepoOrAbsPath(rawPath, gitCtx) {
     return normalizeRepoRelativePath(unquoted);
 }
 
-function resolveSafeRepoFile(rawCandidate, { gitRoot, projectRoot }) {
+function getRepoBaseDirs({ gitRoot, projectRoot }) {
+    const bases = [];
+    for (const base of [projectRoot, gitRoot]) {
+        if (!base) continue;
+        const resolved = path.resolve(base);
+        if (!bases.includes(resolved)) bases.push(resolved);
+    }
+    return bases;
+}
+
+function resolveSafeRepoFile(rawCandidate, { gitRoot, projectRoot }, { bases = null } = {}) {
     if (!rawCandidate || typeof rawCandidate !== 'string') return null;
     const unquoted = unquoteGitPath(rawCandidate);
     if (!unquoted || unquoted === '/dev/null' || /[\x00-\x1f\x7f]/.test(unquoted)) return null;
@@ -1293,7 +1340,8 @@ function resolveSafeRepoFile(rawCandidate, { gitRoot, projectRoot }) {
     const norm = normalizeRepoRelativePath(unquoted);
     if (!norm || isProseOrGeneratedFile(norm)) return null;
 
-    for (const base of [projectRoot, gitRoot]) {
+    const searchBases = Array.isArray(bases) ? bases : getRepoBaseDirs({ gitRoot, projectRoot });
+    for (const base of searchBases) {
         const candidateAbs = path.resolve(base, norm);
         try {
             if (!fs.existsSync(candidateAbs)) continue;
@@ -1310,7 +1358,7 @@ function resolveSafeRepoFile(rawCandidate, { gitRoot, projectRoot }) {
     return null;
 }
 
-function resolveSafeHeadRepoFile(rawCandidate, { gitRoot, projectRoot }, { runGit, remainingMs }) {
+function resolveSafeHeadRepoFile(rawCandidate, { gitRoot, projectRoot }, { runGit, remainingMs, bases = null }) {
     if (!rawCandidate || typeof rawCandidate !== 'string') return null;
     const unquoted = unquoteGitPath(rawCandidate);
     if (!unquoted || unquoted === '/dev/null' || /[\x00-\x1f\x7f]/.test(unquoted)) return null;
@@ -1331,7 +1379,8 @@ function resolveSafeHeadRepoFile(rawCandidate, { gitRoot, projectRoot }, { runGi
         const norm = normalizeRepoRelativePath(unquoted);
         if (!norm || isProseOrGeneratedFile(norm)) return null;
 
-        for (const base of [projectRoot, gitRoot]) {
+        const searchBases = Array.isArray(bases) ? bases : getRepoBaseDirs({ gitRoot, projectRoot });
+        for (const base of searchBases) {
             const candidateAbs = path.resolve(base, norm);
             const gitRel = path.relative(gitRoot, candidateAbs).replace(/\\/g, '/');
             if (!gitRel || gitRel.startsWith('..') || path.isAbsolute(gitRel)) continue;
@@ -2014,6 +2063,51 @@ function resolveTerminalReplacement(rowId, byIdMap) {
  * the exact same file hash or verbatim `quoted_sentence` as the superseded memory
  * (e.g., milestone rollups `#1072 -> #1073` where the code span remains authoritative).
  */
+function resolveSafeRepoOrHeadFile(rawCandidate, gitCtx, headOpts = null) {
+    if (!rawCandidate || typeof rawCandidate !== 'string') return null;
+    const unquoted = unquoteGitPath(rawCandidate);
+    if (!unquoted || unquoted === '/dev/null' || /[\x00-\x1f\x7f]/.test(unquoted)) return null;
+
+    const checkHead = (target, bases = null) => {
+        if (!headOpts?.runGit) return null;
+        const remainingMs = Number.isFinite(headOpts.deadline)
+            ? headOpts.deadline - Date.now()
+            : DEFAULT_STALE_BUDGET_MS;
+        const headSafe = resolveSafeHeadRepoFile(target, gitCtx, {
+            runGit: headOpts.runGit,
+            remainingMs,
+            bases
+        });
+        if (headSafe?.budgetExceeded || (Number.isFinite(headOpts.deadline) && Date.now() >= headOpts.deadline && !headSafe)) {
+            return { budgetExceeded: true };
+        }
+        if (headSafe?.gitError) {
+            return { gitError: true };
+        }
+        return headSafe;
+    };
+
+    if (path.isAbsolute(unquoted)) {
+        const safe = resolveSafeRepoFile(unquoted, gitCtx);
+        if (safe) return safe;
+        return checkHead(unquoted);
+    }
+
+    const norm = normalizeRepoRelativePath(unquoted);
+    if (!norm || isProseOrGeneratedFile(norm)) return null;
+
+    // Resolve worktree AND HEAD per base directory so a root worktree file never shadows a nested HEAD file
+    for (const base of getRepoBaseDirs(gitCtx)) {
+        const safe = resolveSafeRepoFile(norm, gitCtx, { bases: [base] });
+        if (safe) return safe;
+        const headSafe = checkHead(norm, [base]);
+        if (headSafe?.budgetExceeded || headSafe?.gitError || headSafe?.gitRelPath) {
+            return headSafe;
+        }
+    }
+    return null;
+}
+
 function resolveCanonicalGitRelPath(rawPath, gitCtx, headOpts = null) {
     if (!rawPath || typeof rawPath !== 'string') return null;
     const unquoted = unquoteGitPath(rawPath);
@@ -2022,13 +2116,14 @@ function resolveCanonicalGitRelPath(rawPath, gitCtx, headOpts = null) {
         if (path.isAbsolute(unquoted)) {
             return normalizeRepoOrAbsPath(unquoted, gitCtx);
         }
-        const safe = resolveSafeRepoFile(unquoted, gitCtx);
-        if (safe?.gitRelPath) {
-            return normalizeRepoRelativePath(safe.gitRelPath);
-        }
         const norm = normalizeRepoRelativePath(unquoted);
         if (!norm) return null;
-        for (const base of [gitCtx.projectRoot, gitCtx.gitRoot].filter(Boolean)) {
+        // Resolve worktree AND HEAD per base directory (projectRoot first, then gitRoot)
+        for (const base of getRepoBaseDirs(gitCtx)) {
+            const safe = resolveSafeRepoFile(norm, gitCtx, { bases: [base] });
+            if (safe?.gitRelPath) {
+                return normalizeRepoRelativePath(safe.gitRelPath);
+            }
             const candidateAbs = path.resolve(base, norm);
             try {
                 if (fs.existsSync(candidateAbs)) {
@@ -2039,27 +2134,28 @@ function resolveCanonicalGitRelPath(rawPath, gitCtx, headOpts = null) {
                     }
                 }
             } catch {
-                // ignore fs errors and continue fallback
+                // ignore fs errors and check HEAD / next base
             }
-        }
-        if (headOpts?.runGit) {
-            const remainingMs = Number.isFinite(headOpts.deadline)
-                ? headOpts.deadline - Date.now()
-                : DEFAULT_STALE_BUDGET_MS;
-            const headSafe = resolveSafeHeadRepoFile(unquoted, gitCtx, {
-                runGit: headOpts.runGit,
-                remainingMs
-            });
-            if (headSafe?.budgetExceeded || (Number.isFinite(headOpts.deadline) && Date.now() >= headOpts.deadline && !headSafe)) {
-                headOpts.budgetExceeded = true;
-                return null;
-            }
-            if (headSafe?.gitError) {
-                headOpts.gitError = true;
-                return null;
-            }
-            if (headSafe?.gitRelPath) {
-                return normalizeRepoRelativePath(headSafe.gitRelPath);
+            if (headOpts?.runGit) {
+                const remainingMs = Number.isFinite(headOpts.deadline)
+                    ? headOpts.deadline - Date.now()
+                    : DEFAULT_STALE_BUDGET_MS;
+                const headSafe = resolveSafeHeadRepoFile(norm, gitCtx, {
+                    runGit: headOpts.runGit,
+                    remainingMs,
+                    bases: [base]
+                });
+                if (headSafe?.budgetExceeded || (Number.isFinite(headOpts.deadline) && Date.now() >= headOpts.deadline && !headSafe)) {
+                    headOpts.budgetExceeded = true;
+                    return null;
+                }
+                if (headSafe?.gitError) {
+                    headOpts.gitError = true;
+                    return null;
+                }
+                if (headSafe?.gitRelPath) {
+                    return normalizeRepoRelativePath(headSafe.gitRelPath);
+                }
             }
         }
         return norm;
@@ -2208,21 +2304,16 @@ export function scanSupersededStaleCode({
         const candidateTargets = [];
 
         if (prov?.file) {
-            let safe = resolveSafeRepoFile(prov.file, gitCtx);
-            if (!safe) {
-                const headResolveRemaining = deadline - Date.now();
-                const headSafe = resolveSafeHeadRepoFile(prov.file, gitCtx, { runGit, remainingMs: headResolveRemaining });
-                if (headSafe?.budgetExceeded || (Date.now() >= deadline && !headSafe)) {
-                    budgetExceeded = true;
-                    break;
-                }
-                if (headSafe?.gitError) {
-                    scanErrorCount += 1;
-                    continue;
-                }
-                safe = headSafe;
+            const safe = resolveSafeRepoOrHeadFile(prov.file, gitCtx, { runGit, deadline });
+            if (safe?.budgetExceeded) {
+                budgetExceeded = true;
+                break;
             }
-            if (safe) {
+            if (safe?.gitError) {
+                scanErrorCount += 1;
+                continue;
+            }
+            if (safe?.gitRelPath) {
                 let scopedRanges = null;
                 if (prov.quoted_sentence && typeof prov.quoted_sentence === 'string') {
                     const remaining = deadline - Date.now();
@@ -2285,21 +2376,16 @@ export function scanSupersededStaleCode({
                 );
                 for (const rawLine of treeOut.split(/\r?\n/)) {
                     if (candidateTargets.length >= maxFilesPerDecision) break;
-                    let safe = resolveSafeRepoFile(rawLine, gitCtx);
-                    if (!safe) {
-                        const headResolveRemaining = deadline - Date.now();
-                        const headSafe = resolveSafeHeadRepoFile(rawLine, gitCtx, { runGit, remainingMs: headResolveRemaining });
-                        if (headSafe?.budgetExceeded || (Date.now() >= deadline && !headSafe)) {
-                            budgetExceeded = true;
-                            break;
-                        }
-                        if (headSafe?.gitError) {
-                            scanErrorCount += 1;
-                            continue;
-                        }
-                        safe = headSafe;
+                    const safe = resolveSafeRepoOrHeadFile(rawLine, gitCtx, { runGit, deadline });
+                    if (safe?.budgetExceeded) {
+                        budgetExceeded = true;
+                        break;
                     }
-                    if (safe) {
+                    if (safe?.gitError) {
+                        scanErrorCount += 1;
+                        continue;
+                    }
+                    if (safe?.gitRelPath) {
                         candidateTargets.push({
                             gitRelPath: safe.gitRelPath,
                             absPath: safe.absPath,

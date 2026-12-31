@@ -904,6 +904,65 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         ].join('\n');
         assert.deepEqual(detectHandRolledBoilerplate(unrelatedFlatDiff), []);
     });
+
+    await t.test('12. R05-L1 regressions: multiline TS assignment before `=` and parenthesized values in flat header arrays', () => {
+        // Astra #6 / Carbon #6: standalone `=` on next line after balanced TS type annotation
+        const multilineAssign = [
+            'const h: Record<string,string>',
+            '  = {"Content-Type":"text/event-stream","Cache-Control":"no-cache"};',
+            'res.writeHead(200, h);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(multilineAssign, 'src/stream.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        // Blank line before standalone `=`
+        const blankLineAssign = [
+            'const h: Record<string,string>',
+            '',
+            '  = {"Content-Type":"text/event-stream","Cache-Control":"no-cache"};',
+            'res.writeHead(200, h);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(blankLineAssign, 'src/stream.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        // Negative: `==` / `===` / `=>` on next line must NOT be treated as assignment
+        const eqCompareNextLine = [
+            'const h: Record<string,string>',
+            '  === x;',
+            'const y = {"Content-Type":"text/event-stream","Cache-Control":"no-cache"};'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(eqCompareNextLine, 'src/compare.ts'), []);
+
+        // Carbon #4 / Astra #7: parenthesized single values inside Node flat header array must NOT suppress detection
+        const parenFlatId = [
+            'res.writeHead(200, [',
+            '  "Content-Type", "text/event-stream",',
+            '  "Cache-Control", "no-cache",',
+            '  "X-Id", (id ?? "0")',
+            ']);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(parenFlatId, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+
+        const parenFlatTernary = [
+            'res.writeHead(200, [',
+            '  "Content-Type", "text/event-stream",',
+            '  "Cache-Control", (isProd ? "no-cache" : "no-store")',
+            ']);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(parenFlatTernary, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+
+        // Valid nested tuples/pairs still work cleanly
+        const nestedTuples = 'StreamingResponse(gen(), headers=[("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache")])';
+        assert.equal(detectHandRolledBoilerplate(nestedTuples, 'app/sse.py')[0]?.id, 'INV-LEGO-SSE');
+
+        // Trailing expression after parenthesized args must NOT trigger nested-pair mode
+        const parenWithTrailingExpr = [
+            'res.writeHead(200, [',
+            '  "Content-Type", "text/event-stream",',
+            '  "Cache-Control", "no-cache",',
+            '  "X-Tag", (a, b) + "-x"',
+            ']);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(parenWithTrailingExpr, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+    });
 });
 
 

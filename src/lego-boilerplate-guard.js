@@ -1027,28 +1027,32 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
         const bodyAbsOffset = baseOffset + trimmedStart + 1;
         const items = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean);
         const nonEmptyItems = items.filter((item) => item.masked.trim() || item.clean.trim());
-        const hasNestedPairs = nonEmptyItems.some((item) => {
+        const parseNestedHeaderPair = (item) => {
             const lead = item.masked.length - item.masked.trimStart().length;
-            const ch = item.masked[lead];
-            return ch === '[' || ch === '(';
-        });
-        if (hasNestedPairs) {
-            for (const item of nonEmptyItems) {
-                const lead = item.masked.length - item.masked.trimStart().length;
-                const pairOpen = item.masked[lead];
-                if (pairOpen !== '[' && pairOpen !== '(') continue;
-                const pairCloseCh = pairOpen === '[' ? ']' : ')';
-                const pairCloseRel = findMatchingDelim(item.masked, lead, pairOpen, pairCloseCh);
-                const pairEnd = item.masked[pairCloseRel] === pairCloseCh ? pairCloseRel : item.masked.length;
-                const pairArgs = splitTopLevelArgsWithOffsets(
-                    item.masked.slice(lead + 1, pairEnd),
-                    item.clean.slice(lead + 1, pairEnd)
-                );
-                if (pairArgs.length >= 2) {
-                    const absStart = bodyAbsOffset + item.offset + lead;
-                    const absEnd = Math.max(absStart, bodyAbsOffset + item.offset + pairEnd);
-                    recordHeaderPairEntry(out, pairArgs[0].clean, pairArgs[1].clean, absStart, absEnd);
-                }
+            const pairOpen = item.masked[lead];
+            if (pairOpen !== '[' && pairOpen !== '(') return null;
+            const pairCloseCh = pairOpen === '[' ? ']' : ')';
+            const pairCloseRel = findMatchingDelim(item.masked, lead, pairOpen, pairCloseCh);
+            if (item.masked[pairCloseRel] !== pairCloseCh) return null;
+            if (item.masked.slice(pairCloseRel + 1).trim().length > 0) return null;
+            const pairArgs = splitTopLevelArgsWithOffsets(
+                item.masked.slice(lead + 1, pairCloseRel),
+                item.clean.slice(lead + 1, pairCloseRel)
+            ).filter((arg) => arg.masked.trim() || arg.clean.trim());
+            if (pairArgs.length < 2) return null;
+            const absStart = bodyAbsOffset + item.offset + lead;
+            const absEnd = Math.max(absStart, bodyAbsOffset + item.offset + pairCloseRel);
+            return {
+                keyClean: pairArgs[0].clean,
+                valClean: pairArgs[1].clean,
+                absStart,
+                absEnd
+            };
+        };
+        const parsedNestedPairs = nonEmptyItems.map(parseNestedHeaderPair).filter(Boolean);
+        if (parsedNestedPairs.length > 0) {
+            for (const pair of parsedNestedPairs) {
+                recordHeaderPairEntry(out, pair.keyClean, pair.valClean, pair.absStart, pair.absEnd);
             }
         } else if (nonEmptyItems.length >= 2) {
             // Node `res.writeHead(status, [key1, val1, key2, val2, ...])` flat header array
@@ -1168,7 +1172,15 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                             peek += 1;
                         }
                         const nextNonWs = peek < srcLen ? maskedSurviving[peek] : '';
+                        let assignPeek = peek;
+                        while (assignPeek < srcLen && /\s/.test(maskedSurviving[assignPeek])) {
+                            assignPeek += 1;
+                        }
+                        const assignCh = assignPeek < srcLen ? maskedSurviving[assignPeek] : '';
+                        const assignNext = assignPeek + 1 < srcLen ? maskedSurviving[assignPeek + 1] : '';
+                        const continuesToAssign = assignCh === '=' && assignNext !== '=' && assignNext !== '>';
                         const continuesType =
+                            continuesToAssign ||
                             lastSig === ':' || lastSig === '|' || lastSig === '&' || lastSig === ',' || lastSig === '?' || lastSig === '<' ||
                             nextNonWs === '|' || nextNonWs === '&' || nextNonWs === '?' || nextNonWs === ':';
                         if (!continuesType) {
