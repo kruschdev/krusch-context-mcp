@@ -82,11 +82,28 @@ function pickAuthoritativeNugget(prev, curr) {
     return prev;
 }
 
-function clearNuggetTombstone(localDb, key, scopeProject) {
+function clearNuggetTombstone(localDb, key, scopeProject, expected = null) {
     if (!localDb) return;
     try {
+        const hasExpected = expected && (expected.deletedAt !== undefined || expected.opGen !== undefined);
         if (scopeProject) {
-            localDb.prepare(`DELETE FROM ide_agent_nugget_tombstones WHERE key = ? AND project = ?`).run(key, scopeProject);
+            if (hasExpected) {
+                localDb.prepare(`
+                    DELETE FROM ide_agent_nugget_tombstones
+                    WHERE key = ? AND project = ?
+                      AND COALESCE(deleted_at, '') = COALESCE(?, '')
+                      AND COALESCE(op_gen, 0) = ?
+                `).run(key, scopeProject, expected.deletedAt ?? null, expected.opGen ?? 0);
+            } else {
+                localDb.prepare(`DELETE FROM ide_agent_nugget_tombstones WHERE key = ? AND project = ?`).run(key, scopeProject);
+            }
+        } else if (hasExpected) {
+            localDb.prepare(`
+                DELETE FROM ide_agent_nugget_tombstones
+                WHERE key = ? AND project IS NULL
+                  AND COALESCE(deleted_at, '') = COALESCE(?, '')
+                  AND COALESCE(op_gen, 0) = ?
+            `).run(key, expected.deletedAt ?? null, expected.opGen ?? 0);
         } else {
             localDb.prepare(`DELETE FROM ide_agent_nugget_tombstones WHERE key = ? AND project IS NULL`).run(key);
         }
@@ -410,9 +427,13 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                         ? snapDb
                         : await ensureOpenProjectDb(localDb, cacheProject, { hydrate: false });
                     const pend = recordPendingGlobalNuggetAck(key, 'remember', opGen, opTs, remoteUpdatedAt, ackTargetDb);
-                    if (!pend?.saved) {
+                    if (ackRes?.ambiguous) {
+                        globalAckWarning = 'provisional_order_ambiguous';
+                    } else if (!pend?.saved) {
                         globalAckWarning = 'global_ledger_ack_failed';
                     }
+                } else if (ackRes?.superseded) {
+                    globalAckWarning = 'global_ledger_ack_superseded';
                 }
             }
             const targetPgSynced = globalAckWarning ? 0 : 1;
@@ -994,9 +1015,11 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
                     deletedPg = true;
                 }
                 let ackPersisted = true;
+                let ackAmbiguous = false;
                 if (targetProject === null) {
                     const ackRes = recordGlobalNuggetAckOpWithStatus(key, 'forget', opGen, opTs, null, activeDb);
                     ackPersisted = Boolean(ackRes?.persisted);
+                    ackAmbiguous = Boolean(ackRes?.ambiguous);
                     if (!ackPersisted) {
                         recordPendingGlobalNuggetAck(key, 'forget', opGen, opTs, null, activeDb);
                     }
@@ -1004,10 +1027,10 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
                 if (ackPersisted) {
                     const postDeleteDb = await ensureOpenProjectDb(activeDb, sqliteLookupProject, { hydrate: false });
                     if (postDeleteDb && isSqliteDbOpen(postDeleteDb)) {
-                        clearNuggetTombstone(postDeleteDb, key, targetProject);
+                        clearNuggetTombstone(postDeleteDb, key, targetProject, { deletedAt: opTs, opGen });
                     }
                 } else {
-                    pgError = pgError || 'global nugget ledger unavailable for durable forget acknowledgment';
+                    pgError = pgError || (ackAmbiguous ? 'provisional_order_ambiguous' : 'global nugget ledger unavailable for durable forget acknowledgment');
                 }
             } catch (err) {
                 pgError = err?.message || String(err);
