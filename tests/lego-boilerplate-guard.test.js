@@ -1565,6 +1565,68 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R16 FP failed: ${snippet}`);
         }
     });
+
+    await t.test('24. R17-L1 regressions: TS class() method signatures, object-literal extends methods/accessors, and composite array types', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        const mustFlag = [
+            // Astra P1-1: TS method signature named `class` inside conditional type preserves header alignment
+            'res.writeHead(200, ["X", readers["policy"]<Config, T extends { class(): string } ? A : B>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            // Carbon P1-1 & Astra P1-2: object-literal extends methods/accessors must not suppress INV-LEGO-SSE
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { extends() { return cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { extends() {}, x: cond ? 1 : 2 }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { extends() {}, opt?: 1 }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { get extends() { return cond ? 1 : 0 } }.extends>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { set extends(v) { this.v = v ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { async extends() { return cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { *extends() { yield cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { inner: { extends() { return cond ? 1 : 2 } } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a[0]<b, "Cache-Control", { extends() { return cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { class: 1, extends() { return cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { x: 1, extends(y) { return y ? "no-cache" : "public" } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Astra P1-3: indexed generic calls with composite array types preserve header alignment
+            'res.writeHead(200, ["X", readers["policy"]<Config, Config["rules"][]>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", readers["policy"]<Config, { id: string }[]>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", readers["policy"]<Config, [string, number][]>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);'
+        ];
+        for (const snippet of mustFlag) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R17 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R17 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R17 FN failed: ${snippet}`);
+        }
+
+        const jsControls = [
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { get extends() { return cond ? 1 : 0 } }.extends>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { extends() { return cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of jsControls) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE', `.js R17 control failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.mjs')[0]?.id, 'INV-LEGO-SSE', `.mjs R17 control failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.cjs')[0]?.id, 'INV-LEGO-SSE', `.cjs R17 control failed: ${snippet}`);
+        }
+
+        const mustPass = [
+            // Inverse control for Astra P1-1: Cache-Control exclusively inside generic args
+            'res.writeHead(200, ["X", readers["policy"]<Config, "Cache-Control", T extends { class(): string } ? A : B>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            // Inverse control for nested object conditional with class() method signature
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", { mode: T extends { class(): string } ? A : B }>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            // Inverse controls for Astra P1-3 composite array types
+            'res.writeHead(200, ["X", readers["policy"]<Config, "Cache-Control", Config["rules"][]>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", readers["policy"]<Config, "Cache-Control", { id: string }[]>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", readers["policy"]<Config, "Cache-Control", [string, number][]>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of mustPass) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R17 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R17 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R17 FP failed: ${snippet}`);
+        }
+    });
 });
 
 

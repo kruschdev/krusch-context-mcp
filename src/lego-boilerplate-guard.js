@@ -955,12 +955,44 @@ const TS_PRIMITIVE_TYPE_RE = /^(?:string|number|boolean|unknown|any|never|void|n
 const TS_DEFINITE_TYPE_PREFIX_RE = /^(?:keyof|readonly|infer|unique|abstract|import)\b/;
 const TS_UTILITY_GENERIC_RE = /^(?:Record|Partial|Required|Readonly|Pick|Omit|Exclude|Extract|ReturnType|Parameters|Awaited|NonNullable|Promise|Array|Map|Set)\s*</;
 const TS_INDEXED_TYPE_RE = /^[A-Z][\w$]*\s*\[\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[A-Z](?:[0-9]+|[a-z][\w$]*)?|number|string|symbol|keyof\s+[A-Za-z_$][\w$.]*)\s*\]$/;
-const TS_ARRAY_TYPE_RE = /^(?:[A-Za-z_$][\w$.]*(?:<[^<>]*>)?|\([^()]+\))(?:\s*\[\s*\])+$/;
-const JS_CLASS_EXPR_RE = /(?<![.$\w])class(?![\w$])(?!\s*\??\s*:)/;
-const TS_EXTENDS_CLAUSE_RE = /(?<![.$\w])extends(?![\w$])(?!\s*\??\s*:)/;
+const JS_CLASS_EXPR_RE = /(?<![.$\w])class(?:\s*\{|\s+(?:extends\b|[A-Za-z_$][\w$]*\s*(?:<[^<>]*>\s*)?(?:\{|extends\b|implements\b)))/;
+const JS_RUNTIME_STMT_KW_RE = /(?<![.$\w])(?:return|yield|throw)(?![\w$])/;
+const TS_EXTENDS_EXCLUDED_PREV_KW_RE = /^(?:get|set|async|static|public|private|protected|readonly)$/;
+const TS_ARRAY_EXCLUDED_PREV_KW_RE = /^(?:return|yield|throw|typeof|void|delete|in|of|instanceof|new|await|case|else|do|export|default)$/;
 const TS_UNION_INTERSECT_TYPE_RE = /(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])\s*[|&](?![|&])|(?<![|&])[|&]\s*(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])|(?<![.$\w])[A-Z](?:[0-9]+|[a-z][\w$]*)?\s*[|&](?![|&])\s*[A-Z](?:[0-9]+|[a-z][\w$]*)?(?![\w$.])/;
 const QUOTED_LITERAL_RE = /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/;
 const PAREN_QUOTED_LITERAL_RE = /^\(\s*(?:"[^"]*"|'[^']*'|`[^`]*`)\s*\)$/;
+
+function hasTsConditionalType(maskedStr) {
+    if (JS_CLASS_EXPR_RE.test(maskedStr) || JS_RUNTIME_STMT_KW_RE.test(maskedStr)) {
+        return false;
+    }
+    const extRe = /(?<![.$\w])extends(?![\w$])/g;
+    let match;
+    while ((match = extRe.exec(maskedStr)) !== null) {
+        const before = maskedStr.slice(0, match.index).trimEnd();
+        if (!before) continue;
+        const prevCh = before[before.length - 1];
+        if (!/[\w$)\]>}"'`]/.test(prevCh)) continue;
+        const prevWordMatch = /([A-Za-z_$][\w$]*)$/.exec(before);
+        if (prevWordMatch && TS_EXTENDS_EXCLUDED_PREV_KW_RE.test(prevWordMatch[1])) continue;
+        const after = maskedStr.slice(match.index + match[0].length);
+        if (/^\s*(?:\??\s*:|\??\s*(?:<[^<>]*>\s*)?\(|[,;})])/.test(after)) continue;
+        if (/\?(?![:.,?)\]])/.test(after)) return true;
+    }
+    return false;
+}
+
+function isTsArrayType(maskedStr) {
+    const stripped = maskedStr.replace(/(?:\s*\[\s*\])+$/, '').trimEnd();
+    if (!stripped || stripped.length === maskedStr.length) return false;
+    if (JS_CLASS_EXPR_RE.test(stripped) || JS_RUNTIME_STMT_KW_RE.test(stripped)) return false;
+    const lastCh = stripped[stripped.length - 1];
+    if (!/[\w$)\]>}]/.test(lastCh)) return false;
+    const prevWordMatch = /([A-Za-z_$][\w$]*)$/.exec(stripped);
+    if (prevWordMatch && TS_ARRAY_EXCLUDED_PREV_KW_RE.test(prevWordMatch[1])) return false;
+    return true;
+}
 
 function isDefinitelyTsTypeArg(arg) {
     let m = arg.masked.trim();
@@ -972,7 +1004,8 @@ function isDefinitelyTsTypeArg(arg) {
         }
     }
     if (m.includes('?.') || m.includes('~') || m.includes('^')) return false;
-    const hasTsConditional = !JS_CLASS_EXPR_RE.test(m) && TS_EXTENDS_CLAUSE_RE.test(m) && m.includes('?');
+    if (isTsArrayType(m)) return true;
+    const hasTsConditional = hasTsConditionalType(m);
     if (m.startsWith('{')) return hasTsConditional;
     if (m.startsWith('[')) return false;
     return (
@@ -980,7 +1013,6 @@ function isDefinitelyTsTypeArg(arg) {
         TS_DEFINITE_TYPE_PREFIX_RE.test(m) ||
         TS_UTILITY_GENERIC_RE.test(m) ||
         TS_INDEXED_TYPE_RE.test(m) ||
-        TS_ARRAY_TYPE_RE.test(m) ||
         hasTsConditional ||
         m.includes('=>') ||
         TS_UNION_INTERSECT_TYPE_RE.test(m)
