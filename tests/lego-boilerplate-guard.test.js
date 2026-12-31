@@ -3458,6 +3458,76 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         assert.deepEqual(detectHandRolledBoilerplate(truncDiff('<Box disabled autoFocus>', 'src/a.jsx')), []);
         assert.deepEqual(detectHandRolledBoilerplate(truncDiff('<Box disabled autoFocus>', 'src/a.tsx')), []);
     });
+
+    await t.test('43. R36-L1 regressions: single-kind brace scope recovery over raw JSX parens/brackets, spread-prefixed JSX, and multiline generic calls in partial diffs', () => {
+        const makeDiff = (snippet, file = 'src/a.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        // 1. Astra R36 P1-1: brace scope recovery across raw JSX parens/brackets
+        const rawBraceCases = [
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{get<Box>() && <span>(</span>}</Box>, "text/event-stream");',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{get<Box>() && <span>[</span>}</Box>, "text/event-stream");',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{get<Box>() && <span>)</span>}</Box>, "text/event-stream");',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{get<Box>() && <span>]</span>}</Box>, "text/event-stream");',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{({ a: <span>(</span> }) && get<Box>()}</Box>, "text/event-stream");',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{({ b: 1 }) && get<Box>() && <span>(</span>}</Box>, "text/event-stream");',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=({ a: choose(<span>}</span>, "text/event-stream") }).a;'
+        ];
+        for (const snippet of rawBraceCases) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', `.tsx R36 brace-scope FN: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx'))[0]?.id, 'INV-LEGO-SSE', `diff R36 brace-scope FN: ${snippet}`);
+        }
+
+        // 2. Astra R36 P1-2: spread-prefixed JSX and !! JSX
+        const spreadJsxCases = [
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(...<span>)</span>.props.children, "text/event-stream");',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose([...<span>)</span>, "text/event-stream"]);',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(!!<span>)</span>, "text/event-stream");'
+        ];
+        for (const snippet of spreadJsxCases) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.jsx')[0]?.id, 'INV-LEGO-SSE', `.jsx R36 spread-jsx FN: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', `.tsx R36 spread-jsx FN: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.jsx'))[0]?.id, 'INV-LEGO-SSE', `diff.jsx R36 spread-jsx FN: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx'))[0]?.id, 'INV-LEGO-SSE', `diff.tsx R36 spread-jsx FN: ${snippet}`);
+        }
+
+        // 3. Astra R36 P1-3 & Carbon P2-2: multiline TS generic calls & a!!<Box>() in partial diffs
+        const makeStrayCloseDiff = (expr) => [
+            '--- a/src/a.tsx',
+            '+++ b/src/a.tsx',
+            '@@ -10,4 +10,5 @@',
+            '+headers["Cache-Control"]="no-cache";',
+            ` const a = ${expr} && res.setHeader("Content-Type", "text/event-stream");`,
+            ' })()}',
+            ' </Box>'
+        ].join('\n');
+        for (const expr of [
+            'get\n  <Box>()',
+            'get()\n  <Box>()',
+            'arr[0]\n  <Box>()',
+            'get!\n  <Box>()',
+            'a!!\n  <Box>()',
+            'a!!<Box>()',
+            'get\n  <Box>`x`',
+            'get\n  <Box>?.()',
+            'get\n  <Box<T>>()'
+        ]) {
+            assert.equal(detectHandRolledBoilerplate(makeStrayCloseDiff(expr))[0]?.id, 'INV-LEGO-SSE', `diff R36 multiline-gen FN: ${expr}`);
+        }
+        assert.deepEqual(
+            detectHandRolledBoilerplate('headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]="text/plain"\nconst a = "text/plain"\n<Box>{"text/event-stream"}</Box>;', 'src/a.tsx'),
+            []
+        );
+        assert.deepEqual(
+            detectHandRolledBoilerplate('function f() { headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]="text/plain"\nreturn\n<Box>{"text/event-stream"}</Box>; }', 'src/a.tsx'),
+            []
+        );
+    });
 });
 
 

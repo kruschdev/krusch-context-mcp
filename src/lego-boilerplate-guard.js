@@ -412,6 +412,7 @@ function isDefiniteJsxOpener(src, ltIdx) {
     const ch = src[pre];
     if ('=([{,:?;&|*~^%'.includes(ch)) return true;
     if (ch === '>' && pre > 0 && src[pre - 1] === '=') return true;
+    if (ch === '.' && pre >= 2 && src[pre - 1] === '.' && src[pre - 2] === '.') return true;
     if (ch === '+' || ch === '-') {
         return !(pre > 0 && src[pre - 1] === ch);
     }
@@ -429,6 +430,26 @@ function isDefiniteJsxOpener(src, ltIdx) {
     return false;
 }
 
+function isPostfixBangAt(src, bangIdx) {
+    let bp = bangIdx - 1;
+    while (bp >= 0 && (src[bp] === '!' || /[^\S\r\n\u2028\u2029]/.test(src[bp]))) bp -= 1;
+    if (bp < 0 || isLineTerminatorCh(src[bp])) return false;
+    const bch = src[bp];
+    if (bch === ')' || bch === ']' || bch === '"' || bch === "'" || bch === '`') return true;
+    if (isIdentContinueAt(src, bp)) {
+        let ws = bp;
+        while (ws > 0 && isIdentContinueAt(src, ws - 1)) ws -= 1;
+        let preW = ws - 1;
+        while (preW >= 0 && /\s/.test(src[preW])) preW -= 1;
+        const isSpreadDot = preW >= 2 && src[preW] === '.' && src[preW - 1] === '.' && src[preW - 2] === '.';
+        if (preW >= 0 && ((src[preW] === '.' && !isSpreadDot) || src[preW] === '#')) {
+            return true;
+        }
+        return !DEFINITE_JSX_PREFIX_KEYWORDS.has(src.slice(ws, bp + 1));
+    }
+    return false;
+}
+
 function canStartJsxInJsCode(src, ltIdx) {
     if (isDefiniteJsxOpener(src, ltIdx)) return true;
     let pre = ltIdx - 1;
@@ -441,16 +462,32 @@ function canStartJsxInJsCode(src, ltIdx) {
     const ch = src[pre];
     if (ch === '}' || ch === '>') return true;
     if (ch === '!') {
-        let bp = pre - 1;
-        while (bp >= 0 && /[^\S\r\n\u2028\u2029]/.test(src[bp])) bp -= 1;
-        if (bp < 0 || isLineTerminatorCh(src[bp])) return true;
-        const bch = src[bp];
-        if (bch === ')' || bch === ']' || bch === '"' || bch === "'" || bch === '`' || isIdentContinueAt(src, bp)) {
-            return false;
-        }
-        return true;
+        return !isPostfixBangAt(src, pre);
     }
     return false;
+}
+
+function isMultilineTsGenericCall(src, ltIdx, closeGtIdx) {
+    if (closeGtIdx <= ltIdx || isDefiniteJsxOpener(src, ltIdx)) return false;
+    let pre = ltIdx - 1;
+    while (pre >= 0 && /\s/.test(src[pre])) pre -= 1;
+    if (pre < 0) return false;
+    const pch = src[pre];
+    const hasCalleeBefore =
+        pch === ')' ||
+        pch === ']' ||
+        (pch === '!' && isPostfixBangAt(src, pre)) ||
+        isIdentContinueAt(src, pre);
+    if (!hasCalleeBefore) return false;
+    let afterGt = closeGtIdx + 1;
+    while (afterGt < src.length && /\s/.test(src[afterGt])) afterGt += 1;
+    const nch = afterGt < src.length ? src[afterGt] : '';
+    return (
+        nch === '(' ||
+        nch === '`' ||
+        (nch === '?' && src[afterGt + 1] === '.' && src[afterGt + 2] === '(') ||
+        (nch === '.' && isIdentStartAt(src, afterGt + 1))
+    );
 }
 
 function isEscapedAt(str, idx) {
@@ -4318,6 +4355,17 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 matchedCloseBraces.add(closeIdx);
             }
         }
+        const unmatchedBraceStack = [];
+        for (let bi = 0; bi < maskedSurviving.length; bi += 1) {
+            const bch = maskedSurviving[bi];
+            if (bch === '{' && !matchedOpenBraces.has(bi)) {
+                unmatchedBraceStack.push(bi);
+            } else if (bch === '}' && !matchedCloseBraces.has(bi) && unmatchedBraceStack.length > 0) {
+                const openBi = unmatchedBraceStack.pop();
+                matchedOpenBraces.add(openBi);
+                matchedCloseBraces.add(bi);
+            }
+        }
         let braceDepth = 0;
         let lastBraceScanPos = 0;
         const scopeOpenTags = [[]];
@@ -4343,9 +4391,10 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 lastBraceScanPos += 1;
             }
         };
-        const pushScopedOpener = (tName, idx, definite) => {
-            if (tName !== '' && scopeOpenCounts[braceDepth] === 0 && !canStartJsxInJsCode(maskedSurviving, idx)) {
-                return;
+        const pushScopedOpener = (tName, idx, definite, closeGtIdx = -1) => {
+            if (tName !== '' && scopeOpenCounts[braceDepth] === 0) {
+                if (!canStartJsxInJsCode(maskedSurviving, idx)) return;
+                if (allowTsGenerics && closeGtIdx > idx && isMultilineTsGenericCall(maskedSurviving, idx, closeGtIdx)) return;
             }
             let stack = openStacks.get(tName);
             if (!stack) {
@@ -4398,14 +4447,14 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 if (tagName === '' && tm.index > 0 && maskedSurviving[tm.index - 1] === '<') {
                     continue;
                 }
-                pushScopedOpener(tagName, tm.index, tagName === '' || isDefiniteJsxOpener(maskedSurviving, tm.index));
+                pushScopedOpener(tagName, tm.index, tagName === '' || isDefiniteJsxOpener(maskedSurviving, tm.index), afterName);
             } else if (maskedSurviving[afterName] === '<' && maskedSurviving[afterName + 1] !== '<') {
                 const closeTypeG = findJsxGenericArgsEnd(maskedSurviving, afterName, jsxGenericArgsCache);
                 if (closeTypeG > afterName) {
                     let afterTypeG = closeTypeG + 1;
                     while (afterTypeG < maskedSurviving.length && /\s/.test(maskedSurviving[afterTypeG])) afterTypeG += 1;
                     if (maskedSurviving[afterTypeG] === '>') {
-                        pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index));
+                        pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index), afterTypeG);
                         tagRe.lastIndex = afterTypeG + 1;
                     } else if (afterTypeG > closeTypeG + 1) {
                         let scan = afterTypeG;
@@ -4437,7 +4486,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 let firstAttr = afterName;
                 while (firstAttr < maskedSurviving.length && /\s/.test(maskedSurviving[firstAttr])) firstAttr += 1;
                 if (maskedSurviving[firstAttr] === '>') {
-                    pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index));
+                    pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index), firstAttr);
                     continue;
                 }
                 let scan = afterName;
