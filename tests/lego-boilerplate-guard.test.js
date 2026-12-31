@@ -3471,6 +3471,7 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         // 1. Astra R36 P1-1: brace scope recovery across raw JSX parens/brackets
         const rawBraceCases = [
             'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{get<Box>() && <span>(</span>}</Box>, "text/event-stream");',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{get<Box>() && <span>(</span>})</Box>, "text/event-stream");',
             'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{get<Box>() && <span>[</span>}</Box>, "text/event-stream");',
             'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{get<Box>() && <span>)</span>}</Box>, "text/event-stream");',
             'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(<Box>{get<Box>() && <span>]</span>}</Box>, "text/event-stream");',
@@ -3527,6 +3528,78 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             detectHandRolledBoilerplate('function f() { headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]="text/plain"\nreturn\n<Box>{"text/event-stream"}</Box>; }', 'src/a.tsx'),
             []
         );
+    });
+
+    await t.test('44. R37-L1 regressions: control-flow JSX bodies, multiline optional generic calls, and multiline TS instantiation expressions', () => {
+        const makeDiff = (snippet, file = 'src/a.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        // 1. Carbon R37 P1-1: valid multiline & single-line control-flow JSX bodies
+        const ctrlJsxBodies = [
+            'headers["Cache-Control"]="no-cache";\nif (cond)\n  <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nwhile (cond)\n  <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nfor (const x of xs)\n  <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nfor await (const x of xs)\n  <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nfor (let i = 0; i < 1; i++)\n  <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nwith (obj)\n  <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (fn())\n  <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (cond) <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (cond)\n  <Box>`note` res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (cond)\n  <Box>.note res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (cond)\n  <Box>?.() res.setHeader("Content-Type", "text/event-stream")</Box>'
+        ];
+        for (const snippet of ctrlJsxBodies) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R37 ctrl-jsx FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R37 ctrl-jsx FP: ${snippet}`);
+        }
+        const makeStrayCloseDiff = (body) => [
+            '--- a/src/a.tsx',
+            '+++ b/src/a.tsx',
+            '@@ -10,4 +10,5 @@',
+            '+headers["Cache-Control"]="no-cache";',
+            ...body.split('\n').map((l) => ` ${l}`),
+            ' })()}',
+            ' </Box>'
+        ].join('\n');
+        for (const expr of ['obj.if()\n  <Box>()', 'this.#if()\n  <Box>()']) {
+            assert.equal(detectHandRolledBoilerplate(makeStrayCloseDiff(`const a = ${expr} && res.setHeader("Content-Type", "text/event-stream");`))[0]?.id, 'INV-LEGO-SSE', `diff R37 member-callee FN: ${expr}`);
+        }
+
+        // 2. Carbon R37 P1-2 & Astra R37 P1-1: multiline optional generic calls
+        for (const expr of [
+            'foo?.\n  <Box>()',
+            'obj.get?.\n  <Box>()',
+            '(get())?.\n  <Box>()',
+            'a.b?.\n  <Box<T>>()',
+            'foo?.\n  <Box>`x`',
+            'foo?.\n  <Box>?.()',
+            'get\n  <Box>?. ()'
+        ]) {
+            assert.equal(detectHandRolledBoilerplate(makeStrayCloseDiff(`const a = ${expr} && res.setHeader("Content-Type", "text/event-stream");`))[0]?.id, 'INV-LEGO-SSE', `diff R37 opt-gen FN: ${expr}`);
+        }
+
+        // 3. Astra R37 P1-2: multiline TS instantiation expressions
+        for (const body of [
+            'const read = get\n  <Box>;\nread() && res.setHeader("Content-Type", "text/event-stream");',
+            'const read = get\n  <Box>\nread() && res.setHeader("Content-Type", "text/event-stream");',
+            'const list = [get\n  <Box>, 1];\nlist[0]() && res.setHeader("Content-Type", "text/event-stream");',
+            'const ok = get\n  <Box> as any;\nok() && res.setHeader("Content-Type", "text/event-stream");'
+        ]) {
+            assert.equal(detectHandRolledBoilerplate(makeStrayCloseDiff(body))[0]?.id, 'INV-LEGO-SSE', `diff R37 instantiation FN: ${body}`);
+        }
+
+        // 4. Numeric and boolean literal newline JSX controls
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nconst n = 123\n<Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nconst flag = true\n<Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R37 literal-jsx FP: ${snippet}`);
+        }
     });
 });
 

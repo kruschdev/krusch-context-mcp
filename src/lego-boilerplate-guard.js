@@ -227,7 +227,7 @@ function getUnclosedDelimInfo(src, delimInfo) {
     return delimInfo.unclosedInfo;
 }
 
-function maskRawJsxTextDelims(src, matchedBareJsxOpeners, matchedOpenByClose, jsxGenericArgsCache) {
+function maskRawJsxTextDelims(src, matchedBareJsxOpeners, matchedOpenByClose, jsxGenericArgsCache, openParenByClose = null) {
     if (!src || !matchedBareJsxOpeners || matchedBareJsxOpeners.size === 0) return src;
     const len = src.length;
     const frames = [];
@@ -358,7 +358,7 @@ function maskRawJsxTextDelims(src, matchedBareJsxOpeners, matchedOpenByClose, js
             }
         }
 
-        if (ch === '<' && matchedBareJsxOpeners.has(i) && (src[i + 1] === '>' || canStartJsxInJsCode(src, i))) {
+        if (ch === '<' && matchedBareJsxOpeners.has(i) && (src[i + 1] === '>' || canStartJsxInJsCode(src, i, openParenByClose))) {
             if (src[i + 1] === '>') {
                 frames.push({ kind: 'jsx', tagName: '', openLtIdx: i });
                 activeOpenExprDepth.set(i, exprDepth);
@@ -450,7 +450,40 @@ function isPostfixBangAt(src, bangIdx) {
     return false;
 }
 
-function canStartJsxInJsCode(src, ltIdx) {
+function isControlFlowCloseParen(src, closeParenIdx, openParenByClose) {
+    if (!openParenByClose || closeParenIdx < 0 || src[closeParenIdx] !== ')') return false;
+    const openIdx = openParenByClose.get(closeParenIdx);
+    if (openIdx === undefined) return false;
+    let end = openIdx - 1;
+    while (end >= 0 && /\s/.test(src[end])) end -= 1;
+    if (end < 0 || !isIdentContinueAt(src, end)) return false;
+    let start = end;
+    while (start > 0 && isIdentContinueAt(src, start - 1)) start -= 1;
+    let bp = start - 1;
+    while (bp >= 0 && /\s/.test(src[bp])) bp -= 1;
+    const isSpreadDot = bp >= 2 && src[bp] === '.' && src[bp - 1] === '.' && src[bp - 2] === '.';
+    if (bp >= 0 && ((src[bp] === '.' && !isSpreadDot) || src[bp] === '#')) {
+        return false;
+    }
+    const word = src.slice(start, end + 1);
+    if (word === 'if' || word === 'while' || word === 'for' || word === 'with') {
+        return true;
+    }
+    if (word === 'await' && bp >= 0 && isIdentContinueAt(src, bp)) {
+        let pStart = bp;
+        while (pStart > 0 && isIdentContinueAt(src, pStart - 1)) pStart -= 1;
+        let pBefore = pStart - 1;
+        while (pBefore >= 0 && /\s/.test(src[pBefore])) pBefore -= 1;
+        const pSpreadDot = pBefore >= 2 && src[pBefore] === '.' && src[pBefore - 1] === '.' && src[pBefore - 2] === '.';
+        if (pBefore >= 0 && ((src[pBefore] === '.' && !pSpreadDot) || src[pBefore] === '#')) {
+            return false;
+        }
+        return src.slice(pStart, bp + 1) === 'for';
+    }
+    return false;
+}
+
+function canStartJsxInJsCode(src, ltIdx, openParenByClose = null) {
     if (isDefiniteJsxOpener(src, ltIdx)) return true;
     let pre = ltIdx - 1;
     let sawLineBreak = false;
@@ -461,33 +494,68 @@ function canStartJsxInJsCode(src, ltIdx) {
     if (pre < 0 || sawLineBreak) return true;
     const ch = src[pre];
     if (ch === '}' || ch === '>') return true;
+    if (ch === ')' && openParenByClose && isControlFlowCloseParen(src, pre, openParenByClose)) return true;
     if (ch === '!') {
         return !isPostfixBangAt(src, pre);
     }
     return false;
 }
 
-function isMultilineTsGenericCall(src, ltIdx, closeGtIdx) {
+function isMultilineTsGenericCall(src, ltIdx, closeGtIdx, openParenByClose = null) {
     if (closeGtIdx <= ltIdx || isDefiniteJsxOpener(src, ltIdx)) return false;
     let pre = ltIdx - 1;
     while (pre >= 0 && /\s/.test(src[pre])) pre -= 1;
     if (pre < 0) return false;
     const pch = src[pre];
-    const hasCalleeBefore =
-        pch === ')' ||
-        pch === ']' ||
-        (pch === '!' && isPostfixBangAt(src, pre)) ||
-        isIdentContinueAt(src, pre);
+    let hasCalleeBefore = false;
+    if (pch === ')') {
+        hasCalleeBefore = !(openParenByClose && isControlFlowCloseParen(src, pre, openParenByClose));
+    } else if (pch === ']') {
+        hasCalleeBefore = true;
+    } else if (pch === '!') {
+        hasCalleeBefore = isPostfixBangAt(src, pre);
+    } else if (pch === '.' && pre > 0 && src[pre - 1] === '?' && !(pre >= 2 && src[pre - 2] === '?')) {
+        hasCalleeBefore = true;
+    } else if (isIdentContinueAt(src, pre)) {
+        let ws = pre;
+        while (ws > 0 && isIdentContinueAt(src, ws - 1)) ws -= 1;
+        if (isIdentStartAt(src, ws)) {
+            const word = src.slice(ws, pre + 1);
+            hasCalleeBefore = word !== 'true' && word !== 'false' && word !== 'null';
+        }
+    }
     if (!hasCalleeBefore) return false;
     let afterGt = closeGtIdx + 1;
-    while (afterGt < src.length && /\s/.test(src[afterGt])) afterGt += 1;
+    let sawLineBreakAfterGt = false;
+    while (afterGt < src.length && /\s/.test(src[afterGt])) {
+        if (isLineTerminatorCh(src[afterGt])) sawLineBreakAfterGt = true;
+        afterGt += 1;
+    }
     const nch = afterGt < src.length ? src[afterGt] : '';
-    return (
-        nch === '(' ||
-        nch === '`' ||
-        (nch === '?' && src[afterGt + 1] === '.' && src[afterGt + 2] === '(') ||
-        (nch === '.' && isIdentStartAt(src, afterGt + 1))
-    );
+    if (nch === '' || ';,)]}:(`'.includes(nch)) return true;
+    if (nch === '?') {
+        if (src[afterGt + 1] === '.') {
+            let afterOpt = afterGt + 2;
+            while (afterOpt < src.length && /\s/.test(src[afterOpt])) afterOpt += 1;
+            const optCh = afterOpt < src.length ? src[afterOpt] : '';
+            if (optCh === '(' || optCh === '[' || isIdentStartAt(src, afterOpt)) return true;
+        }
+        return true;
+    }
+    if (nch === '.' && isIdentStartAt(src, afterGt + 1)) return true;
+    if (
+        (nch === '&' && src[afterGt + 1] === '&') ||
+        (nch === '|' && src[afterGt + 1] === '|') ||
+        (nch === '=' && src[afterGt + 1] === '=') ||
+        (nch === '!' && src[afterGt + 1] === '=')
+    ) {
+        return true;
+    }
+    if (nch === 'a' && /^as(?![\p{ID_Continue}$])/u.test(src.slice(afterGt, afterGt + 4))) return true;
+    if (nch === 's' && /^satisfies(?![\p{ID_Continue}$])/u.test(src.slice(afterGt, afterGt + 11))) return true;
+    if (nch === 'i' && /^(?:in|instanceof)(?![\p{ID_Continue}$])/u.test(src.slice(afterGt, afterGt + 12))) return true;
+    if (sawLineBreakAfterGt && nch !== '<' && nch !== '{') return true;
+    return false;
 }
 
 function isEscapedAt(str, idx) {
@@ -4341,11 +4409,13 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
     let matchedJsxCloseTags = null;
     let matchedOpenByClose = null;
     let openPositionsByTag = null;
+    let openParenByClose = null;
     if (allowJsx && maskedSurviving.includes('</')) {
         openPositionsByTag = buildFlagsOnlyOpenTagIndex(maskedSurviving);
         matchedBareJsxOpeners = new Set();
         matchedJsxCloseTags = new Set();
         matchedOpenByClose = new Map();
+        openParenByClose = new Map();
         const openStacks = new Map();
         const matchedOpenBraces = new Set();
         const matchedCloseBraces = new Set();
@@ -4353,6 +4423,8 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
             if (maskedSurviving[openIdx] === '{') {
                 matchedOpenBraces.add(openIdx);
                 matchedCloseBraces.add(closeIdx);
+            } else if (maskedSurviving[openIdx] === '(') {
+                openParenByClose.set(closeIdx, openIdx);
             }
         }
         const unmatchedBraceStack = [];
@@ -4393,8 +4465,8 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
         };
         const pushScopedOpener = (tName, idx, definite, closeGtIdx = -1) => {
             if (tName !== '' && scopeOpenCounts[braceDepth] === 0) {
-                if (!canStartJsxInJsCode(maskedSurviving, idx)) return;
-                if (allowTsGenerics && closeGtIdx > idx && isMultilineTsGenericCall(maskedSurviving, idx, closeGtIdx)) return;
+                if (!canStartJsxInJsCode(maskedSurviving, idx, openParenByClose)) return;
+                if (allowTsGenerics && closeGtIdx > idx && isMultilineTsGenericCall(maskedSurviving, idx, closeGtIdx, openParenByClose)) return;
             }
             let stack = openStacks.get(tName);
             if (!stack) {
@@ -4515,7 +4587,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
         }
     }
     if (allowJsx && matchedBareJsxOpeners && matchedBareJsxOpeners.size > 0) {
-        const maskedForSse = maskRawJsxTextDelims(maskedSurviving, matchedBareJsxOpeners, matchedOpenByClose, jsxGenericArgsCache);
+        const maskedForSse = maskRawJsxTextDelims(maskedSurviving, matchedBareJsxOpeners, matchedOpenByClose, jsxGenericArgsCache, openParenByClose);
         if (maskedForSse !== maskedSurviving) {
             maskedSurviving = maskedForSse;
             delimInfo = buildBalancedDelimMap(maskedSurviving, allowJsx);
