@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.5] - 2026-12-31
+
+### Fixed & Hardened
+- **SQLite, PostgreSQL & Sync Authority**: Added UUID PostgreSQL `id` column and cursor support in pull/push sync, made durable ledger and migration markers strictly SQLite-authoritative with atomic CAS ledger and pending-ack transactions, fingerprinted legacy ledger imports by SHA-256 content hash for WAL safety, enforced microsecond monotonic global revisions and provisional baseline dominance, hardened clock-skew-safe guarded tombstone cleanup, and surfaced `scanIncomplete` stale-code status in `krusch_context_health`.
+- **Guards, JSX/TS Scanner & CLI Hardening**: Eliminated quadratic regex, import, and assignment scans across `lego-boilerplate-guard` and `git-alignment-guard`, added brace-scoped JSX masking, spaced fragment openers and closers, TypeScript generic call, function-type, `satisfies`, and `as` disambiguation, `O(log N)` delimiter tracking, and BOM/CR/non-LF normalization.
+- **Retrieval & Epistemic Grounding**: Repaired single-space temporal calendar year stripping, metric connector walkback bounds, primary-body clamp preservation, tail-eviction lineage, and single-item clamp grounding.
+- **Verification**: Verified `301/301` passing tests and `5/5` BEAM zero-leakage gates across `100K`, `500K`, `1M`, and `10M` splits.
+
 ## [2.0.4] - 2026-12-27
 
 ### Fixed & Hardened
