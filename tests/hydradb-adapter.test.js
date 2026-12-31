@@ -202,6 +202,60 @@ test('HydraDB bridge: independent replicas with local id=1 emit disjoint sync_uu
         assert.equal(idA, 'team_alpha-mem-11111111-aaaa-4aaa-8aaa-111111111111');
         assert.equal(idB, 'team_alpha-mem-22222222-bbbb-4bbb-8bbb-222222222222');
         assert.equal(idWildcard, 'team_alpha-mem-33333333-cccc-4ccc-8ccc-333333333333', 'Escaped LIKE must requeue teamXalpha-mem-old');
+
+        // Dual-Audit R02 Lens 2 #12 (Astra #16 & #17): legacy numeric alpha-mem-1 must requeue, and deferred lineage backfill clears hydra_synced
+        replicaA.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, sync_uuid, hydra_id, hydra_synced) VALUES (3, 'alpha', 'decision', 'legacy numeric id row', 'ACTIVE', '44444444-dddd-4ddd-8ddd-444444444444', 'alpha-mem-1', 1)`).run();
+        const pushedAlpha = [];
+        const alphaClient = {
+            isConfigured: () => true,
+            async ingestAppKnowledge(items) {
+                pushedAlpha.push(...items);
+                return { accepted: true };
+            }
+        };
+        await pushHydraProjectMemory('alpha', replicaA, alphaClient);
+        const migratedId = pushedAlpha.find((i) => i.content.text === 'legacy numeric id row')?.id;
+        assert.equal(migratedId, 'alpha-mem-44444444-dddd-4ddd-8ddd-444444444444', 'Legacy alpha-mem-1 must requeue and migrate to sync_uuid ID');
+
+        // Deferred lineage backfill sets hydra_synced = 0
+        const { pullProjectMemory } = await import('../src/sqlite-engine.js');
+        const linHydraDb = new DatabaseSync(':memory:');
+        try {
+            ensureCanonicalSqliteSchema(linHydraDb);
+            linHydraDb.prepare(`INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, sync_uuid, pg_supersedes_id, pg_synced, hydra_id, hydra_synced) VALUES (1, 'alpha', '20', 'decision', 'child waiting for parent', 'ACTIVE', '55555555-eeee-4eee-8eee-555555555555', '10', 1, 'alpha-mem-55555555-eeee-4eee-8eee-555555555555', 1)`).run();
+            const schemaRows = [
+                { column_name: 'id', data_type: 'integer', schema_name: 'public' },
+                { column_name: 'category', data_type: 'text', schema_name: 'public' },
+                { column_name: 'content', data_type: 'text', schema_name: 'public' },
+                { column_name: 'tags', data_type: 'text', schema_name: 'public' },
+                { column_name: 'embedding', data_type: 'USER-DEFINED', schema_name: 'public' },
+                { column_name: 'status', data_type: 'text', schema_name: 'public' },
+                { column_name: 'supersedes_id', data_type: 'integer', schema_name: 'public' },
+                { column_name: 'superseded_by', data_type: 'integer', schema_name: 'public' },
+                { column_name: 'sync_uuid', data_type: 'uuid', schema_name: 'public' },
+                { column_name: 'updated_at', data_type: 'timestamp with time zone', schema_name: 'public' }
+            ];
+            const parentPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql) => {
+                        if (sql.includes('information_schema.columns')) return { rows: schemaRows };
+                        if (sql.includes('pg_indexes')) return { rows: [] };
+                        if (sql.includes('FROM ide_agent_memory')) {
+                            return { rows: [{ id: '10', category: 'decision', content: 'arriving parent', tags: null, embedding: null, status: 'SUPERSEDED', supersedes_id: null, superseded_by: 20, sync_uuid: '66666666-ffff-4fff-8fff-666666666666', updated_at: '2026-01-01T10:00:00.000Z', updated_at_cursor: '2026-01-01T10:00:00.000Z' }] };
+                        }
+                        if (sql.includes('FROM ide_agent_nuggets')) return { rows: [] };
+                        return { rows: [] };
+                    }
+                })
+            };
+            await pullProjectMemory('alpha', linHydraDb, parentPool);
+            const afterChild = linHydraDb.prepare(`SELECT supersedes_id, hydra_synced FROM ide_agent_memory WHERE id = 1`).get();
+            assert.ok(afterChild.supersedes_id !== null, 'Deferred lineage backfill must resolve supersedes_id');
+            assert.equal(afterChild.hydra_synced, 0, 'Deferred lineage backfill must clear hydra_synced so Hydra relation updates');
+        } finally {
+            linHydraDb.close();
+        }
     } finally {
         if (prevAllow === undefined) delete process.env.HYDRADB_ALLOW_TEST_PUSH;
         else process.env.HYDRADB_ALLOW_TEST_PUSH = prevAllow;

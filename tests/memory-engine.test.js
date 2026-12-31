@@ -1172,6 +1172,16 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
         captured.some((line) => line.includes('"operation":"pushProjectMemory"') && line.includes('simulated push ok:false')),
         'triggerBackgroundMemoryPush must log resolved { ok: false } responses'
       );
+
+      // 7. Dual-Audit R02 Lens 2 #1 (Astra #1): jean-sre bridge must NOT leak another named project's [alpha] memory on shared SQLITE_PATH
+      process.env.SQLITE_PATH = sharedDb;
+      closeAllDatabases();
+      const sharedJeanDb = await getProjectDb('alpha');
+      sharedJeanDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, status) VALUES ('bravo', 'invariant', '[alpha] BRAVO ONLY SECRET', 'ACTIVE')`).run();
+      sharedJeanDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, status) VALUES ('jean-sre', 'invariant', '[alpha] REAL JEAN AUDIT', 'ACTIVE')`).run();
+      const alphaCompiled = await compileProjectState({ project: 'alpha' });
+      assert.equal(alphaCompiled.content[0].text.includes('BRAVO ONLY SECRET'), false, 'jean-sre bridge must not leak bravo memory into alpha');
+      assert.ok(alphaCompiled.content[0].text.includes('REAL JEAN AUDIT'), 'jean-sre bridge must still surface real jean-sre [alpha] audit');
     } finally {
       closeAllDatabases();
       if (prevSqlitePath === undefined) delete process.env.SQLITE_PATH;

@@ -1841,18 +1841,25 @@ export async function compileProjectState({ project, active_project, category, m
                     const jeanDb = await getProjectDb('jean-sre');
                     if (jeanDb) {
                         const prefixLiteral = `[${String(targetProject).toLowerCase()}]`;
+                        const jeanHasProject = jeanDb
+                            .prepare(`PRAGMA table_info(ide_agent_memory)`)
+                            .all()
+                            .some((c) => c.name === 'project');
+                        const jeanScopeSql = jeanHasProject
+                            ? ` AND (project = 'jean-sre' OR project IS NULL)`
+                            : '';
                         const jeanRows = normFilterCat
                             ? jeanDb.prepare(`
                                 SELECT id, category, content, status, provenance, created_at
                                 FROM ide_agent_memory
-                                WHERE status = 'ACTIVE' AND category = ? AND substr(LOWER(content), 1, length(?)) = ?
+                                WHERE status = 'ACTIVE' AND category = ? AND substr(LOWER(content), 1, length(?)) = ?${jeanScopeSql}
                                 ORDER BY created_at DESC, id DESC
                                 LIMIT 10
                             `).all(normFilterCat, prefixLiteral, prefixLiteral)
                             : jeanDb.prepare(`
                                 SELECT id, category, content, status, provenance, created_at
                                 FROM ide_agent_memory
-                                WHERE status = 'ACTIVE' AND substr(LOWER(content), 1, length(?)) = ?
+                                WHERE status = 'ACTIVE' AND substr(LOWER(content), 1, length(?)) = ?${jeanScopeSql}
                                 ORDER BY created_at DESC, id DESC
                                 LIMIT 10
                             `).all(prefixLiteral, prefixLiteral);

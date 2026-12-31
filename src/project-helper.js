@@ -18,8 +18,9 @@ export const MAX_PROJECT_NAME_LENGTH = 128;
 export function isValidExplicitProjectName(project) {
   if (project === undefined || project === null || project === '') return true;
   if (typeof project !== 'string') return false;
+  if (project.length > MAX_PROJECT_NAME_LENGTH) return false;
   const trimmed = project.trim();
-  if (!trimmed || trimmed.length > MAX_PROJECT_NAME_LENGTH) return false;
+  if (!trimmed || trimmed !== project || trimmed.length > MAX_PROJECT_NAME_LENGTH) return false;
   if (
     trimmed.includes('\0') ||
     trimmed.includes('/') ||
@@ -42,7 +43,7 @@ export function assertValidExplicitProject(project) {
   if (project !== undefined && project !== null && !isValidExplicitProjectName(project)) {
     throw new McpError(
       ErrorCode.InvalidParams,
-      `Invalid project identifier '${String(project)}'. Project names must be <= ${MAX_PROJECT_NAME_LENGTH} characters and must not be '.', '..', empty whitespace, or contain path separators or '%' wildcards.`
+      `Invalid project identifier '${String(project)}'. Project names must be <= ${MAX_PROJECT_NAME_LENGTH} characters, have no leading or trailing whitespace, and must not be '.', '..', empty whitespace, or contain path separators or '%' wildcards.`
     );
   }
 }

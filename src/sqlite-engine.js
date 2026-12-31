@@ -238,6 +238,16 @@ function _hydrationKey(cacheKey, projectName) {
     return `${cacheKey}::${String(projectName || 'default')}`;
 }
 
+function _clearHydrationStateForCacheKey(cacheKey) {
+    if (!cacheKey) return;
+    const prefix = `${cacheKey}::`;
+    for (const key of _projectHydrationState.keys()) {
+        if (key.startsWith(prefix)) {
+            _projectHydrationState.delete(key);
+        }
+    }
+}
+
 /**
  * Returns the current PostgreSQL hydration status for a project (useful for diagnostics).
  * @param {string} [projectName]
@@ -620,6 +630,7 @@ function _evictOldestOpenDbIfNeeded() {
         } catch {}
         dbCache.delete(key);
         dbMetaCache.delete(key);
+        _clearHydrationStateForCacheKey(key);
         resolvedCount -= 1;
     }
 }
@@ -788,6 +799,7 @@ export async function getProjectDb(projectName) {
             try { cached.close(); } catch {}
             dbCache.delete(cacheKey);
             dbMetaCache.delete(cacheKey);
+            _clearHydrationStateForCacheKey(cacheKey);
         } else {
             const resolved = await cached;
             if (resolved && !_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
@@ -808,6 +820,7 @@ export async function getProjectDb(projectName) {
                 if (dbCache.get(cacheKey) === wrappedPromise) {
                     dbCache.delete(cacheKey);
                     dbMetaCache.delete(cacheKey);
+                    _clearHydrationStateForCacheKey(cacheKey);
                 }
                 return null;
             }
@@ -818,6 +831,7 @@ export async function getProjectDb(projectName) {
             } else if (dbCache.get(cacheKey) === wrappedPromise) {
                 dbCache.delete(cacheKey);
                 dbMetaCache.delete(cacheKey);
+                _clearHydrationStateForCacheKey(cacheKey);
             }
             return db;
         } catch (e) {
@@ -1001,6 +1015,7 @@ export function ensureCanonicalSqliteSchema(db) {
         `ALTER TABLE ide_agent_memory ADD COLUMN pg_superseded_by TEXT;`,
         `ALTER TABLE ide_agent_nuggets ADD COLUMN project TEXT;`,
         `ALTER TABLE ide_agent_nuggets ADD COLUMN pg_synced BOOLEAN DEFAULT 0;`,
+        `ALTER TABLE ide_agent_sync_state ADD COLUMN has_more INTEGER DEFAULT 0;`,
         `ALTER TABLE auditor_feedback ADD COLUMN project TEXT;`
     ];
 
@@ -1438,9 +1453,9 @@ export function searchMemoryFts(
         sql += ` AND m.category = ?`;
         params.push(category);
     }
-    if (typeof project === 'string' && project.trim()) {
+    if (typeof project === 'string' && project.length > 0) {
         sql += ` AND (m.project = ? OR m.project IS NULL)`;
-        params.push(project.trim());
+        params.push(project);
     }
     sql += ` ORDER BY _fts_score DESC, m.id DESC LIMIT ?`;
     params.push(Math.max(1, Number(limit) || 300));
@@ -1614,9 +1629,55 @@ export function invalidatePgSchemaInfoCache(poolRef = pool, schemaName = null) {
     }
 }
 
+function isPgVectorDimError(err) {
+    const code = typeof err?.code === 'string' ? err.code : '';
+    const msg = typeof err?.message === 'string' ? err.message : '';
+    return (
+        (code === '22000' && /expected \d+ dimensions|different vector dimensions/i.test(msg)) ||
+        /expected \d+ dimensions, not \d+/i.test(msg)
+    );
+}
+
 function isPgSchemaRetryableError(err) {
     const code = typeof err?.code === 'string' ? err.code : '';
-    return code === '42P10' || code === '42703' || code === '42P01';
+    return code === '42P10' || code === '42703' || code === '42P01' || isPgVectorDimError(err);
+}
+
+async function refreshPgEmbedDim(client, schemaInfo, useSavepoint = false) {
+    const sp = 'sp_dim_probe';
+    try {
+        if (useSavepoint) {
+            await client.query(`SAVEPOINT ${sp}`);
+        }
+        const dimRes = await client.query(
+            `SELECT format_type(a.atttypid, a.atttypmod) AS vec_type
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = current_schema()
+               AND c.relname = 'ide_agent_memory'
+               AND a.attname = 'embedding'
+               AND a.attnum > 0
+               AND NOT a.attisdropped
+             LIMIT 1`
+        );
+        if (useSavepoint) {
+            await client.query(`RELEASE SAVEPOINT ${sp}`);
+        }
+        const vecType = String(dimRes?.rows?.[0]?.vec_type || '');
+        const dimMatch = vecType.match(/^vector\((\d+)\)$/i);
+        if (dimMatch) {
+            schemaInfo.embedDim = Number(dimMatch[1]);
+        } else if (vecType === 'vector') {
+            schemaInfo.embedDim = null;
+        }
+    } catch {
+        if (useSavepoint) {
+            try { await client.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
+            try { await client.query(`RELEASE SAVEPOINT ${sp}`); } catch {}
+        }
+    }
+    return schemaInfo.embedDim;
 }
 
 function isPermanentRowDataError(err) {
@@ -1901,12 +1962,13 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
         }
 
         const allMemRows = [];
-        const seenPullIds = new Set();
+        const pullRowIndexById = new Map();
+        const resumeFromHasMore = Boolean(savedCursor?.has_more) && (options.since === undefined || options.since === null);
         let cursorUpdatedAt = options.since !== undefined && options.since !== null
             ? _normalizePgCursorTs(options.since, '1970-01-01T00:00:00.000Z')
             : _normalizePgCursorTs(savedCursor?.cursor_updated_at, '1970-01-01T00:00:00.000Z');
         let cursorId = schema.idIsUuid
-            ? ((!schema.hasUpdatedAt)
+            ? ((!schema.hasUpdatedAt && !resumeFromHasMore)
                 ? PG_NIL_UUID
                 : ((options.since === undefined || options.since === null)
                     ? (normalizePgIdParam(savedCursor?.cursor_id, true) || PG_NIL_UUID)
@@ -1928,7 +1990,6 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
 
         if (schema.hasUpdatedAt) {
             const isEpochCursor = cursorUpdatedAt === '1970-01-01T00:00:00.000Z';
-            const resumeFromHasMore = Boolean(savedCursor?.has_more);
             const useOverlap = !isEpochCursor && !resumeFromHasMore && (options.since === undefined || options.since === null) && overlapMs > 0;
             let pageCursorTs = cursorUpdatedAt;
             let pageCursorId = cursorId;
@@ -1961,9 +2022,12 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                 }
                 for (const r of rows) {
                     const rid = String(r.id);
-                    if (!seenPullIds.has(rid)) {
-                        seenPullIds.add(rid);
+                    const existingIdx = pullRowIndexById.get(rid);
+                    if (existingIdx === undefined) {
+                        pullRowIndexById.set(rid, allMemRows.length);
                         allMemRows.push(r);
+                    } else {
+                        allMemRows[existingIdx] = r;
                     }
                 }
                 const last = rows[rows.length - 1];
@@ -2008,10 +2072,22 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                     hasMore = true;
                 }
             }
-            nextCursor = { updatedAt: maxSeenTs, id: maxSeenId };
+            // When stopping mid-overlap (hasMore = true) behind the high-water mark, persist the actual scan position
+            // so the next continuation pull resumes without skipping unseen rows in the overlap window.
+            const pageCursorKey = cursorTsSortKey(pageCursorTs);
+            const pageBehindMax =
+                pageCursorKey < maxSeenKey ||
+                (pageCursorKey === maxSeenKey && (
+                    schema.idIsUuid
+                        ? String(pageCursorId).toLowerCase() < String(maxSeenId).toLowerCase()
+                        : Number(pageCursorId) < Number(maxSeenId)
+                ));
+            nextCursor = (hasMore && pageBehindMax)
+                ? { updatedAt: pageCursorTs, id: pageCursorId }
+                : { updatedAt: maxSeenTs, id: maxSeenId };
         } else {
-            // For ID-only legacy UUID schemas, scan from PG_NIL_UUID each pull so newly inserted lower UUIDs are never skipped
-            if (schema.idIsUuid) {
+            // For ID-only legacy UUID schemas, reset to PG_NIL_UUID only when starting a fresh scan (not resuming has_more=1)
+            if (schema.idIsUuid && !resumeFromHasMore) {
                 cursorId = PG_NIL_UUID;
             }
             while (allMemRows.length < maxRows) {
@@ -2031,9 +2107,12 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                 }
                 for (const r of rows) {
                     const rid = String(r.id);
-                    if (!seenPullIds.has(rid)) {
-                        seenPullIds.add(rid);
+                    const existingIdx = pullRowIndexById.get(rid);
+                    if (existingIdx === undefined) {
+                        pullRowIndexById.set(rid, allMemRows.length);
                         allMemRows.push(r);
+                    } else {
+                        allMemRows[existingIdx] = r;
                     }
                 }
                 const lastId = normalizePgIdParam(rows[rows.length - 1].id, schema.idIsUuid);
@@ -2111,6 +2190,11 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
             SET pg_id = ?, project = COALESCE(project, ?)
             WHERE id = ? AND sync_uuid = ? AND (project = ? OR project IS NULL)
         `);
+        const clearPgIdStmt = db.prepare(`
+            UPDATE ide_agent_memory
+            SET pg_id = NULL
+            WHERE id = ? AND (project = ? OR project IS NULL)
+        `);
         const updateSyncedMem = db.prepare(`
             UPDATE ide_agent_memory
             SET category = ?,
@@ -2130,12 +2214,12 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                 remote_updated_at = COALESCE(?, remote_updated_at),
                 updated_at = COALESCE(?, CURRENT_TIMESTAMP),
                 hydra_synced = 0
-            WHERE pg_id = ? AND pg_synced = 1 AND (project = ? OR project IS NULL)
+            WHERE id = ? AND pg_synced = 1 AND (project = ? OR project IS NULL)
         `);
         const updateRemoteUpdatedAtOnly = db.prepare(`
             UPDATE ide_agent_memory
             SET remote_updated_at = ?
-            WHERE pg_id = ? AND pg_synced = 1 AND (project = ? OR project IS NULL)
+            WHERE id = ? AND pg_synced = 1 AND (project = ? OR project IS NULL)
         `);
         const updateInsertedLineage = db.prepare(`
             UPDATE ide_agent_memory
@@ -2145,26 +2229,82 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
         const backfillLineageStmt = db.prepare(`
             UPDATE ide_agent_memory
             SET supersedes_id = COALESCE(supersedes_id, ?),
-                superseded_by = COALESCE(superseded_by, ?)
+                superseded_by = COALESCE(superseded_by, ?),
+                hydra_synced = 0
             WHERE id = ? AND (project = ? OR project IS NULL)
+              AND (
+                (? IS NOT NULL AND supersedes_id IS NULL)
+                OR (? IS NOT NULL AND superseded_by IS NULL)
+              )
         `);
 
         withTransaction(db, () => {
             const pgToLocalId = new Map();
             const existingMapped = db.prepare(
-                `SELECT id, pg_id FROM ide_agent_memory WHERE pg_id IS NOT NULL AND (project = ? OR project IS NULL)`
+                `SELECT id, pg_id, sync_uuid FROM ide_agent_memory WHERE pg_id IS NOT NULL AND (project = ? OR project IS NULL)`
             ).all(projectName);
+            const localIdByPgId = new Map();
             for (const r of existingMapped) {
                 const pgKey = normalizePgIdParam(r.pg_id, schema.idIsUuid);
                 if (pgKey !== null) {
                     pgToLocalId.set(pgKey, Number(r.id));
                 }
+                localIdByPgId.set(String(r.pg_id), r);
             }
             const resolveLocalRef = (pgRef) => {
                 const pgKey = normalizePgIdParam(pgRef, schema.idIsUuid);
                 if (pgKey === null) return null;
                 return pgToLocalId.get(pgKey) ?? null;
             };
+
+            // Two-phase UUID-first pg_id reconciliation so swapped/reused PG IDs never trigger
+            // UNIQUE(COALESCE(project, ''), sync_uuid) collisions or silent row omissions.
+            const pendingRemaps = [];
+            const idsToClearPgId = new Set();
+            for (const row of allMemRows) {
+                if (row.id === null || row.id === undefined) continue;
+                const pgIdStr = String(row.id);
+                const remoteSyncUuid = row.sync_uuid ? String(row.sync_uuid) : null;
+                if (remoteSyncUuid) {
+                    const uuidMatch = findBySyncUuid.get(remoteSyncUuid, projectName);
+                    if (uuidMatch && String(uuidMatch.pg_id ?? '') !== pgIdStr) {
+                        pendingRemaps.push({
+                            localId: uuidMatch.id,
+                            oldPgId: uuidMatch.pg_id ?? null,
+                            newPgId: pgIdStr,
+                            syncUuid: remoteSyncUuid
+                        });
+                        if (uuidMatch.pg_id !== null && uuidMatch.pg_id !== undefined) {
+                            idsToClearPgId.add(Number(uuidMatch.id));
+                        }
+                    }
+                    const holder = localIdByPgId.get(pgIdStr);
+                    if (holder && (!uuidMatch || Number(holder.id) !== Number(uuidMatch.id))) {
+                        if (!holder.sync_uuid || String(holder.sync_uuid) !== remoteSyncUuid) {
+                            idsToClearPgId.add(Number(holder.id));
+                        }
+                    }
+                }
+            }
+            if (idsToClearPgId.size > 0) {
+                for (const lid of idsToClearPgId) {
+                    clearPgIdStmt.run(lid, projectName);
+                }
+                for (const [k, v] of pgToLocalId.entries()) {
+                    if (idsToClearPgId.has(Number(v))) {
+                        pgToLocalId.delete(k);
+                    }
+                }
+            }
+            for (const rm of pendingRemaps) {
+                const chg = reconcileChangedPgId.run(rm.newPgId, projectName, rm.localId, rm.syncUuid, projectName);
+                if (chg.changes > 0) {
+                    const newPgKey = normalizePgIdParam(rm.newPgId, schema.idIsUuid);
+                    if (newPgKey !== null) {
+                        pgToLocalId.set(newPgKey, Number(rm.localId));
+                    }
+                }
+            }
 
             const pendingActions = [];
 
@@ -2194,8 +2334,9 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                     ? String(row.superseded_by)
                     : null;
 
-                let existing = findByPgId.get(pgIdStr, projectName);
-                if (!existing && remoteSyncUuid) {
+                // Resolve stable sync_uuid identity BEFORE accepting numeric pg_id matches
+                let existing = null;
+                if (remoteSyncUuid) {
                     const uuidMatch = findBySyncUuid.get(remoteSyncUuid, projectName);
                     if (uuidMatch) {
                         if (uuidMatch.pg_id === null || uuidMatch.pg_id === undefined) {
@@ -2204,20 +2345,17 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                             if (pgKey !== null) {
                                 pgToLocalId.set(pgKey, Number(uuidMatch.id));
                             }
-                        } else if (String(uuidMatch.pg_id) !== pgIdStr) {
-                            const oldPgKey = normalizePgIdParam(uuidMatch.pg_id, schema.idIsUuid);
-                            const chg = reconcileChangedPgId.run(pgIdStr, projectName, uuidMatch.id, remoteSyncUuid, projectName);
-                            if (chg.changes > 0) {
-                                if (oldPgKey !== null && pgToLocalId.get(oldPgKey) === Number(uuidMatch.id)) {
-                                    pgToLocalId.delete(oldPgKey);
-                                }
-                                uuidMatch.pg_id = pgIdStr;
-                                if (pgKey !== null) {
-                                    pgToLocalId.set(pgKey, Number(uuidMatch.id));
-                                }
-                            }
                         }
                         existing = uuidMatch;
+                    }
+                }
+                if (!existing) {
+                    const pgMatch = findByPgId.get(pgIdStr, projectName);
+                    if (pgMatch) {
+                        const localUuid = pgMatch.sync_uuid ? String(pgMatch.sync_uuid) : null;
+                        if (!remoteSyncUuid || !localUuid || localUuid === remoteSyncUuid) {
+                            existing = pgMatch;
+                        }
                     }
                 }
 
@@ -2393,14 +2531,14 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                                 remoteSyncUuid,
                                 normRemoteUpdatedAt,
                                 normUpdatedAt,
-                                pgIdStr,
+                                existing.id,
                                 projectName
                             );
                             if (updInfo.changes > 0) {
                                 updatedCount += 1;
                             }
                         } else if (normRemoteUpdatedAt && normRemoteUpdatedAt !== (existing.remote_updated_at ?? null)) {
-                            updateRemoteUpdatedAtOnly.run(normRemoteUpdatedAt, pgIdStr, projectName);
+                            updateRemoteUpdatedAtOnly.run(normRemoteUpdatedAt, existing.id, projectName);
                         }
                     }
                 }
@@ -2420,7 +2558,7 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
                 const resolvedSup = u.supersedes_id == null ? resolveLocalRef(u.pg_supersedes_id) : null;
                 const resolvedSupBy = u.superseded_by == null ? resolveLocalRef(u.pg_superseded_by) : null;
                 if (resolvedSup !== null || resolvedSupBy !== null) {
-                    backfillLineageStmt.run(resolvedSup, resolvedSupBy, u.id, projectName);
+                    backfillLineageStmt.run(resolvedSup, resolvedSupBy, u.id, projectName, resolvedSup, resolvedSupBy);
                 }
             }
 
@@ -2584,12 +2722,13 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
         // Deferred SQLite updates — applied strictly AFTER PG COMMIT succeeds!
         const insertedUpdates = [];
         const dirtyUpdates = [];
-        const dimClearedMemIds = [];
+        const dimClearedEntries = [];
         const nuggetUpdates = [];
         const clearedTombstones = [];
         const conflicts = [];
         const skippedRows = [];
         let spSeq = 0;
+        let dimRefreshedForPush = false;
 
         // 1a. Push unsynced new episodic memories + any dirty rows whose legacy pg_id mismatches PG id type
         const unsyncedMems = db.prepare(`
@@ -2602,6 +2741,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
 
         const dirtyMems = db.prepare(`
             SELECT id, pg_id, category, content, tags, embedding, status, supersedes_id, superseded_by,
+                   pg_supersedes_id, pg_superseded_by,
                    invalidated_reason, provenance, valid_until, sync_uuid, sync_gen, remote_updated_at, created_at, updated_at
             FROM ide_agent_memory
             WHERE pg_id IS NOT NULL AND COALESCE(pg_synced, 0) = 0
@@ -2621,281 +2761,438 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
         }
 
         const rowsToInsert = [...unsyncedMems, ...mismatchedDirtyMems].sort((a, b) => Number(a.id) - Number(b.id));
-        const returningCols = schema.hasUpdatedAt ? 'id::text as id, updated_at::text AS updated_at_cursor' : 'id::text as id';
+        const returningCols = [
+            'id::text as id',
+            ...(schema.hasUpdatedAt ? ['updated_at::text AS updated_at_cursor'] : []),
+            ...(schema.hasStatus ? ['status'] : [])
+        ].join(', ');
 
-        for (const mem of rowsToInsert) {
-            let embedStr = mem.embedding;
-            if (embedStr && !embedStr.startsWith('[')) {
-                embedStr = `[${embedStr}]`;
-            }
-            let insertDimCleared = false;
-            if (embedStr && !isVectorDimCompatible(embedStr, schema.embedDim)) {
-                embedStr = null;
-                insertDimCleared = true;
-            }
+        // Build atomic savepoint groups for linked supersession pairs/chains so a conflict or permanent error
+        // in either half rolls back the entire group instead of committing half a supersession.
+        const pendingById = new Map();
+        for (const m of rowsToInsert) pendingById.set(Number(m.id), { kind: 'insert', mem: m });
+        for (const m of validDirtyMems) pendingById.set(Number(m.id), { kind: 'update', mem: m });
 
-            const parsedTags = parseTagsForPg(mem.tags, schema.tagsIsArray);
-            const pgSupersedesId = resolvePgRef(mem.supersedes_id);
-            const pgSupersededBy = resolvePgRef(mem.superseded_by);
-            let parsedProv = null;
-            if (mem.provenance) {
-                try { parsedProv = JSON.parse(mem.provenance); } catch { parsedProv = null; }
+        const ufParent = new Map();
+        for (const id of pendingById.keys()) ufParent.set(id, id);
+        const ufFind = (x) => {
+            let root = x;
+            while (ufParent.get(root) !== root) root = ufParent.get(root);
+            let cur = x;
+            while (ufParent.get(cur) !== root) {
+                const nxt = ufParent.get(cur);
+                ufParent.set(cur, root);
+                cur = nxt;
             }
-
-            const cols = ['project', 'category', 'content', 'tags', 'embedding'];
-            const vals = [projectName, mem.category, mem.content, parsedTags, embedStr];
-
-            if (schema.hasStatus) {
-                cols.push('status');
-                vals.push(mem.status || 'ACTIVE');
-            }
-            if (schema.hasSupersedesId) {
-                cols.push('supersedes_id');
-                vals.push(pgSupersedesId);
-            }
-            if (schema.hasSupersededBy) {
-                cols.push('superseded_by');
-                vals.push(pgSupersededBy);
-            }
-            if (schema.hasInvalidatedReason) {
-                cols.push('invalidated_reason');
-                vals.push(mem.invalidated_reason || null);
-            }
-            if (schema.hasProvenance) {
-                cols.push('provenance');
-                vals.push(parsedProv);
-            }
-            if (schema.hasValidUntil) {
-                cols.push('valid_until');
-                vals.push(mem.valid_until ? safeIsoTimestamp(mem.valid_until, null) : null);
-            }
-            if (schema.hasSyncUuid && mem.sync_uuid) {
-                cols.push('sync_uuid');
-                vals.push(String(mem.sync_uuid));
-            }
-            if (schema.hasCreatedAt && mem.created_at) {
-                const isoCreated = safeIsoTimestamp(mem.created_at, null);
-                if (isoCreated) {
-                    cols.push('created_at');
-                    vals.push(isoCreated);
-                }
-            }
-            const placeholders = vals.map((_, i) => `$${i + 1}`);
-            // Preserve historical created_at, but assign server-side CURRENT_TIMESTAMP on updated_at so delayed inserts are never behind cursor
-            if (schema.hasUpdatedAt) {
-                cols.push('updated_at');
-                placeholders.push('CURRENT_TIMESTAMP');
-            }
-
-            const conflictSets = [
-                'category = EXCLUDED.category',
-                'content = EXCLUDED.content',
-                'tags = EXCLUDED.tags',
-                'embedding = EXCLUDED.embedding'
-            ];
-            if (schema.hasStatus) conflictSets.push('status = EXCLUDED.status');
-            if (schema.hasSupersedesId) conflictSets.push('supersedes_id = EXCLUDED.supersedes_id');
-            if (schema.hasSupersededBy) conflictSets.push('superseded_by = EXCLUDED.superseded_by');
-            if (schema.hasInvalidatedReason) conflictSets.push('invalidated_reason = EXCLUDED.invalidated_reason');
-            if (schema.hasProvenance) conflictSets.push('provenance = EXCLUDED.provenance');
-            if (schema.hasValidUntil) conflictSets.push('valid_until = EXCLUDED.valid_until');
-            if (schema.hasUpdatedAt) conflictSets.push('updated_at = CURRENT_TIMESTAMP');
-
-            const conflictClause = (schema.hasSyncUuid && schema.hasSyncUuidUniqueIndex && mem.sync_uuid)
-                ? ` ON CONFLICT (COALESCE(project, ''), sync_uuid) WHERE sync_uuid IS NOT NULL DO UPDATE SET ${conflictSets.join(', ')}`
-                : '';
-
-            const sp = `sp_push_row_${++spSeq}`;
-            let res;
-            try {
-                await client.query(`SAVEPOINT ${sp}`);
-                res = await client.query(
-                    `INSERT INTO ide_agent_memory (${cols.join(', ')}) VALUES (${placeholders.join(', ')})${conflictClause} RETURNING ${returningCols}`,
-                    vals
-                );
-                await client.query(`RELEASE SAVEPOINT ${sp}`);
-            } catch (rowErr) {
-                if (isPermanentRowDataError(rowErr)) {
-                    try { await client.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
-                    try { await client.query(`RELEASE SAVEPOINT ${sp}`); } catch {}
-                    skippedRows.push({ table: 'ide_agent_memory', id: mem.id, code: rowErr.code, error: rowErr.message });
-                    console.warn(`[sqlite-engine] Isolated permanently invalid memory row #${mem.id} (${rowErr.code}): ${rowErr.message}`);
-                    continue;
-                }
-                throw rowErr;
-            }
-            if (!res?.rows || res.rows.length === 0) {
-                throw new Error(`INSERT ide_agent_memory returned no id for local row #${mem.id}`);
-            }
-            if (insertDimCleared) {
-                dimClearedMemIds.push(mem.id);
-            }
-
-            const newPgId = String(res.rows[0].id);
-            const remoteUpdatedAt = schema.hasUpdatedAt && res.rows[0].updated_at_cursor
-                ? _normalizePgCursorTs(res.rows[0].updated_at_cursor, null)
-                : null;
-            const newPgIdParam = normalizePgIdParam(newPgId, schema.idIsUuid);
-            if (newPgIdParam !== null) {
-                localToPgId.set(Number(mem.id), newPgIdParam);
-            }
-            const needsDeferredLineage = Boolean(
-                (schema.hasSupersedesId && mem.supersedes_id && !pgSupersedesId) ||
-                (schema.hasSupersededBy && mem.superseded_by && !pgSupersededBy)
-            );
-            insertedUpdates.push({
-                id: mem.id,
-                pgId: newPgId,
-                remoteUpdatedAt,
-                syncGen: Number(mem.sync_gen || 0),
-                targetSynced: needsDeferredLineage ? 0 : 1,
-                needsDeferredLineage,
-                localSupersedesId: mem.supersedes_id ?? null,
-                localSupersededBy: mem.superseded_by ?? null,
-                sentSupersedesId: pgSupersedesId,
-                sentSupersededBy: pgSupersededBy
-            });
+            return root;
+        };
+        const ufUnion = (a, b) => {
+            const ra = ufFind(a);
+            const rb = ufFind(b);
+            if (ra !== rb) ufParent.set(ra, rb);
+        };
+        for (const [id, entry] of pendingById.entries()) {
+            const supId = entry.mem.supersedes_id !== null && entry.mem.supersedes_id !== undefined ? Number(entry.mem.supersedes_id) : null;
+            const supById = entry.mem.superseded_by !== null && entry.mem.superseded_by !== undefined ? Number(entry.mem.superseded_by) : null;
+            if (supId !== null && pendingById.has(supId)) ufUnion(id, supId);
+            if (supById !== null && pendingById.has(supById)) ufUnion(id, supById);
         }
-
-        // 1a-ii. Second PG lineage pass for mutually-referencing newly inserted rows before COMMIT
-        for (const u of insertedUpdates) {
-            if (!u.needsDeferredLineage) continue;
-            const finalSup = schema.hasSupersedesId ? resolvePgRef(u.localSupersedesId) : null;
-            const finalSupBy = schema.hasSupersededBy ? resolvePgRef(u.localSupersededBy) : null;
-            const needSup = Boolean(schema.hasSupersedesId && u.localSupersedesId && !u.sentSupersedesId && finalSup);
-            const needSupBy = Boolean(schema.hasSupersededBy && u.localSupersededBy && !u.sentSupersededBy && finalSupBy);
-            if (!needSup && !needSupBy) continue;
-
-            const linSets = [];
-            const linVals = [];
-            if (schema.hasSupersedesId) {
-                linVals.push(finalSup);
-                linSets.push(`supersedes_id = $${linVals.length}`);
-            }
-            if (schema.hasSupersededBy) {
-                linVals.push(finalSupBy);
-                linSets.push(`superseded_by = $${linVals.length}`);
-            }
-            const pgIdParam = normalizePgIdParam(u.pgId, schema.idIsUuid);
-            if (pgIdParam === null) continue;
-            linVals.push(pgIdParam);
-            const idIdx = linVals.length;
-            linVals.push(projectName);
-            const projIdx = linVals.length;
-            await client.query(
-                `UPDATE ide_agent_memory SET ${linSets.join(', ')} WHERE id = $${idIdx} AND project = $${projIdx}`,
-                linVals
-            );
-            const stillMissing = Boolean(
-                (schema.hasSupersedesId && u.localSupersedesId && !finalSup) ||
-                (schema.hasSupersededBy && u.localSupersededBy && !finalSupBy)
-            );
-            if (!stillMissing) {
-                u.targetSynced = 1;
-            }
+        const groupsMap = new Map();
+        for (const [id, entry] of pendingById.entries()) {
+            const root = ufFind(id);
+            if (!groupsMap.has(root)) groupsMap.set(root, []);
+            groupsMap.get(root).push(entry);
         }
+        const pushGroups = [...groupsMap.values()].sort(
+            (a, b) => Math.min(...a.map((x) => Number(x.mem.id))) - Math.min(...b.map((x) => Number(x.mem.id)))
+        );
 
-        // 1b. Sync modified existing memories owned by projectName with OCC + terminal lifecycle protection
-        for (const mem of validDirtyMems) {
-            let embedStr = mem.embedding;
-            if (embedStr && !embedStr.startsWith('[')) {
-                embedStr = `[${embedStr}]`;
-            }
-            let dirtyDimCleared = false;
-            if (embedStr && !isVectorDimCompatible(embedStr, schema.embedDim)) {
-                embedStr = null;
-                dirtyDimCleared = true;
-            }
-            const parsedTags = parseTagsForPg(mem.tags, schema.tagsIsArray);
-            const pgSupersedesId = resolvePgRef(mem.supersedes_id);
-            const pgSupersededBy = resolvePgRef(mem.superseded_by);
-            let parsedProv = null;
-            if (mem.provenance) {
-                try { parsedProv = JSON.parse(mem.provenance); } catch { parsedProv = null; }
-            }
+        for (const groupEntries of pushGroups) {
+            const groupInserts = groupEntries.filter((e) => e.kind === 'insert').map((e) => e.mem).sort((a, b) => Number(a.id) - Number(b.id));
+            const groupUpdates = groupEntries.filter((e) => e.kind === 'update').map((e) => e.mem).sort((a, b) => Number(a.id) - Number(b.id));
 
-            const sets = ['category = $1', 'content = $2', 'tags = $3', 'embedding = $4'];
-            const vals = [mem.category, mem.content, parsedTags, embedStr];
-
-            let statusParamIdx = null;
-            if (schema.hasStatus) {
-                vals.push(mem.status || 'ACTIVE');
-                statusParamIdx = vals.length;
-                sets.push(`status = CASE WHEN status IN ('INVALIDATED', 'SUPERSEDED') AND $${statusParamIdx} = 'ACTIVE' THEN status ELSE $${statusParamIdx} END`);
-            }
-            if (schema.hasSupersedesId) {
-                vals.push(pgSupersedesId);
-                sets.push(`supersedes_id = $${vals.length}`);
-            }
-            if (schema.hasSupersededBy) {
-                vals.push(pgSupersededBy);
-                sets.push(`superseded_by = $${vals.length}`);
-            }
-            if (schema.hasInvalidatedReason) {
-                vals.push(mem.invalidated_reason || null);
-                const irIdx = vals.length;
-                if (statusParamIdx !== null) {
-                    sets.push(`invalidated_reason = CASE WHEN status IN ('INVALIDATED', 'SUPERSEDED') AND $${statusParamIdx} = 'ACTIVE' THEN invalidated_reason ELSE $${irIdx} END`);
-                } else {
-                    sets.push(`invalidated_reason = $${irIdx}`);
-                }
-            }
-            if (schema.hasProvenance) {
-                vals.push(parsedProv);
-                sets.push(`provenance = $${vals.length}`);
-            }
-            if (schema.hasValidUntil) {
-                vals.push(mem.valid_until ? safeIsoTimestamp(mem.valid_until, null) : null);
-                sets.push(`valid_until = $${vals.length}`);
-            }
-            if (schema.hasUpdatedAt) {
-                sets.push('updated_at = CURRENT_TIMESTAMP');
-            }
-
-            vals.push(mem.pgIdParam);
-            const idParam = vals.length;
-            vals.push(projectName);
-            const projParam = vals.length;
-            let whereClause = `id = $${idParam} AND project = $${projParam}`;
-            if (schema.hasUpdatedAt && mem.remote_updated_at) {
-                vals.push(mem.remote_updated_at);
-                whereClause += ` AND updated_at <= $${vals.length}::timestamptz`;
-            }
-
-            const sp = `sp_push_row_${++spSeq}`;
-            let updRes;
-            try {
-                await client.query(`SAVEPOINT ${sp}`);
-                updRes = await client.query(
-                    `UPDATE ide_agent_memory SET ${sets.join(', ')} WHERE ${whereClause} RETURNING ${returningCols}`,
-                    vals
-                );
-                await client.query(`RELEASE SAVEPOINT ${sp}`);
-            } catch (rowErr) {
-                if (isPermanentRowDataError(rowErr)) {
-                    try { await client.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
-                    try { await client.query(`RELEASE SAVEPOINT ${sp}`); } catch {}
-                    skippedRows.push({ table: 'ide_agent_memory', id: mem.id, code: rowErr.code, error: rowErr.message });
-                    console.warn(`[sqlite-engine] Isolated permanently invalid dirty memory row #${mem.id} (${rowErr.code}): ${rowErr.message}`);
-                    continue;
-                }
-                throw rowErr;
-            }
-            if (updRes && updRes.rowCount > 0) {
-                if (dirtyDimCleared) {
-                    dimClearedMemIds.push(mem.id);
-                }
-                const remoteUpdatedAt = schema.hasUpdatedAt && updRes.rows?.[0]?.updated_at_cursor
-                    ? _normalizePgCursorTs(updRes.rows[0].updated_at_cursor, null)
-                    : null;
-                dirtyUpdates.push({
-                    id: mem.id,
-                    remoteUpdatedAt,
-                    syncGen: Number(mem.sync_gen || 0)
+            // Refresh PG embedDim capability once before any destructive dimension-mismatch nulling
+            if (!dimRefreshedForPush && schema.embedDim) {
+                const anyMismatch = [...groupInserts, ...groupUpdates].some((m) => {
+                    if (!m.embedding) return false;
+                    const s = m.embedding.startsWith('[') ? m.embedding : `[${m.embedding}]`;
+                    return !isVectorDimCompatible(s, schema.embedDim);
                 });
+                if (anyMismatch) {
+                    await refreshPgEmbedDim(client, schema, true);
+                    dimRefreshedForPush = true;
+                }
+            }
+
+            const sp = `sp_push_row_${++spSeq}`;
+            const preInsertLen = insertedUpdates.length;
+            const preDirtyLen = dirtyUpdates.length;
+            const preDimClearedLen = dimClearedEntries.length;
+            const prevLocalToPg = new Map();
+            let groupFailed = false;
+            const groupConflicts = [];
+            const groupSkipped = [];
+            const groupInsertedUpdates = [];
+
+            await client.query(`SAVEPOINT ${sp}`);
+            try {
+                // Step A: Insert new rows in this group
+                for (const mem of groupInserts) {
+                    let embedStr = mem.embedding;
+                    if (embedStr && !embedStr.startsWith('[')) {
+                        embedStr = `[${embedStr}]`;
+                    }
+                    let insertDimCleared = false;
+                    if (embedStr && !isVectorDimCompatible(embedStr, schema.embedDim)) {
+                        embedStr = null;
+                        insertDimCleared = true;
+                    }
+
+                    const parsedTags = parseTagsForPg(mem.tags, schema.tagsIsArray);
+                    const pgSupersedesId = resolvePgRef(mem.supersedes_id);
+                    const pgSupersededBy = resolvePgRef(mem.superseded_by);
+                    let parsedProv = null;
+                    if (mem.provenance) {
+                        try { parsedProv = JSON.parse(mem.provenance); } catch { parsedProv = null; }
+                    }
+
+                    const cols = ['project', 'category', 'content', 'tags', 'embedding'];
+                    const vals = [projectName, mem.category, mem.content, parsedTags, embedStr];
+
+                    if (schema.hasStatus) {
+                        cols.push('status');
+                        vals.push(mem.status || 'ACTIVE');
+                    }
+                    if (schema.hasSupersedesId) {
+                        cols.push('supersedes_id');
+                        vals.push(pgSupersedesId);
+                    }
+                    if (schema.hasSupersededBy) {
+                        cols.push('superseded_by');
+                        vals.push(pgSupersededBy);
+                    }
+                    if (schema.hasInvalidatedReason) {
+                        cols.push('invalidated_reason');
+                        vals.push(mem.invalidated_reason || null);
+                    }
+                    if (schema.hasProvenance) {
+                        cols.push('provenance');
+                        vals.push(parsedProv);
+                    }
+                    if (schema.hasValidUntil) {
+                        cols.push('valid_until');
+                        vals.push(mem.valid_until ? safeIsoTimestamp(mem.valid_until, null) : null);
+                    }
+                    if (schema.hasSyncUuid && mem.sync_uuid) {
+                        cols.push('sync_uuid');
+                        vals.push(String(mem.sync_uuid));
+                    }
+                    if (schema.hasCreatedAt && mem.created_at) {
+                        const isoCreated = safeIsoTimestamp(mem.created_at, null);
+                        if (isoCreated) {
+                            cols.push('created_at');
+                            vals.push(isoCreated);
+                        }
+                    }
+                    const placeholders = vals.map((_, i) => `$${i + 1}`);
+                    // Preserve historical created_at, but assign server-side CURRENT_TIMESTAMP on updated_at so delayed inserts are never behind cursor
+                    if (schema.hasUpdatedAt) {
+                        cols.push('updated_at');
+                        placeholders.push('CURRENT_TIMESTAMP');
+                    }
+
+                    const conflictSets = [
+                        'category = EXCLUDED.category',
+                        'content = EXCLUDED.content',
+                        'tags = EXCLUDED.tags',
+                        'embedding = EXCLUDED.embedding'
+                    ];
+                    if (schema.hasStatus) {
+                        conflictSets.push(`status = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status = 'ACTIVE' THEN ide_agent_memory.status ELSE EXCLUDED.status END`);
+                    }
+                    if (schema.hasSupersedesId) {
+                        conflictSets.push(
+                            schema.hasStatus
+                                ? `supersedes_id = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status = 'ACTIVE' THEN ide_agent_memory.supersedes_id ELSE COALESCE(EXCLUDED.supersedes_id, ide_agent_memory.supersedes_id) END`
+                                : `supersedes_id = COALESCE(EXCLUDED.supersedes_id, ide_agent_memory.supersedes_id)`
+                        );
+                    }
+                    if (schema.hasSupersededBy) {
+                        conflictSets.push(
+                            schema.hasStatus
+                                ? `superseded_by = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status = 'ACTIVE' THEN ide_agent_memory.superseded_by ELSE COALESCE(EXCLUDED.superseded_by, ide_agent_memory.superseded_by) END`
+                                : `superseded_by = COALESCE(EXCLUDED.superseded_by, ide_agent_memory.superseded_by)`
+                        );
+                    }
+                    if (schema.hasInvalidatedReason) {
+                        conflictSets.push(
+                            schema.hasStatus
+                                ? `invalidated_reason = CASE WHEN ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status = 'ACTIVE' THEN ide_agent_memory.invalidated_reason ELSE EXCLUDED.invalidated_reason END`
+                                : `invalidated_reason = EXCLUDED.invalidated_reason`
+                        );
+                    }
+                    if (schema.hasProvenance) conflictSets.push('provenance = EXCLUDED.provenance');
+                    if (schema.hasValidUntil) conflictSets.push('valid_until = EXCLUDED.valid_until');
+                    if (schema.hasUpdatedAt) conflictSets.push('updated_at = CURRENT_TIMESTAMP');
+
+                    const conflictWhere = schema.hasStatus
+                        ? ` WHERE NOT (ide_agent_memory.status IN ('INVALIDATED', 'SUPERSEDED') AND EXCLUDED.status = 'ACTIVE')`
+                        : '';
+                    const conflictClause = (schema.hasSyncUuid && schema.hasSyncUuidUniqueIndex && mem.sync_uuid)
+                        ? ` ON CONFLICT (COALESCE(project, ''), sync_uuid) WHERE sync_uuid IS NOT NULL DO UPDATE SET ${conflictSets.join(', ')}${conflictWhere}`
+                        : '';
+
+                    let res;
+                    try {
+                        res = await client.query(
+                            `INSERT INTO ide_agent_memory (${cols.join(', ')}) VALUES (${placeholders.join(', ')})${conflictClause} RETURNING ${returningCols}`,
+                            vals
+                        );
+                    } catch (rowErr) {
+                        if (isPermanentRowDataError(rowErr)) {
+                            groupFailed = true;
+                            groupSkipped.push({ table: 'ide_agent_memory', id: mem.id, code: rowErr.code, error: rowErr.message });
+                            console.warn(`[sqlite-engine] Isolated permanently invalid memory row #${mem.id} (${rowErr.code}): ${rowErr.message}`);
+                            break;
+                        }
+                        throw rowErr;
+                    }
+                    if (!res?.rows || res.rows.length === 0) {
+                        if (conflictClause) {
+                            groupFailed = true;
+                            groupConflicts.push({ id: mem.id, syncUuid: mem.sync_uuid, reason: 'terminal_remote_conflict' });
+                            console.warn(`[sqlite-engine] PG INSERT conflict skipped terminal remote row for project '${projectName}' sync_uuid=${mem.sync_uuid}; keeping pg_synced=0.`);
+                            break;
+                        }
+                        throw new Error(`INSERT ide_agent_memory returned no id for local row #${mem.id}`);
+                    }
+                    const returnedStatus = res.rows[0].status ? String(res.rows[0].status).trim().toUpperCase() : null;
+                    const localStatus = String(mem.status || 'ACTIVE').trim().toUpperCase();
+                    if (returnedStatus && (returnedStatus === 'INVALIDATED' || returnedStatus === 'SUPERSEDED') && localStatus === 'ACTIVE') {
+                        groupFailed = true;
+                        groupConflicts.push({ id: mem.id, pgId: String(res.rows[0].id), reason: 'terminal_remote_conflict' });
+                        console.warn(`[sqlite-engine] PG INSERT preserved terminal remote row (${returnedStatus}) for local ACTIVE row #${mem.id}; keeping pg_synced=0.`);
+                        break;
+                    }
+                    if (insertDimCleared) {
+                        dimClearedEntries.push({ id: mem.id, syncGen: Number(mem.sync_gen || 0), origEmbedding: mem.embedding });
+                    }
+
+                    const newPgId = String(res.rows[0].id);
+                    const remoteUpdatedAt = schema.hasUpdatedAt && res.rows[0].updated_at_cursor
+                        ? _normalizePgCursorTs(res.rows[0].updated_at_cursor, null)
+                        : null;
+                    const newPgIdParam = normalizePgIdParam(newPgId, schema.idIsUuid);
+                    if (newPgIdParam !== null) {
+                        const localIdNum = Number(mem.id);
+                        if (!prevLocalToPg.has(localIdNum)) {
+                            prevLocalToPg.set(localIdNum, localToPgId.has(localIdNum) ? localToPgId.get(localIdNum) : undefined);
+                        }
+                        localToPgId.set(localIdNum, newPgIdParam);
+                    }
+                    const needsDeferredLineage = Boolean(
+                        (schema.hasSupersedesId && mem.supersedes_id && !pgSupersedesId) ||
+                        (schema.hasSupersededBy && mem.superseded_by && !pgSupersededBy)
+                    );
+                    const insEntry = {
+                        id: mem.id,
+                        pgId: newPgId,
+                        remoteUpdatedAt,
+                        syncGen: Number(mem.sync_gen || 0),
+                        targetSynced: needsDeferredLineage ? 0 : 1,
+                        needsDeferredLineage,
+                        localSupersedesId: mem.supersedes_id ?? null,
+                        localSupersededBy: mem.superseded_by ?? null,
+                        sentSupersedesId: pgSupersedesId,
+                        sentSupersededBy: pgSupersededBy
+                    };
+                    insertedUpdates.push(insEntry);
+                    groupInsertedUpdates.push(insEntry);
+                }
+
+                // Step B: Update dirty existing rows in this group with OCC + terminal lifecycle protection
+                if (!groupFailed) {
+                    for (const mem of groupUpdates) {
+                        let embedStr = mem.embedding;
+                        if (embedStr && !embedStr.startsWith('[')) {
+                            embedStr = `[${embedStr}]`;
+                        }
+                        let dirtyDimCleared = false;
+                        if (embedStr && !isVectorDimCompatible(embedStr, schema.embedDim)) {
+                            embedStr = null;
+                            dirtyDimCleared = true;
+                        }
+                        const parsedTags = parseTagsForPg(mem.tags, schema.tagsIsArray);
+                        const pgSupersedesId = resolvePgRef(mem.supersedes_id);
+                        const pgSupersededBy = resolvePgRef(mem.superseded_by);
+                        let parsedProv = null;
+                        if (mem.provenance) {
+                            try { parsedProv = JSON.parse(mem.provenance); } catch { parsedProv = null; }
+                        }
+
+                        const sets = ['category = $1', 'content = $2', 'tags = $3', 'embedding = $4'];
+                        const vals = [mem.category, mem.content, parsedTags, embedStr];
+
+                        let statusParamIdx = null;
+                        if (schema.hasStatus) {
+                            vals.push(mem.status || 'ACTIVE');
+                            statusParamIdx = vals.length;
+                            sets.push(`status = CASE WHEN status IN ('INVALIDATED', 'SUPERSEDED') AND $${statusParamIdx} = 'ACTIVE' THEN status ELSE $${statusParamIdx} END`);
+                        }
+                        if (schema.hasSupersedesId) {
+                            if (mem.supersedes_id === null || mem.supersedes_id === undefined) {
+                                if (mem.pg_supersedes_id === null || mem.pg_supersedes_id === undefined) {
+                                    vals.push(null);
+                                    sets.push(`supersedes_id = $${vals.length}`);
+                                }
+                                // Else: partially hydrated lineage — omit column so valid PG supersedes_id is preserved
+                            } else if (pgSupersedesId !== null) {
+                                vals.push(pgSupersedesId);
+                                sets.push(`supersedes_id = $${vals.length}`);
+                            }
+                        }
+                        if (schema.hasSupersededBy) {
+                            if (mem.superseded_by === null || mem.superseded_by === undefined) {
+                                if (mem.pg_superseded_by === null || mem.pg_superseded_by === undefined) {
+                                    vals.push(null);
+                                    sets.push(`superseded_by = $${vals.length}`);
+                                }
+                                // Else: partially hydrated lineage — omit column so valid PG superseded_by is preserved
+                            } else if (pgSupersededBy !== null) {
+                                vals.push(pgSupersededBy);
+                                sets.push(`superseded_by = $${vals.length}`);
+                            }
+                        }
+                        if (schema.hasInvalidatedReason) {
+                            vals.push(mem.invalidated_reason || null);
+                            const irIdx = vals.length;
+                            if (statusParamIdx !== null) {
+                                sets.push(`invalidated_reason = CASE WHEN status IN ('INVALIDATED', 'SUPERSEDED') AND $${statusParamIdx} = 'ACTIVE' THEN invalidated_reason ELSE $${irIdx} END`);
+                            } else {
+                                sets.push(`invalidated_reason = $${irIdx}`);
+                            }
+                        }
+                        if (schema.hasProvenance) {
+                            vals.push(parsedProv);
+                            sets.push(`provenance = $${vals.length}`);
+                        }
+                        if (schema.hasValidUntil) {
+                            vals.push(mem.valid_until ? safeIsoTimestamp(mem.valid_until, null) : null);
+                            sets.push(`valid_until = $${vals.length}`);
+                        }
+                        if (schema.hasUpdatedAt) {
+                            sets.push('updated_at = CURRENT_TIMESTAMP');
+                        }
+
+                        vals.push(mem.pgIdParam);
+                        const idParam = vals.length;
+                        vals.push(projectName);
+                        const projParam = vals.length;
+                        let whereClause = `id = $${idParam} AND project = $${projParam}`;
+                        if (schema.hasUpdatedAt && mem.remote_updated_at) {
+                            vals.push(mem.remote_updated_at);
+                            whereClause += ` AND updated_at <= $${vals.length}::timestamptz`;
+                        } else if (schema.hasUpdatedAt && schema.hasStatus) {
+                            // Unversioned dirty local rows without a remote watermark must never overwrite terminal remote state
+                            whereClause += ` AND status = 'ACTIVE'`;
+                        }
+
+                        let updRes;
+                        try {
+                            updRes = await client.query(
+                                `UPDATE ide_agent_memory SET ${sets.join(', ')} WHERE ${whereClause} RETURNING ${returningCols}`,
+                                vals
+                            );
+                        } catch (rowErr) {
+                            if (isPermanentRowDataError(rowErr)) {
+                                groupFailed = true;
+                                groupSkipped.push({ table: 'ide_agent_memory', id: mem.id, code: rowErr.code, error: rowErr.message });
+                                console.warn(`[sqlite-engine] Isolated permanently invalid dirty memory row #${mem.id} (${rowErr.code}): ${rowErr.message}`);
+                                break;
+                            }
+                            throw rowErr;
+                        }
+                        if (updRes && updRes.rowCount > 0) {
+                            if (dirtyDimCleared) {
+                                dimClearedEntries.push({ id: mem.id, syncGen: Number(mem.sync_gen || 0), origEmbedding: mem.embedding });
+                            }
+                            const remoteUpdatedAt = schema.hasUpdatedAt && updRes.rows?.[0]?.updated_at_cursor
+                                ? _normalizePgCursorTs(updRes.rows[0].updated_at_cursor, null)
+                                : null;
+                            dirtyUpdates.push({
+                                id: mem.id,
+                                remoteUpdatedAt,
+                                syncGen: Number(mem.sync_gen || 0)
+                            });
+                        } else {
+                            groupFailed = true;
+                            groupConflicts.push({ id: mem.id, pgId: mem.pg_id, reason: 'occ_or_missing_remote' });
+                            console.warn(`[sqlite-engine] PG UPDATE matched 0 rows for project '${projectName}' pg_id=${mem.pg_id}; keeping pg_synced=0.`);
+                            break;
+                        }
+                    }
+                }
+
+                // Step C: Intra-group deferred PG lineage pass for mutually-referencing newly inserted rows
+                if (!groupFailed) {
+                    for (const u of groupInsertedUpdates) {
+                        if (!u.needsDeferredLineage) continue;
+                        const finalSup = schema.hasSupersedesId ? resolvePgRef(u.localSupersedesId) : null;
+                        const finalSupBy = schema.hasSupersededBy ? resolvePgRef(u.localSupersededBy) : null;
+                        const needSup = Boolean(schema.hasSupersedesId && u.localSupersedesId && !u.sentSupersedesId && finalSup);
+                        const needSupBy = Boolean(schema.hasSupersededBy && u.localSupersededBy && !u.sentSupersededBy && finalSupBy);
+                        if (!needSup && !needSupBy) continue;
+
+                        const linSets = [];
+                        const linVals = [];
+                        if (needSup) {
+                            linVals.push(finalSup);
+                            linSets.push(`supersedes_id = $${linVals.length}`);
+                        }
+                        if (needSupBy) {
+                            linVals.push(finalSupBy);
+                            linSets.push(`superseded_by = $${linVals.length}`);
+                        }
+                        if (linSets.length === 0) continue;
+                        const pgIdParam = normalizePgIdParam(u.pgId, schema.idIsUuid);
+                        if (pgIdParam === null) continue;
+                        linVals.push(pgIdParam);
+                        const idIdx = linVals.length;
+                        linVals.push(projectName);
+                        const projIdx = linVals.length;
+                        await client.query(
+                            `UPDATE ide_agent_memory SET ${linSets.join(', ')} WHERE id = $${idIdx} AND project = $${projIdx}`,
+                            linVals
+                        );
+                        const stillMissing = Boolean(
+                            (schema.hasSupersedesId && u.localSupersedesId && !finalSup) ||
+                            (schema.hasSupersededBy && u.localSupersededBy && !finalSupBy)
+                        );
+                        if (!stillMissing) {
+                            u.targetSynced = 1;
+                        }
+                    }
+                }
+            } catch (grpErr) {
+                try { await client.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
+                try { await client.query(`RELEASE SAVEPOINT ${sp}`); } catch {}
+                throw grpErr;
+            }
+
+            if (groupFailed) {
+                try { await client.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
+                try { await client.query(`RELEASE SAVEPOINT ${sp}`); } catch {}
+                insertedUpdates.length = preInsertLen;
+                dirtyUpdates.length = preDirtyLen;
+                dimClearedEntries.length = preDimClearedLen;
+                for (const [k, v] of prevLocalToPg.entries()) {
+                    if (v === undefined) localToPgId.delete(k);
+                    else localToPgId.set(k, v);
+                }
+                conflicts.push(...groupConflicts);
+                skippedRows.push(...groupSkipped);
             } else {
-                conflicts.push({ id: mem.id, pgId: mem.pg_id, reason: 'occ_or_missing_remote' });
-                console.warn(`[sqlite-engine] PG UPDATE matched 0 rows for project '${projectName}' pg_id=${mem.pg_id}; keeping pg_synced=0.`);
+                await client.query(`RELEASE SAVEPOINT ${sp}`);
             }
         }
 
@@ -2950,7 +3247,13 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                 embedStr = `[${embedStr}]`;
             }
             if (embedStr && !isVectorDimCompatible(embedStr, schema.embedDim)) {
-                embedStr = null;
+                if (!dimRefreshedForPush) {
+                    await refreshPgEmbedDim(client, schema, true);
+                    dimRefreshedForPush = true;
+                }
+                if (!isVectorDimCompatible(embedStr, schema.embedDim)) {
+                    embedStr = null;
+                }
             }
 
             const nugSql = schema.hasNuggetsProjectKeyIndex
@@ -3004,7 +3307,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
             dirtyUpdates.length > 0 ||
             nuggetUpdates.length > 0 ||
             clearedTombstones.length > 0 ||
-            dimClearedMemIds.length > 0
+            dimClearedEntries.length > 0
         ) {
             const markInserted = db.prepare(`
                 UPDATE ide_agent_memory
@@ -3018,13 +3321,13 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                 UPDATE ide_agent_memory
                 SET project = COALESCE(project, ?),
                     remote_updated_at = COALESCE(?, remote_updated_at),
-                    pg_synced = 1
-                WHERE id = ? AND COALESCE(sync_gen, 0) = ?
+                    pg_synced = CASE WHEN COALESCE(sync_gen, 0) = ? THEN 1 ELSE 0 END
+                WHERE id = ?
             `);
             const clearDimMismatch = db.prepare(`
                 UPDATE ide_agent_memory
                 SET embedding = NULL, embedding_blob = NULL
-                WHERE id = ?
+                WHERE id = ? AND COALESCE(sync_gen, 0) = ? AND COALESCE(embedding, '') = COALESCE(?, '')
             `);
             const markNuggetProj = db.prepare(`
                 UPDATE ide_agent_nuggets
@@ -3050,10 +3353,10 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                     markInserted.run(u.pgId, projectName, u.remoteUpdatedAt, u.syncGen, u.targetSynced, u.id);
                 }
                 for (const u of dirtyUpdates) {
-                    markDirty.run(projectName, u.remoteUpdatedAt, u.id, u.syncGen);
+                    markDirty.run(projectName, u.remoteUpdatedAt, u.syncGen, u.id);
                 }
-                for (const memId of dimClearedMemIds) {
-                    clearDimMismatch.run(memId);
+                for (const d of dimClearedEntries) {
+                    clearDimMismatch.run(d.id, d.syncGen, d.origEmbedding);
                 }
                 for (const n of nuggetUpdates) {
                     if (n.origProject !== null) {
@@ -3189,23 +3492,27 @@ export async function pushHydraProjectMemory(projectName, db, hydraClient = getH
         return { pushedCount: 0, skipped: true };
     }
 
+    // Ensure durable sync_uuid values exist before validating/generating replica-safe Hydra doc IDs
+    try { ensureMemorySyncUuids(db); } catch {}
+
     const safeCollection = buildHydraCollectionName(projectName);
-    const colPrefixLike = `${escapeSqliteLike(safeCollection)}-mem-%`;
+    const colPrefix = `${safeCollection}-mem-`;
+    const colPrefixLike = `${escapeSqliteLike(colPrefix)}%`;
     const resolvedProj = String(projectName || 'default');
-    // Requeue rows previously synced under an older collection namespace for this project
+    // Requeue rows synced under an older collection namespace OR legacy numeric local-ID key
     try {
         db.prepare(`
             UPDATE ide_agent_memory
             SET hydra_synced = 0
             WHERE hydra_synced = 1
               AND hydra_id IS NOT NULL
-              AND hydra_id NOT LIKE ? ESCAPE '\\'
+              AND (
+                hydra_id NOT LIKE ? ESCAPE '\\'
+                OR (sync_uuid IS NOT NULL AND sync_uuid != '' AND hydra_id != (? || sync_uuid))
+              )
               AND (project = ? OR project IS NULL)
-        `).run(colPrefixLike, resolvedProj);
+        `).run(colPrefixLike, colPrefix, resolvedProj);
     } catch {}
-
-    // Ensure durable sync_uuid values exist before generating replica-safe Hydra doc IDs
-    try { ensureMemorySyncUuids(db); } catch {}
 
     const unsyncedRows = db.prepare(`
         SELECT id, category, content, tags, status, supersedes_id, superseded_by,
