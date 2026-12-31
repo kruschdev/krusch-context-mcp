@@ -3752,6 +3752,131 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R39 brace-scoped-paren FP: ${snippet}`);
         }
     });
+
+    await t.test('47. R40-L1 regressions: truncated outer JSX, statement-start var/let modifiers, O(N) regex char-class & import scans, spaced fragment close, and same-name TS generic function types', () => {
+        const makeDiff = (snippet, file = 'src/a.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        const makeStrayCloseDiff = (body, closeTag = '</Box>') => [
+            '--- a/src/a.tsx',
+            '+++ b/src/a.tsx',
+            '@@ -10,4 +10,5 @@',
+            '+headers["Cache-Control"]="no-cache";',
+            ...body.split('\n').map((l) => ` ${l}`),
+            ' })()}',
+            ` ${closeTag}`
+        ].join('\n');
+
+        // 1. Carbon R40 P1 + Astra R40 P1-2: statement-start var/let modifiers across newline
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nif (c) {} else var\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nouter: var\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nswitch (c) { case 1: let\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box> }',
+            'headers["Cache-Control"]="no-cache";\nswitch (c) { case 1: var\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box> }',
+            'headers["Cache-Control"]="no-cache";\nswitch (c) { default: let\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box> }',
+            'headers["Cache-Control"]="no-cache";\nswitch (c) { default: var\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box> }',
+            'headers["Cache-Control"]="no-cache";\ndeclare var\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\ndeclare let\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nexport declare var\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R40 stmt-start-decl FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R40 stmt-start-decl FP: ${snippet}`);
+        }
+
+        // 2. Astra R40 P1-1: truncated outer JSX hunk & unclosed <br> unwinding
+        const truncatedOuterDiff = [
+            '--- a/src/a.tsx',
+            '+++ b/src/a.tsx',
+            '@@ -10,3 +10,4 @@',
+            '+headers["Cache-Control"]="no-cache";',
+            ' const x=<div>Example',
+            ' <Box>',
+            ' res.setHeader("Content-Type","text/event-stream")</Box>'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(truncatedOuterDiff), [], 'diff R40 truncated outer JSX FP');
+        assert.equal(
+            detectHandRolledBoilerplate(makeStrayCloseDiff('const x = <div><br></div>;\nconst a = get\n  <Box>() && res.setHeader("Content-Type", "text/event-stream");'))[0]?.id,
+            'INV-LEGO-SSE',
+            'diff R40 unclosed <br> unwind FN'
+        );
+
+        // 3. Astra R40 P1-3: O(N) regex char-class scan
+        {
+            const input1 =
+                'headers["Cache-Control"]="no-cache";\nconst mime="text/event-stream";\nconst x=<div>' +
+                '[x<b></b>]'.repeat(4000) +
+                '</div>;';
+            const t0 = performance.now();
+            assert.deepEqual(detectHandRolledBoilerplate(input1, 'src/a.tsx'), [], 'R40 char-class repeat FP');
+            assert.ok(performance.now() - t0 < 500, 'R40 char-class repeat exceeded 500ms');
+
+            const input2 =
+                'headers["Cache-Control"]="no-cache";\nconst mime="text/event-stream";\nconst x=<div>' +
+                '[<b></b>'.repeat(2000) +
+                ']'.repeat(2000) +
+                '</div>;';
+            const t1 = performance.now();
+            assert.deepEqual(detectHandRolledBoilerplate(input2, 'src/a.tsx'), [], 'R40 nested char-class FP');
+            assert.ok(performance.now() - t1 < 500, 'R40 nested char-class exceeded 500ms');
+        }
+
+        // 4. Carbon R40 P2-1: O(N) hasExecutableModuleImport scan + multiline import controls
+        {
+            const input =
+                'headers["Cache-Control"]="no-cache";\n' +
+                'export let\nview\n<Box>1</Box>\n'.repeat(2000) +
+                'res.setHeader("Content-Type", "text/event-stream");';
+            const t0 = performance.now();
+            assert.equal(detectHandRolledBoilerplate(input, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', 'R40 export-let scan FN');
+            assert.ok(performance.now() - t0 < 500, 'R40 export-let scan exceeded 500ms');
+
+            assert.deepEqual(
+                detectHandRolledBoilerplate("import {\n  createSseStream\n} from '@krusch/toolkit/streaming';\nheaders[\"Cache-Control\"]=\"no-cache\";\nres.setHeader(\"Content-Type\", \"text/event-stream\");", 'src/a.tsx'),
+                [],
+                'R40 multiline import control FP'
+            );
+            assert.deepEqual(
+                detectHandRolledBoilerplate("const x = 1;export { x } from '@krusch/toolkit/streaming';\nheaders[\"Cache-Control\"]=\"no-cache\";\nres.setHeader(\"Content-Type\", \"text/event-stream\");", 'src/a.tsx'),
+                [],
+                'R40 semicolon export-from control FP'
+            );
+        }
+
+        // 5. Astra R40 P1-4: spaced fragment close tag `</ >`
+        const spacedFrag = 'headers["Cache-Control"]="no-cache";\nconst x=<></ >; res.setHeader("Content-Type","text/event-stream");';
+        assert.equal(detectHandRolledBoilerplate(spacedFrag, 'src/a.jsx')[0]?.id, 'INV-LEGO-SSE', '.jsx R40 spaced frag close FN');
+        assert.equal(detectHandRolledBoilerplate(spacedFrag, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', '.tsx R40 spaced frag close FN');
+        assert.equal(detectHandRolledBoilerplate(makeDiff(spacedFrag, 'src/a.tsx'))[0]?.id, 'INV-LEGO-SSE', 'diff R40 spaced frag close FN');
+        assert.deepEqual(
+            detectHandRolledBoilerplate('headers["Cache-Control"]="no-cache";\nif (isValidElement(<>1)</ >)) <Box>(note) res.setHeader("Content-Type","text/event-stream")</Box>', 'src/a.tsx'),
+            [],
+            '.tsx R40 spaced frag close paren FP'
+        );
+
+        // 6. Astra R40 P1-5: same-name TS generic function types + stray `</T>`
+        for (const body of [
+            'type Id = <T>(x:T) => T;\nres.setHeader("Content-Type","text/event-stream");',
+            'const id = <T extends object>(x: T): T => x;\nres.setHeader("Content-Type","text/event-stream");',
+            'type Id = <T = string>(x: T) => T;\nres.setHeader("Content-Type","text/event-stream");'
+        ]) {
+            assert.equal(
+                detectHandRolledBoilerplate(makeStrayCloseDiff(body, '</T>'))[0]?.id,
+                'INV-LEGO-SSE',
+                `diff R40 same-name ts-gen-fn FN: ${body}`
+            );
+        }
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\n<Box>(note) res.setHeader("Content-Type","text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\n<Box onClick={fn}>(note) => res.setHeader("Content-Type","text/event-stream")</Box>'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R40 ts-gen-fn JSX control FP: ${snippet}`);
+        }
+    });
 });
 
 
