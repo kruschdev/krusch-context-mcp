@@ -463,6 +463,16 @@ export function withTransaction(db, fn) {
     }
 }
 
+function _isDbInTransaction(db) {
+    if (!db) return false;
+    if ((_txDepthMap.get(db) || 0) > 0) return true;
+    try {
+        return Boolean(db.isTransaction);
+    } catch {
+        return false;
+    }
+}
+
 const parsedVectorCache = new Map();
 const MAX_PARSED_VECTOR_CACHE = 2048;
 
@@ -1724,6 +1734,9 @@ function _evaluateGlobalAckUpdate(existing, incoming) {
     const exUs = _ackMaxMicros(existing.opTs, existing.remoteUpdatedAt);
 
     if (!existing.provisional && incoming.provisional) {
+        if (incUs <= 0n) {
+            return { decision: 'ambiguous', nextRow: existing };
+        }
         if (incoming.gen > 0 && incoming.gen >= existing.gen) {
             return {
                 decision: 'apply',
@@ -1736,7 +1749,7 @@ function _evaluateGlobalAckUpdate(existing, incoming) {
                 }
             };
         }
-        if (incUs === 0n || exUs === 0n) {
+        if (exUs <= 0n) {
             return { decision: 'ambiguous', nextRow: existing };
         }
         if (incUs > exUs) {
@@ -1765,7 +1778,7 @@ function _evaluateGlobalAckUpdate(existing, incoming) {
         const existingBaseGen = existing.gen > 0 ? existing.gen : 0;
         const maxBaseGen = Math.max(existingBaseGen, incoming.gen > 0 ? incoming.gen : 0);
         const keptGen = maxBaseGen > 0 ? maxBaseGen : PROVISIONAL_GLOBAL_OP_GEN;
-        if (incUs === 0n || exUs === 0n) {
+        if (incUs <= 0n || exUs <= 0n) {
             return { decision: 'ambiguous', nextRow: existing };
         }
         if (incUs > exUs) {
@@ -1799,7 +1812,7 @@ function _evaluateGlobalAckUpdate(existing, incoming) {
     if (existing.gen > 0 && incoming.gen <= existing.gen) {
         return { decision: 'superseded', nextRow: existing };
     }
-    if (exUs === 0n || incUs === 0n) {
+    if (exUs <= 0n || incUs <= 0n) {
         return { decision: 'ambiguous', nextRow: existing };
     }
     if (incUs < exUs) {
@@ -1996,6 +2009,7 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
         } catch (err) {
             if (!isMissingTableErr(err)) throw err;
         }
+        const inOuterTx = _isDbInTransaction(targetDb);
         const appliedRows = [];
         withTransaction(targetDb, () => {
             if (metaRow && Number(metaRow.last_op_gen || 0) > 0) {
@@ -2027,7 +2041,7 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
                 if (res.decision === 'ambiguous' || !res.persisted) {
                     throw new Error(`Legacy global ledger merge conflict for key '${r.key}'`);
                 }
-                if (res.persisted && res.decision === 'apply' && res.row) {
+                if (res.persisted && res.row) {
                     appliedRows.push([r.key, res.row]);
                 }
             }
@@ -2043,14 +2057,16 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
                 }
             }
         });
-        for (const [k, row] of appliedRows) {
-            const next = _pickNewerAck(_globalNuggetAckOp.get(k) || null, row);
-            _globalNuggetAckOp.set(k, next);
-            if (next.gen > _globalNuggetOpSeq) {
-                _globalNuggetOpSeq = next.gen;
+        if (!inOuterTx) {
+            for (const [k, row] of appliedRows) {
+                const next = _pickNewerAck(_globalNuggetAckOp.get(k) || null, row);
+                _globalNuggetAckOp.set(k, next);
+                if (next.gen > _globalNuggetOpSeq) {
+                    _globalNuggetOpSeq = next.gen;
+                }
             }
+            _migratedLegacyLedgerPairs.add(pairKey);
         }
-        _migratedLegacyLedgerPairs.add(pairKey);
         return { ok: true, needed: true, imported: true };
     } catch {
         // Leave pairKey unrecorded so import retries once targetDb/legacyPath is readable & writable
@@ -2871,6 +2887,7 @@ export function recordGlobalNuggetAckOpWithStatus(key, op, opGen, opTs = null, r
         return { gen: nextRow.gen, persisted: true, ...(superseded ? { superseded: true } : {}) };
     }
 
+    const inOuterTx = _isDbInTransaction(ledgerInfo.db);
     let res;
     try {
         res = _applyGlobalAckAtomic(ledgerInfo.db, key, incoming);
@@ -2881,16 +2898,18 @@ export function recordGlobalNuggetAckOpWithStatus(key, op, opGen, opTs = null, r
         return { gen: res.row?.gen ?? fallbackGen, persisted: false, ambiguous: true };
     }
     if (res.decision === 'superseded') {
-        if (res.row) {
+        if (res.row && !inOuterTx) {
             _globalNuggetAckOp.set(key, res.row);
         }
         return { gen: res.row?.gen ?? fallbackGen, persisted: true, superseded: true };
     }
     if (res.persisted && res.decision === 'apply' && res.row) {
-        _globalNuggetLegacyReplay.delete(key);
-        _globalNuggetAckOp.set(key, res.row);
-        if (res.row.gen > _globalNuggetOpSeq) {
-            _globalNuggetOpSeq = res.row.gen;
+        if (!inOuterTx) {
+            _globalNuggetLegacyReplay.delete(key);
+            _globalNuggetAckOp.set(key, res.row);
+            if (res.row.gen > _globalNuggetOpSeq) {
+                _globalNuggetOpSeq = res.row.gen;
+            }
         }
         return { gen: res.row.gen, persisted: true, ...(res.superseded ? { superseded: true } : {}) };
     }

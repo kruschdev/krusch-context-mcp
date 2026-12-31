@@ -5271,6 +5271,128 @@ test('Dual-Audit R05 Lens 2 regressions: all 7 SQLite/nugget P1 invariants', asy
                         assert.strictEqual(f4Db.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = ? AND project IS NULL`).get(kF4Push), undefined);
                     }
                 }
+
+                // R14-L2 Regressions (Astra P1-1 & P1-2)
+                {
+                    const { recordGlobalNuggetAckOpWithStatus } = await import('../src/sqlite-engine.js');
+
+                    // 1. [Astra P1-1] Outer transaction rollback (nested withTransaction AND raw BEGIN/ROLLBACK) must not publish imported acks or mark migration done
+                    for (const mode of ['nested_tx', 'external_tx']) {
+                        const r14Root = path.join(tmpDir, `r14_p1_${mode}_projects`);
+                        fs.mkdirSync(path.join(r14Root, 'proj_r14_p1'), { recursive: true });
+                        const leg14Path = path.join(r14Root, '.krusch-global-nuggets.db');
+                        const leg14 = new DatabaseSync(leg14Path);
+                        leg14.exec(`
+                            CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_legacy (key TEXT PRIMARY KEY, remote_updated_at TEXT NOT NULL);
+                        `);
+                        leg14.prepare(`INSERT INTO ide_agent_global_nugget_meta VALUES (1, 30, 0)`).run();
+                        leg14.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r14_p1', 'forget', -1, '2037-01-01T00:00:05.000000Z', NULL, 1)`).run();
+                        leg14.close();
+
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        process.env.KRUSCH_PROJECTS_DIR = r14Root;
+                        process.env.SQLITE_PATH = path.join(tmpDir, `r14_p1_${mode}_shared.db`);
+                        closeAllDatabases();
+                        const db14 = await getProjectDb('proj_r14_p1', { hydrate: false });
+                        db14.exec(`CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);`);
+                        db14.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_ops VALUES ('g_r14_p1', 'remember', 10, '2037-01-01T00:00:01.000000Z', '2037-01-01T00:00:01.000000Z', 0)`).run();
+                        db14.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                            VALUES ('g_r14_p1', NULL, 'dirty-20', 'user', '[1,0,0,0]', '2037-01-01T00:00:02.000000Z', 0, 20)
+                        `).run();
+
+                        if (mode === 'nested_tx') {
+                            assert.throws(() => {
+                                withTransaction(db14, () => {
+                                    db14.prepare(`UPDATE ide_agent_global_nugget_ops SET op_gen = 30 WHERE key = 'g_r14_p1'`).run();
+                                    inspectGlobalNuggetLedger(db14);
+                                    throw new Error('rollback outer');
+                                });
+                            }, /rollback outer/);
+                        } else {
+                            db14.exec('BEGIN');
+                            db14.prepare(`UPDATE ide_agent_global_nugget_ops SET op_gen = 30 WHERE key = 'g_r14_p1'`).run();
+                            inspectGlobalNuggetLedger(db14);
+                            db14.exec('ROLLBACK');
+                        }
+
+                        // Verify SQLite stayed at gen 10, cache was NOT poisoned with forget30, and pushProjectMemory sends dirty gen 20
+                        const diskRow = db14.prepare(`SELECT op, op_gen, provisional FROM ide_agent_global_nugget_ops WHERE key = 'g_r14_p1'`).get();
+                        assert.strictEqual(Number(diskRow?.op_gen), 10, `${mode}: disk baseline must roll back to 10`);
+                        assert.strictEqual(diskRow?.op, 'remember');
+                        fs.unlinkSync(leg14Path);
+                        const ackAfter = getGlobalNuggetAckOp('g_r14_p1', db14);
+                        assert.strictEqual(ackAfter?.op, 'remember', `${mode}: cache must not retain rolled-back forget`);
+                        assert.strictEqual(ackAfter?.gen, 10, `${mode}: cache must not retain rolled-back gen 30`);
+                        const store14 = new Map();
+                        const push14 = await pushProjectMemory('proj_r14_p1', db14, makeStorePool(store14));
+                        assert.strictEqual(push14.pushedCount, 1, `${mode}: dirty gen 20 must be pushed`);
+                        assert.strictEqual(store14.get('g_r14_p1')?.value, 'dirty-20');
+                    }
+
+                    // 2. [Astra P1-2] Equal-baseline & higher-baseline provisional import with null or epoch-0 timestamp fails closed
+                    for (const [label, badTs] of [['null', null], ['epoch0', '1970-01-01T00:00:00.000Z']]) {
+                        const r14bRoot = path.join(tmpDir, `r14_p2_${label}_projects`);
+                        fs.mkdirSync(path.join(r14bRoot, 'proj_r14_p2'), { recursive: true });
+                        const leg14bPath = path.join(r14bRoot, '.krusch-global-nuggets.db');
+                        const leg14b = new DatabaseSync(leg14bPath);
+                        leg14b.exec(`
+                            CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_legacy (key TEXT PRIMARY KEY, remote_updated_at TEXT NOT NULL);
+                        `);
+                        leg14b.prepare(`INSERT INTO ide_agent_global_nugget_meta VALUES (1, 30, 0)`).run();
+                        leg14b.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r14_p2', 'remember', 30, ?, NULL, 1)`).run(badTs);
+                        leg14b.close();
+
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        process.env.KRUSCH_PROJECTS_DIR = r14bRoot;
+                        process.env.SQLITE_PATH = path.join(tmpDir, `r14_p2_${label}_shared.db`);
+                        closeAllDatabases();
+                        const db14b = await getProjectDb('proj_r14_p2', { hydrate: false });
+                        db14b.exec(`CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);`);
+                        db14b.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_ops VALUES ('g_r14_p2', 'forget', 30, '2037-02-01T00:00:01.000000Z', NULL, 0)`).run();
+                        assert.strictEqual(inspectGlobalNuggetLedger(db14b).legacyImportOk, false, `${label}: invalid provisional import must fail closed`);
+                        const kept = db14b.prepare(`SELECT op, op_gen, provisional FROM ide_agent_global_nugget_ops WHERE key = 'g_r14_p2'`).get();
+                        assert.strictEqual(kept?.op, 'forget');
+                        assert.strictEqual(Number(kept?.provisional), 0);
+                        fs.unlinkSync(leg14bPath);
+                        const r31 = recordGlobalNuggetAckOpWithStatus('g_r14_p2', 'remember', 31, '2037-02-01T00:00:02.000000Z', '2037-02-01T00:00:02.000000Z', db14b);
+                        const r32 = recordGlobalNuggetAckOpWithStatus('g_r14_p2', 'forget', 32, '2037-02-01T00:00:03.000000Z', null, db14b);
+                        assert.strictEqual(r31.persisted, true, `${label}: durable gen 31 must succeed`);
+                        assert.strictEqual(r32.persisted, true, `${label}: durable gen 32 must succeed`);
+                    }
+
+                    // Positive control: equal-baseline provisional import with valid timestamp still succeeds
+                    {
+                        const r14cRoot = path.join(tmpDir, 'r14_p2_valid_projects');
+                        fs.mkdirSync(path.join(r14cRoot, 'proj_r14_p2v'), { recursive: true });
+                        const leg14c = new DatabaseSync(path.join(r14cRoot, '.krusch-global-nuggets.db'));
+                        leg14c.exec(`
+                            CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_legacy (key TEXT PRIMARY KEY, remote_updated_at TEXT NOT NULL);
+                        `);
+                        leg14c.prepare(`INSERT INTO ide_agent_global_nugget_meta VALUES (1, 30, 0)`).run();
+                        leg14c.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r14_p2v', 'remember', 30, '2037-02-01T00:00:02.000000Z', '2037-02-01T00:00:02.000000Z', 1)`).run();
+                        leg14c.close();
+
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        process.env.KRUSCH_PROJECTS_DIR = r14cRoot;
+                        process.env.SQLITE_PATH = path.join(tmpDir, 'r14_p2_valid_shared.db');
+                        closeAllDatabases();
+                        const db14c = await getProjectDb('proj_r14_p2v', { hydrate: false });
+                        db14c.exec(`CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);`);
+                        db14c.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_ops VALUES ('g_r14_p2v', 'forget', 30, '2037-02-01T00:00:01.000000Z', NULL, 0)`).run();
+                        assert.strictEqual(inspectGlobalNuggetLedger(db14c).legacyImportOk, true);
+                        const okAck = getGlobalNuggetAckOp('g_r14_p2v', db14c);
+                        assert.strictEqual(okAck?.op, 'remember');
+                        assert.strictEqual(okAck?.provisional, true);
+                        assert.strictEqual(okAck?.gen, 30);
+                    }
+                }
             } finally {
                 setStorageMode(prevMode);
                 if (prevGlobalState === undefined) delete process.env.KRUSCH_GLOBAL_STATE_PATH;
