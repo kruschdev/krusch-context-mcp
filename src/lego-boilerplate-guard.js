@@ -59,16 +59,26 @@ function isIdentContinueAt(str, idx) {
 }
 
 function isDecimalLiteralDot(masked, floor, dotIdx) {
-    if (dotIdx < floor || masked[dotIdx] !== '.') return false;
+    if (dotIdx - 1 < floor || masked[dotIdx] !== '.') return false;
+    const beforeDot = masked[dotIdx - 1];
+    if (beforeDot < '0' || beforeDot > '9') return false;
     let k = dotIdx - 1;
-    let sawDigit = false;
     while (k >= floor && (masked[k] === '_' || (masked[k] >= '0' && masked[k] <= '9'))) {
-        if (masked[k] !== '_') sawDigit = true;
         k -= 1;
     }
-    if (!sawDigit) return false;
+    const first = masked[k + 1];
+    if (first < '0' || first > '9') return false;
     if (k < floor) return true;
     return masked[k] !== '.' && !isIdentContinueAt(masked, k);
+}
+
+function findPrevLineStart(str, floor, fromIdx) {
+    let k = Math.min(fromIdx, str.length - 1);
+    while (k >= floor) {
+        if (isLineTerminatorCh(str[k])) return k + 1;
+        k -= 1;
+    }
+    return floor;
 }
 
 function inferIsPythonSource(code = '', filePath = '') {
@@ -124,12 +134,14 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
     let lastCloseParenWasControl = false;
     const parenStack = [];
     let lastWord = '';
+    let prevNonWsWord = '';
     let wordBuf = '';
 
     const templateBraceStack = [];
 
     const flushWord = () => {
         if (wordBuf) {
+            prevNonWsWord = lastWord;
             lastWord = wordBuf;
             wordBuf = '';
         }
@@ -151,6 +163,7 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
                 sawNewlineSinceSig = false;
                 lastCloseParenWasControl = false;
                 lastWord = '';
+                prevNonWsWord = '';
                 return;
             }
             if (text[i] === '`') {
@@ -161,6 +174,7 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
                 sawNewlineSinceSig = false;
                 lastCloseParenWasControl = false;
                 lastWord = '';
+                prevNonWsWord = '';
                 return;
             }
             out += text[i];
@@ -171,6 +185,7 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
         sawNewlineSinceSig = false;
         lastCloseParenWasControl = false;
         lastWord = '';
+        prevNonWsWord = '';
     };
 
     while (i < len) {
@@ -182,15 +197,17 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
             flushWord();
             i += 2;
             let sawNewline = false;
+            let emittedSep = false;
             while (i < len && !(text[i] === '*' && text[i + 1] === '/')) {
                 if (isLineTerminatorCh(text[i])) {
-                    if (text[i] === '\n') out += '\n';
+                    out += text[i];
                     sawNewline = true;
+                    emittedSep = true;
                 }
                 i += 1;
             }
             if (sawNewline) sawNewlineSinceSig = true;
-            if (!sawNewline) out += ' ';
+            if (!emittedSep) out += ' ';
             if (i < len) i += 2;
             continue;
         }
@@ -258,6 +275,7 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
                     sawNewlineSinceSig = false;
                     lastCloseParenWasControl = false;
                     lastWord = '';
+                    prevNonWsWord = '';
                     i = regexEnd;
                     continue;
                 }
@@ -297,6 +315,7 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
             lastWord = '';
+            prevNonWsWord = '';
             continue;
         }
 
@@ -308,6 +327,8 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
                 lastSigWasIdent = false;
                 sawNewlineSinceSig = false;
                 lastCloseParenWasControl = false;
+                lastWord = '';
+                prevNonWsWord = '';
                 out += '{';
                 i += 1;
                 continue;
@@ -320,6 +341,8 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
                     lastSigWasIdent = false;
                     sawNewlineSinceSig = false;
                     lastCloseParenWasControl = false;
+                    lastWord = '';
+                    prevNonWsWord = '';
                     out += '}';
                     i += 1;
                     continue;
@@ -340,6 +363,7 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
             lastWord = '';
+            prevNonWsWord = '';
             i += 2;
             continue;
         }
@@ -362,17 +386,31 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
             lastWord = '';
+            prevNonWsWord = '';
             i += 1;
             continue;
         }
 
-        if (isIdentContinueAt(text, i) || ch === '.') {
+        if (ch === '.') {
+            flushWord();
+            lastSigChar = '.';
+            lastSigWasIdent = false;
+            sawNewlineSinceSig = false;
+            lastCloseParenWasControl = false;
+            lastWord = '';
+            prevNonWsWord = '';
+            out += '.';
+            i += 1;
+            continue;
+        }
+
+        if (isIdentContinueAt(text, i)) {
             const code = text.charCodeAt(i);
             const isPair = code >= 0xD800 && code <= 0xDBFF && i + 1 < len && text.charCodeAt(i + 1) >= 0xDC00 && text.charCodeAt(i + 1) <= 0xDFFF;
             const unit = isPair ? text.slice(i, i + 2) : ch;
-            wordBuf += unit;
+            wordBuf = !wordBuf && lastSigChar === '.' ? `.${unit}` : `${wordBuf}${unit}`;
             lastSigChar = ch;
-            lastSigWasIdent = ch !== '.';
+            lastSigWasIdent = true;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
             out += unit;
@@ -382,12 +420,18 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
 
         if (!isPython && ch === '(') {
             const kw = wordBuf || lastWord;
-            parenStack.push(kw === 'if' || kw === 'while' || kw === 'for' || kw === 'with');
+            const beforeKw = wordBuf ? lastWord : prevNonWsWord;
+            parenStack.push(
+                kw === 'if' || kw === 'while' || kw === 'for' || kw === 'with' ||
+                (kw === 'await' && beforeKw === 'for')
+            );
             flushWord();
             lastSigChar = '(';
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
+            lastWord = '';
+            prevNonWsWord = '';
             out += '(';
             i += 1;
             continue;
@@ -398,6 +442,8 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = parenStack.length > 0 ? parenStack.pop() : false;
+            lastWord = '';
+            prevNonWsWord = '';
             out += ')';
             i += 1;
             continue;
@@ -411,6 +457,8 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
+            lastWord = '';
+            prevNonWsWord = '';
         }
 
         out += ch;
@@ -432,11 +480,13 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
     let lastCloseParenWasControl = false;
     const parenStack = [];
     let lastWord = '';
+    let prevNonWsWord = '';
     let wordBuf = '';
     const templateBraceStack = [];
 
     const flushWord = () => {
         if (wordBuf) {
+            prevNonWsWord = lastWord;
             lastWord = wordBuf;
             wordBuf = '';
         }
@@ -458,6 +508,7 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
                 sawNewlineSinceSig = false;
                 lastCloseParenWasControl = false;
                 lastWord = '';
+                prevNonWsWord = '';
                 return;
             }
             if (text[i] === '`') {
@@ -468,6 +519,7 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
                 sawNewlineSinceSig = false;
                 lastCloseParenWasControl = false;
                 lastWord = '';
+                prevNonWsWord = '';
                 return;
             }
             out += text[i] === '\n' ? '\n' : ' ';
@@ -606,6 +658,7 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
             lastWord = '';
+            prevNonWsWord = '';
             continue;
         }
 
@@ -617,6 +670,8 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
                 lastSigWasIdent = false;
                 sawNewlineSinceSig = false;
                 lastCloseParenWasControl = false;
+                lastWord = '';
+                prevNonWsWord = '';
                 out += '{';
                 i += 1;
                 continue;
@@ -629,6 +684,8 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
                     lastSigWasIdent = false;
                     sawNewlineSinceSig = false;
                     lastCloseParenWasControl = false;
+                    lastWord = '';
+                    prevNonWsWord = '';
                     out += '}';
                     i += 1;
                     continue;
@@ -649,6 +706,7 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
             lastWord = '';
+            prevNonWsWord = '';
             i += 2;
             continue;
         }
@@ -671,17 +729,31 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
             lastWord = '';
+            prevNonWsWord = '';
             i += 1;
             continue;
         }
 
-        if (isIdentContinueAt(text, i) || ch === '.') {
+        if (ch === '.') {
+            flushWord();
+            lastSigChar = '.';
+            lastSigWasIdent = false;
+            sawNewlineSinceSig = false;
+            lastCloseParenWasControl = false;
+            lastWord = '';
+            prevNonWsWord = '';
+            out += '.';
+            i += 1;
+            continue;
+        }
+
+        if (isIdentContinueAt(text, i)) {
             const code = text.charCodeAt(i);
             const isPair = code >= 0xD800 && code <= 0xDBFF && i + 1 < len && text.charCodeAt(i + 1) >= 0xDC00 && text.charCodeAt(i + 1) <= 0xDFFF;
             const unit = isPair ? text.slice(i, i + 2) : ch;
-            wordBuf += unit;
+            wordBuf = !wordBuf && lastSigChar === '.' ? `.${unit}` : `${wordBuf}${unit}`;
             lastSigChar = ch;
-            lastSigWasIdent = ch !== '.';
+            lastSigWasIdent = true;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
             out += unit;
@@ -691,12 +763,18 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
 
         if (!isPython && ch === '(') {
             const kw = wordBuf || lastWord;
-            parenStack.push(kw === 'if' || kw === 'while' || kw === 'for' || kw === 'with');
+            const beforeKw = wordBuf ? lastWord : prevNonWsWord;
+            parenStack.push(
+                kw === 'if' || kw === 'while' || kw === 'for' || kw === 'with' ||
+                (kw === 'await' && beforeKw === 'for')
+            );
             flushWord();
             lastSigChar = '(';
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
+            lastWord = '';
+            prevNonWsWord = '';
             out += '(';
             i += 1;
             continue;
@@ -707,6 +785,8 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = parenStack.length > 0 ? parenStack.pop() : false;
+            lastWord = '';
+            prevNonWsWord = '';
             out += ')';
             i += 1;
             continue;
@@ -720,6 +800,8 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
+            lastWord = '';
+            prevNonWsWord = '';
         }
 
         out += ch;
@@ -1177,21 +1259,28 @@ function isPostfixUpdate(maskedSource, startIdx, updateEndIdx) {
 
 function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGenerics = true) {
     if (lastSlashIdx < startIdx || maskedSource[lastSlashIdx] !== '/') return false;
-    let lineStart = maskedSource.lastIndexOf('\n', lastSlashIdx - 1) + 1;
-    if (lineStart < startIdx) lineStart = startIdx;
+    let lineStart = findPrevLineStart(maskedSource, startIdx, lastSlashIdx - 1);
 
+    let firstNonWsOnLine = lineStart;
+    while (firstNonWsOnLine < lastSlashIdx && /\s/.test(maskedSource[firstNonWsOnLine])) {
+        firstNonWsOnLine += 1;
+    }
     let steps = 0;
-    while (lineStart > startIdx && steps < 16) {
+    while (lineStart > startIdx && steps < 16 && maskedSource[firstNonWsOnLine] === '/') {
         let p = lineStart - 1;
         while (p >= startIdx && /\s/.test(maskedSource[p])) p -= 1;
-        if (p < startIdx || maskedSource[p] !== '/') break;
-        const prevLineStart = maskedSource.lastIndexOf('\n', p - 1) + 1;
-        lineStart = prevLineStart < startIdx ? startIdx : prevLineStart;
+        if (p < startIdx || (maskedSource[p] !== '/' && maskedSource[p] !== '!')) break;
+        lineStart = findPrevLineStart(maskedSource, startIdx, p - 1);
+        firstNonWsOnLine = lineStart;
+        while (firstNonWsOnLine < lastSlashIdx && /\s/.test(maskedSource[firstNonWsOnLine])) {
+            firstNonWsOnLine += 1;
+        }
         steps += 1;
     }
 
     let prevSig = '';
     let prevWord = '';
+    let prevNonWsWord = '';
     let lastSigWasIdent = false;
     let sawNewlineSinceSig = false;
     let lastCloseParenWasControl = false;
@@ -1207,12 +1296,7 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
             if ((c === '+' || c === '-') && p - 1 >= startIdx && maskedSource[p - 1] === c) {
                 prevSig = '"';
             } else if (c === '!') {
-                let bp = p;
-                while (bp >= startIdx && maskedSource[bp] === '!') {
-                    bp -= 1;
-                    while (bp >= startIdx && /\s/.test(maskedSource[bp]) && !isLineTerminatorCh(maskedSource[bp])) bp -= 1;
-                }
-                prevSig = (allowTsGenerics && bp >= startIdx && endsWithValueExprAt(maskedSource, startIdx, bp, -1, allowTsGenerics)) ? '"' : '!';
+                prevSig = '!';
             } else {
                 prevSig = c;
                 if (isIdentContinueAt(maskedSource, p)) {
@@ -1222,6 +1306,13 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
                     if (pm) {
                         const beforePm = tail.slice(0, tail.length - pm[1].length).trimEnd();
                         prevWord = beforePm.endsWith('.') ? `.${pm[1]}` : pm[1];
+                        if (prevWord === 'await') {
+                            const prevTail = beforePm.match(UNICODE_TRAILING_IDENT_RE);
+                            if (prevTail) {
+                                const beforePrev = beforePm.slice(0, beforePm.length - prevTail[1].length).trimEnd();
+                                if (!beforePrev.endsWith('.')) prevNonWsWord = prevTail[1];
+                            }
+                        }
                     }
                 }
             }
@@ -1231,6 +1322,7 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
     let wordBuf = '';
     const flushWord = () => {
         if (wordBuf) {
+            prevNonWsWord = prevWord;
             prevWord = wordBuf;
             wordBuf = '';
         }
@@ -1261,6 +1353,7 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
             flushWord();
             prevSig = '"';
             prevWord = '';
+            prevNonWsWord = '';
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
@@ -1281,6 +1374,7 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
             flushWord();
             prevSig = isPostfixBang ? '"' : '!';
             prevWord = '';
+            prevNonWsWord = '';
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
@@ -1289,10 +1383,15 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
         }
         if (ch === '(') {
             const kw = wordBuf || prevWord;
-            parenStack.push(kw === 'if' || kw === 'while' || kw === 'for' || kw === 'with');
+            const beforeKw = wordBuf ? prevWord : prevNonWsWord;
+            parenStack.push(
+                kw === 'if' || kw === 'while' || kw === 'for' || kw === 'with' ||
+                (kw === 'await' && beforeKw === 'for')
+            );
             flushWord();
             prevSig = '(';
             prevWord = '';
+            prevNonWsWord = '';
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
@@ -1303,6 +1402,7 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
             flushWord();
             prevSig = ')';
             prevWord = '';
+            prevNonWsWord = '';
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = parenStack.length > 0 ? parenStack.pop() : false;
@@ -1328,6 +1428,7 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
                     }
                     prevSig = '"';
                     prevWord = '';
+                    prevNonWsWord = '';
                     lastSigWasIdent = false;
                     sawNewlineSinceSig = false;
                     lastCloseParenWasControl = false;
@@ -1338,6 +1439,7 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
         }
         prevSig = ch;
         prevWord = '';
+        prevNonWsWord = '';
         lastSigWasIdent = false;
         sawNewlineSinceSig = false;
         lastCloseParenWasControl = false;
@@ -1383,7 +1485,7 @@ function endsWithValueExprAt(maskedSource, startIdx, endIdx, lastClosedGenericEn
     return false;
 }
 
-function isInsideTsTypeAssertion(masked, tokenStartIdx, minIdx = 0, initialExpectOp = true) {
+function isInsideTsTypeAssertion(masked, tokenStartIdx, minIdx = 0, initialExpectOp = true, chainDepth = 0) {
     const floor = Math.max(0, minIdx, tokenStartIdx - 4096);
     let i = tokenStartIdx - 1;
     let expectOp = initialExpectOp;
@@ -1454,7 +1556,7 @@ function isInsideTsTypeAssertion(masked, tokenStartIdx, minIdx = 0, initialExpec
             continue;
         }
         if (ch === '.') {
-            if (expectOp && /[0-9]/.test(lastAtomFirstChar) && (i === floor || !UNICODE_IDENT_CONT_RE.test(masked[i - 1]))) {
+            if (expectOp && /[0-9]/.test(lastAtomFirstChar) && (i === floor || !isIdentContinueAt(masked, i - 1))) {
                 prevOp = '';
                 i -= 1;
                 continue;
@@ -1513,10 +1615,10 @@ function isInsideTsTypeAssertion(masked, tokenStartIdx, minIdx = 0, initialExpec
             if (!skipBalancedBack(']', '[')) return false;
             let p = i;
             while (p >= floor && /\s/.test(masked[p])) p -= 1;
-            if (p >= floor && (masked[p] === ')' || masked[p] === '}' || masked[p] === ']' || masked[p] === '>' || masked[p] === '"' || masked[p] === "'" || masked[p] === '`' || UNICODE_IDENT_CONT_RE.test(masked[p]))) {
-                if (UNICODE_IDENT_CONT_RE.test(masked[p])) {
+            if (p >= floor && (masked[p] === ')' || masked[p] === '}' || masked[p] === ']' || masked[p] === '>' || masked[p] === '"' || masked[p] === "'" || masked[p] === '`' || isIdentContinueAt(masked, p))) {
+                if (isIdentContinueAt(masked, p)) {
                     let ws = p;
-                    while (ws > floor && UNICODE_IDENT_CONT_RE.test(masked[ws - 1])) ws -= 1;
+                    while (ws > floor && isIdentContinueAt(masked, ws - 1)) ws -= 1;
                     const w = masked.slice(ws, p + 1);
                     if (w === 'as' || w === 'satisfies' || TS_ASSERTION_TYPE_PREFIX_KWS.has(w)) {
                         expectOp = true;
@@ -1572,6 +1674,15 @@ function isInsideTsTypeAssertion(masked, tokenStartIdx, minIdx = 0, initialExpec
             if ((word === 'as' || word === 'satisfies') && !isMember) {
                 if (!((expectOp || prevOp === '|' || prevOp === '&') && before >= floor)) return false;
                 if (endsWithValueExprAt(masked, floor, before, -1, true)) return true;
+                if (
+                    chainDepth < 8 &&
+                    before >= floor + 3 &&
+                    masked.slice(before - 3, before + 1) === 'void' &&
+                    (before - 3 === floor || !isIdentContinueAt(masked, before - 4)) &&
+                    isInsideTsTypeAssertion(masked, before - 3, floor, true, chainDepth + 1)
+                ) {
+                    return true;
+                }
                 if (masked[before] === '>' && !(before > floor && masked[before - 1] === '=')) {
                     let gDepth = 1;
                     let g = before - 1;
@@ -1766,7 +1877,7 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                             allowJsx &&
                             beforeTail.endsWith('/>') &&
                             isTrailingDivisionSlash(maskedSource, firstNonWsIdx, lastNonWsIdx - 1, allowTsGenerics);
-                        const isJsxCloseTag = allowJsx && /<\/[\w$.-]*\s*>$/.test(beforeTail);
+                        const isJsxCloseTag = allowJsx && /<\/[\p{ID_Continue}$.-]*\s*>$/u.test(beforeTail);
                         const isJsxEnd = isJsxSelfClose || isJsxCloseTag;
                         prevEndedWithJsx = isJsxEnd;
                         prevContinues =
@@ -2480,9 +2591,14 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                             return -1;
                         }
                     } else if (isIndexedGenericCallee || isSpacedGenericCallee) {
-                        if (nextIdx >= masked.length || masked[nextIdx] !== '(') return -1;
-                        if (contextKind !== 'nestedPair' && !isDefinitelyCallArgList(masked, nextIdx) && !hasDefiniteTsEvidence) {
-                            return -1;
+                        if (nextIdx >= masked.length) return -1;
+                        if (masked[nextIdx] === '`') {
+                            if (contextKind === 'array' && !hasDefiniteTsEvidence) return -1;
+                        } else {
+                            if (masked[nextIdx] !== '(') return -1;
+                            if (contextKind !== 'nestedPair' && !isDefinitelyCallArgList(masked, nextIdx) && !hasDefiniteTsEvidence) {
+                                return -1;
+                            }
                         }
                     }
                     if (!isInTsTypeContext && hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, openIdx, nextIdx, hasDefiniteTsEvidence)) {
@@ -2499,7 +2615,7 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                     if (',)]}|&?:;'.includes(nextCh)) return i;
                     if (tail.startsWith('=>') || /^(?:as|satisfies)\b/.test(tail)) return i;
                     if (isInTsTypeContext) {
-                        if (masked.slice(i + 1, nextIdx).includes('\n')) return i;
+                        if (/[\n\r\u2028\u2029]/.test(masked.slice(i + 1, nextIdx))) return i;
                         if ('=!<>+-*/%^'.includes(nextCh) || /^(?:in|instanceof)\b/.test(tail)) return i;
                     }
                     return -1;
@@ -2934,7 +3050,8 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
     if (allowJsx && maskedSurviving.includes('</')) {
         matchedBareJsxOpeners = new Set();
         const openStacks = new Map();
-        const tagRe = /<(\/)?([A-Za-z_$][\w$.-]*)(?=\s|>)/g;
+        const tagRe = /<(\/)?([\p{ID_Start}$_][\p{ID_Continue}$.-]*)(?=\s|>)/gu;
+        let remainingAttrScanBudget = Math.max(65536, maskedSurviving.length * 2);
         let tm;
         while ((tm = tagRe.exec(maskedSurviving)) !== null) {
             const isClose = tm[1] === '/';
@@ -2944,6 +3061,28 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 let cEnd = afterName;
                 while (cEnd < maskedSurviving.length && /\s/.test(maskedSurviving[cEnd])) cEnd += 1;
                 if (cEnd < maskedSurviving.length && maskedSurviving[cEnd] === '>' && maskedSurviving[cEnd + 1] !== '/') {
+                    const regexEnd = tryScanJsRegex(maskedSurviving, tm.index + 1);
+                    if (regexEnd > cEnd) {
+                        let closeSlash = regexEnd - 1;
+                        while (closeSlash > cEnd && /[dgimsuvy]/.test(maskedSurviving[closeSlash])) closeSlash -= 1;
+                        let afterRegex = regexEnd;
+                        while (afterRegex < maskedSurviving.length && /[^\S\r\n\u2028\u2029]/.test(maskedSurviving[afterRegex])) {
+                            afterRegex += 1;
+                        }
+                        const afterCh = afterRegex < maskedSurviving.length ? maskedSurviving[afterRegex] : '';
+                        const regexContinuesExpr =
+                            afterCh === '' ||
+                            isLineTerminatorCh(afterCh) ||
+                            '.,;)]}?:&|+-*%=!<>^'.includes(afterCh);
+                        if (
+                            regexContinuesExpr &&
+                            maskedSurviving[closeSlash - 1] !== '<' &&
+                            maskedSurviving[cEnd + 1] !== ';' &&
+                            !maskedSurviving.slice(cEnd + 1, closeSlash).includes('<')
+                        ) {
+                            continue;
+                        }
+                    }
                     const stack = openStacks.get(tagName);
                     if (stack && stack.length > 0) {
                         const openedIdx = stack.pop();
@@ -2959,16 +3098,23 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 stack.push(tm.index);
             } else if (/\s/.test(maskedSurviving[afterName] || '')) {
                 let scan = afterName;
-                const scanLimit = Math.min(maskedSurviving.length, afterName + 256);
+                let attrBraceDepth = 0;
                 let foundClose = false;
-                while (scan < scanLimit) {
+                while (scan < maskedSurviving.length && remainingAttrScanBudget > 0) {
                     const sc = maskedSurviving[scan];
-                    if (sc === ';' || sc === '<') break;
-                    if (sc === '>') {
-                        foundClose = maskedSurviving[scan - 1] !== '/';
-                        break;
+                    if (sc === '{') {
+                        attrBraceDepth += 1;
+                    } else if (sc === '}' && attrBraceDepth > 0) {
+                        attrBraceDepth -= 1;
+                    } else if (attrBraceDepth === 0) {
+                        if (sc === ';' || sc === '<') break;
+                        if (sc === '>') {
+                            foundClose = maskedSurviving[scan - 1] !== '/';
+                            break;
+                        }
                     }
                     scan += 1;
+                    remainingAttrScanBudget -= 1;
                 }
                 if (foundClose) {
                     let stack = openStacks.get(tagName);
