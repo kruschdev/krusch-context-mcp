@@ -158,7 +158,7 @@ export function buildMemoryLineageChain(db, seedRow, rowCache = new Map(), optio
     const hasProjCol = hasMemoryProjectColumn(db);
     const hasScopeOpt = Boolean(options && typeof options === 'object' && options.project !== undefined);
     const rawScope = hasScopeOpt ? options.project : seedRow.project;
-    const scopeProject = (typeof rawScope === 'string' && rawScope.trim()) ? rawScope.trim() : null;
+    const scopeProject = (typeof rawScope === 'string' && rawScope.length > 0) ? rawScope : null;
     const stmts = getLineageStatements(db, hasProjCol);
 
     const isRowProjectAllowed = (row) => {
@@ -218,15 +218,30 @@ export function buildMemoryLineageChain(db, seedRow, rowCache = new Map(), optio
         return null;
     };
 
-    if (hasProjCol && seedRow.project !== undefined && !isRowProjectAllowed(seedRow)) {
-        return { chain: [], terminalActiveRow: null };
+    let effectiveSeed = seedRow;
+    if (hasProjCol) {
+        if (seedRow.project === undefined) {
+            const seedId = Number(seedRow.id);
+            if (!Number.isFinite(seedId) || seedId <= 0) {
+                return { chain: [], terminalActiveRow: null };
+            }
+            const fetchedSeed = scopeProject
+                ? stmts.byIdScoped.get(seedId, scopeProject)
+                : stmts.byIdNull.get(seedId);
+            if (!fetchedSeed || !isRowProjectAllowed(fetchedSeed)) {
+                return { chain: [], terminalActiveRow: null };
+            }
+            effectiveSeed = fetchedSeed;
+        } else if (!isRowProjectAllowed(seedRow)) {
+            return { chain: [], terminalActiveRow: null };
+        }
     }
-    rowCache.set(Number(seedRow.id), seedRow);
+    rowCache.set(Number(effectiveSeed.id), effectiveSeed);
 
     // 1. Walk backwards to root origin
     const ancestors = [];
-    const visited = new Set([Number(seedRow.id)]);
-    let curr = seedRow;
+    const visited = new Set([Number(effectiveSeed.id)]);
+    let curr = effectiveSeed;
     while (curr) {
         const parentId = curr.supersedes_id;
         const parent = (parentId ? getRowById(parentId) : null) || getParentBySupersededBy(curr.id);
@@ -239,7 +254,7 @@ export function buildMemoryLineageChain(db, seedRow, rowCache = new Map(), optio
 
     // 2. Walk forwards to terminal descendant
     const descendants = [];
-    curr = seedRow;
+    curr = effectiveSeed;
     while (curr) {
         const childId = curr.superseded_by;
         const child = (childId ? getRowById(childId) : null) || getChildBySupersedesId(curr.id);
@@ -249,7 +264,7 @@ export function buildMemoryLineageChain(db, seedRow, rowCache = new Map(), optio
         curr = child;
     }
 
-    const fullNodes = [...ancestors, seedRow, ...descendants];
+    const fullNodes = [...ancestors, effectiveSeed, ...descendants];
     const chain = fullNodes.map((node, idx) => ({
         step: idx + 1,
         id: Number(node.id),
@@ -264,7 +279,7 @@ export function buildMemoryLineageChain(db, seedRow, rowCache = new Map(), optio
 
     const terminalActiveRow = [...fullNodes]
         .reverse()
-        .find(n => (n.status || 'ACTIVE') === 'ACTIVE' && (!hasProjCol || n.project === undefined || isRowProjectAllowed(n))) || null;
+        .find(n => (n.status || 'ACTIVE') === 'ACTIVE' && (!hasProjCol || isRowProjectAllowed(n))) || null;
     return { chain, terminalActiveRow };
 }
 
@@ -276,6 +291,14 @@ const METRIC_EXTRACT_REGEX = new RegExp(
 );
 const STANDALONE_YEAR_REGEX = /(?:([$€£])\s*|(\b(?:limit|max|min|port|cap|budget|quota|size|count|cost|price|tokens?|bytes?|timeout|offset|target|threshold|window)\s+(?:(?:of|is|to|at|=)\s+)?))?((?<![\w.])(?:19|20)\d{2}\b)/gi;
 const METRIC_LABEL_LINK_WORDS = new Set(['is', 'was', 'are', 'were', 'be', 'been', 'being', 'to', 'at', 'of', 'by', 'as', 'in', 'on', 'for', 'from', 'now', 'equals', 'equal']);
+const METRIC_QUALIFIER_WORDS = new Set([
+    'number', 'numbers', 'num', 'val', 'value', 'values',
+    'count', 'counts', 'total', 'amount', 'level', 'cap',
+    'limit', 'limits', 'max', 'min', 'maximum', 'minimum',
+    'size', 'length', 'duration', 'period', 'window', 'target',
+    'threshold', 'setting', 'settings', 'config', 'configuration',
+    'option', 'param', 'parameter', 'flag'
+]);
 const METRIC_CONTEXT_SCAN_WINDOW = 48;
 
 function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
@@ -309,6 +332,7 @@ function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
         if (!unit && (ordinalWords.has(prevWord) || ordinalWords.has(nextWord))) continue;
 
         let effectivePrevWord = prevWord;
+        let effectivePrevIdx = prevTokens.length - 1;
         if ((!effectivePrevWord || METRIC_LABEL_LINK_WORDS.has(effectivePrevWord) || STOP_WORDS.has(effectivePrevWord)) && prevTokens.length >= 2) {
             // Walk back at most 2 preceding tokens across copula/preposition connectors (e.g. "budget is 2024")
             for (let back = prevTokens.length - 2; back >= Math.max(0, prevTokens.length - 3); back--) {
@@ -319,6 +343,25 @@ function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
                     !STOP_WORDS.has(candidate) &&
                     !ordinalWords.has(candidate) &&
                     !/^\d+$/.test(candidate)
+                ) {
+                    effectivePrevWord = candidate;
+                    effectivePrevIdx = back;
+                    break;
+                }
+            }
+        }
+        // Resolve compound explicit metric labels with intervening qualifiers
+        // (e.g., "port number 9090" -> "port", "retry count 5" -> "retry", "timeout limit 30" -> "timeout").
+        if (effectivePrevWord && METRIC_QUALIFIER_WORDS.has(effectivePrevWord) && effectivePrevIdx > 0) {
+            for (let back = effectivePrevIdx - 1; back >= Math.max(0, effectivePrevIdx - 2); back--) {
+                const candidate = prevTokens[back];
+                if (
+                    candidate.length >= 3 &&
+                    !METRIC_LABEL_LINK_WORDS.has(candidate) &&
+                    !STOP_WORDS.has(candidate) &&
+                    !ordinalWords.has(candidate) &&
+                    !/^\d+$/.test(candidate) &&
+                    EXPLICIT_METRIC_LABEL_STEMS.has(stemToken(candidate))
                 ) {
                     effectivePrevWord = candidate;
                     break;
@@ -483,7 +526,10 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
         return {
             id: normalizeEpistemicIdKey(item.id),
             created_at: item.created_at || null,
-            lineageIds: new Set((item.lineage || []).map(l => normalizeEpistemicIdKey(l.id))),
+            lineageIds: new Set([
+                ...(item.lineage || []).map(l => normalizeEpistemicIdKey(l.id)),
+                ...(item._lineageIds || []).map(id => normalizeEpistemicIdKey(id))
+            ]),
             tokens: extractSubjectTokens(content, isDialogue),
             negTokens,
             userExcerpt: sliceUtf16Safe(String(userSegment || '').replace(/\s+/g, ' ').trim(), 140),
@@ -1003,9 +1049,12 @@ export function evaluateAttributeGrounding(
 
     const getUserStemsForRow = (r) => {
         if (!r || typeof r !== 'object') return new Set();
-        const structuredChain = (Array.isArray(r.lineage) && r.lineage.length > 1)
-            ? r.lineage
-            : ((Array.isArray(r._lineageChain) && r._lineageChain.length > 1) ? r._lineageChain : null);
+        const isTruncated = r._wasTruncated === true;
+        const structuredChain = !isTruncated
+            ? ((Array.isArray(r.lineage) && r.lineage.length > 1)
+                ? r.lineage
+                : ((Array.isArray(r._lineageChain) && r._lineageChain.length > 1) ? r._lineageChain : null))
+            : null;
         const lineageUserLower = structuredChain
             ? structuredChain
                 .filter(s => String(s?.status || 'ACTIVE').toUpperCase() !== 'INVALIDATED')
@@ -1022,7 +1071,7 @@ export function evaluateAttributeGrounding(
         const baseText = hasDialogue ? parsedDialogue.userText : rawContent;
 
         let out;
-        if (r._userStems instanceof Set && (r._userStems.size > 0 || r._hasDialogueTurn === true)) {
+        if (!isTruncated && r._userStems instanceof Set && (r._userStems.size > 0 || r._hasDialogueTurn === true)) {
             out = new Set(r._userStems);
             if (lineageUserLower) addTokenizedStems(lineageUserLower, out);
         } else {
@@ -1030,8 +1079,9 @@ export function evaluateAttributeGrounding(
             out = addTokenizedStems(userText, new Set());
         }
 
-        // Preserve explicit structural/anchor tags while blocking AUTO_TAG tags sourced from ASSISTANT:-only text (S5-07)
-        if (r.tags) {
+        // Preserve explicit structural/anchor tags while blocking AUTO_TAG tags sourced from ASSISTANT:-only text (S5-07).
+        // For truncated excerpts, never restore grounding credit from hidden tags not rendered in the retained excerpt.
+        if (!isTruncated && r.tags) {
             const tagList = Array.isArray(r.tags)
                 ? r.tags
                 : (() => {
@@ -1149,14 +1199,23 @@ export function evaluateAttributeGrounding(
 
     const packedUserStems = new Set();
     const firstPackedIdxByStem = new Map();
-    const truncatedPackedById = new Map();
+    const deliveredPackedById = new Map();
+    const orphanDeliveredStems = [];
     if (Array.isArray(packedItems)) {
         let memRank = 0;
         for (const it of packedItems) {
             if (!it || (it.type !== undefined && it.type !== 'memory')) continue;
             const itStems = getUserStemsForRow(it);
-            if (it._wasTruncated === true && it.id !== undefined && it.id !== null) {
-                truncatedPackedById.set(normalizeEpistemicIdKey(it.id), it);
+            if (it.id !== undefined && it.id !== null) {
+                const itIdKey = normalizeEpistemicIdKey(it.id);
+                const prev = deliveredPackedById.get(itIdKey);
+                if (prev) {
+                    for (const s of itStems) prev.add(s);
+                } else {
+                    deliveredPackedById.set(itIdKey, new Set(itStems));
+                }
+            } else {
+                orphanDeliveredStems.push(itStems);
             }
             for (const s of queryStemSet) {
                 if (itStems.has(s)) {
@@ -1170,15 +1229,21 @@ export function evaluateAttributeGrounding(
         }
     }
 
-    // Track delivered-evidence query stems separately from corpus-wide dfUser so truncated excerpts
-    // cannot borrow joint-coverage or anchor-linkage credit from truncated-away tail text.
+    // Track delivered-evidence query stems exclusively from retained/packed items so neither
+    // truncated excerpts nor unpacked candidate rows can inflate joint coverage or anchor linkage.
+    // Corpus-wide dfUser remains computed from rowQueryStems above.
     const deliveredRowQueryStems = new Array(corpusN);
+    const matchedCandidateIdKeys = new Set();
     for (let i = 0; i < corpusN; i++) {
         const entry = annotatedRows[i];
-        const rowIdKey = normalizeEpistemicIdKey(entry.r?.id);
-        const truncItem = truncatedPackedById.get(rowIdKey);
-        if (truncItem) {
-            const dStems = getUserStemsForRow(truncItem);
+        if (entry.r?.id === undefined || entry.r?.id === null) {
+            deliveredRowQueryStems[i] = null;
+            continue;
+        }
+        const rowIdKey = normalizeEpistemicIdKey(entry.r.id);
+        const dStems = deliveredPackedById.get(rowIdKey);
+        if (dStems) {
+            matchedCandidateIdKeys.add(rowIdKey);
             let dMatched = null;
             for (const s of queryStemSet) {
                 if (dStems.has(s)) {
@@ -1188,8 +1253,28 @@ export function evaluateAttributeGrounding(
             }
             deliveredRowQueryStems[i] = dMatched;
         } else {
-            deliveredRowQueryStems[i] = rowQueryStems[i];
+            deliveredRowQueryStems[i] = null;
         }
+    }
+
+    const extraDeliveredWindows = [];
+    const pushExtraDelivered = (stemSet) => {
+        let dMatched = null;
+        for (const s of queryStemSet) {
+            if (stemSet.has(s)) {
+                if (!dMatched) dMatched = new Set();
+                dMatched.add(s);
+            }
+        }
+        if (dMatched) extraDeliveredWindows.push(dMatched);
+    };
+    for (const [idKey, stemSet] of deliveredPackedById.entries()) {
+        if (!matchedCandidateIdKeys.has(idKey)) {
+            pushExtraDelivered(stemSet);
+        }
+    }
+    for (const stemSet of orphanDeliveredStems) {
+        pushExtraDelivered(stemSet);
     }
 
     const termEntries = terms.map(t => {
@@ -1252,13 +1337,17 @@ export function evaluateAttributeGrounding(
     const unattested_user_terms = unattestedEntries.map(e => e.term);
     const uniqueUnattestedStemCount = new Set(unattestedEntries.map(e => e.stem)).size;
 
+    const deliveredWindows = extraDeliveredWindows.length > 0
+        ? [...windows, ...extraDeliveredWindows]
+        : windows;
+
     const sharesWindow = (stemsA, stemsB) => {
         const arrA = Array.isArray(stemsA) ? stemsA : [stemsA];
         const arrB = Array.isArray(stemsB) ? stemsB : [stemsB];
         if (arrA.length === 0 || arrB.length === 0) return false;
         if (arrA.length === arrB.length && arrA.every((s, idx) => s === arrB[idx])) return true;
-        for (let k = 0; k < corpusN; k++) {
-            const wk = windows[k];
+        for (let k = 0; k < deliveredWindows.length; k++) {
+            const wk = deliveredWindows[k];
             if (wk && arrA.every(s => wk.has(s)) && arrB.every(s => wk.has(s))) return true;
         }
         return false;
@@ -1297,9 +1386,9 @@ export function evaluateAttributeGrounding(
         const windowMatchesPrimaryAnchor = (wk) =>
             primaryAnchorGroups.some(group => group.every(anchorStem => wk.has(anchorStem)));
 
-        // Compute maxJointCoverage strictly over windows containing every component of >= 1 primaryAnchorGroup
-        for (let k = 0; k < corpusN; k++) {
-            const wk = windows[k];
+        // Compute maxJointCoverage strictly over delivered windows containing every component of >= 1 primaryAnchorGroup
+        for (let k = 0; k < deliveredWindows.length; k++) {
+            const wk = deliveredWindows[k];
             if (!wk || wk.size === 0) continue;
             if (!windowMatchesPrimaryAnchor(wk)) continue;
             const cov = wk.size / queryStemSet.size;
@@ -1311,8 +1400,8 @@ export function evaluateAttributeGrounding(
                 continue;
             }
             let linked = false;
-            for (let k = 0; k < corpusN; k++) {
-                const wk = windows[k];
+            for (let k = 0; k < deliveredWindows.length; k++) {
+                const wk = deliveredWindows[k];
                 if (!wk || !entry.stems.every(s => wk.has(s))) continue;
                 if (windowMatchesPrimaryAnchor(wk)) {
                     linked = true;

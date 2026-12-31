@@ -840,6 +840,127 @@ test('Pillar 3: Compositional Attribute-Level Epistemic Grounding Suite (evaluat
         assert.ok(truncGrounding.max_joint_user_coverage < 1, `Expected < 1 coverage for truncated evidence, got ${truncGrounding.max_joint_user_coverage}`);
         assert.deepEqual(truncGrounding.attested_anchors, ['orion']);
     });
+
+    await t.test('18. R03 Lens 3 regressions: projectless seedRow lineage scoping, unpacked candidate coverage isolation, truncated tag/lineage blocking & compound metric qualifiers', async () => {
+        const { DatabaseSync } = await import('node:sqlite');
+
+        // Item 2: seedRow with project: undefined must be re-verified via scoped DB statements before caching/returning
+        const linDb = new DatabaseSync(':memory:');
+        try {
+            linDb.exec(`
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    status TEXT,
+                    supersedes_id INTEGER,
+                    superseded_by INTEGER,
+                    invalidated_reason TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    embedding TEXT,
+                    embedding_blob BLOB
+                );
+            `);
+            linDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, created_at) VALUES (1, 'projB', 'decision', 'Confidential projB rule', 'ACTIVE', '2026-01-01T00:00:00Z')`).run();
+            const projectlessSeed = linDb.prepare(`SELECT id, category, content, status FROM ide_agent_memory WHERE id = 1`).get();
+            assert.equal(projectlessSeed.project, undefined);
+            const cacheA = new Map();
+            const resA = buildMemoryLineageChain(linDb, projectlessSeed, cacheA, { project: 'projA' });
+            assert.deepEqual(resA.chain, [], 'projB seed lacking .project must be rejected for projA');
+            assert.equal(resA.terminalActiveRow, null);
+            assert.equal(cacheA.has(1), false, 'Rejected seed must not be placed in rowCache');
+            const resNull = buildMemoryLineageChain(linDb, projectlessSeed, new Map());
+            assert.deepEqual(resNull.chain, [], 'projB seed lacking .project must fail closed when scope omitted');
+            assert.equal(resNull.terminalActiveRow, null);
+            const resB = buildMemoryLineageChain(linDb, projectlessSeed, new Map(), { project: 'projB' });
+            assert.deepEqual(resB.chain.map(c => c.id), [1], 'projB owner must still resolve its own projectless seed projection');
+            assert.equal(resB.terminalActiveRow?.project, 'projB');
+        } finally {
+            linDb.close();
+        }
+
+        // Item 7: Unpacked candidate rows must NOT restore full coverage to truncated packed evidence
+        const packedFull = { id: 1, status: 'ACTIVE', content: `Orion ${'Filler prose. '.repeat(25)}quartz deployment` };
+        const unpackedFull = { id: 2, status: 'ACTIVE', content: `Orion ${'Filler prose. '.repeat(25)}quartz deployment` };
+        const truncPacked = { id: 1, type: 'memory', status: 'ACTIVE', content: `Orion ${'Filler prose. '.repeat(3)}`, _wasTruncated: true };
+        const unpackedGrounding = evaluateAttributeGrounding(
+            ['orion', 'quartz', 'deployment'],
+            [truncPacked],
+            [packedFull, unpackedFull],
+            { maxRawCosine: 0 }
+        );
+        assert.notEqual(unpackedGrounding.status, 'GROUNDED');
+        assert.equal(unpackedGrounding.max_joint_user_coverage, 0.3333, 'Delivered coverage must reflect only retained packed evidence (1/3)');
+        assert.deepEqual(unpackedGrounding.attested_anchors, ['orion']);
+
+        // Item 8: Truncated packed item must NOT borrow credit from hidden tags or undisplayed lineage metadata
+        const truncWithMeta = {
+            id: 1,
+            type: 'memory',
+            status: 'ACTIVE',
+            content: 'Orion summary excerpt',
+            tags: '["quartz","deployment"]',
+            lineage: [
+                { id: 0, status: 'ACTIVE', content: 'Orion quartz deployment predecessor' },
+                { id: 1, status: 'ACTIVE', content: 'Orion quartz deployment full' }
+            ],
+            _wasTruncated: true
+        };
+        const metaGrounding = evaluateAttributeGrounding(
+            ['orion', 'quartz', 'deployment'],
+            [truncWithMeta],
+            [{ id: 1, status: 'ACTIVE', content: 'Orion quartz deployment full', tags: '["quartz","deployment"]' }],
+            { maxRawCosine: 0 }
+        );
+        assert.notEqual(metaGrounding.status, 'GROUNDED');
+        assert.equal(metaGrounding.max_joint_user_coverage, 0.3333, 'Truncated item must ignore hidden tags and undisplayed lineage');
+        assert.deepEqual(metaGrounding.attested_anchors, ['orion']);
+
+        // Item 9: Compound explicit metric labels with intervening qualifiers still conflict; distinct metrics stay independent
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway port number 9090' }
+            ], ['aurora', 'gateway']).length,
+            1,
+            'port 8080 vs port number 9090 must conflict'
+        );
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway retries 3' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway retry count 5' }
+            ], ['aurora', 'gateway']).length,
+            1,
+            'retries 3 vs retry count 5 must conflict'
+        );
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway timeout 30' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway timeout value 60' }
+            ], ['aurora', 'gateway']).length,
+            1,
+            'timeout 30 vs timeout value 60 must conflict'
+        );
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway retry count 3' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway worker count 5' }
+            ], ['aurora', 'gateway']).length,
+            0,
+            'retry count 3 vs worker count 5 must remain independent'
+        );
+        assert.equal(
+            detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway foo count 5' }
+            ], ['aurora', 'gateway']).length,
+            0,
+            'port 8080 vs foo count 5 must remain independent'
+        );
+    });
 });
 
 

@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import { getEmbedding, calibrateQuerySimilarity, getConfiguredEmbeddingDim, PRIORITY } from './embedding-helper.js';
 import { sliceUtf16Safe, parseSessionId } from './text-utils.js';
 import { prunePreRetrieval, prunePostRetrieval, prunePreSynthesis } from './prune-helper.js';
-import { detectCurrentProject } from './project-helper.js';
+import { detectCurrentProject, assertValidExplicitProject } from './project-helper.js';
 import {
     compileProjectState,
     normalizeCategory,
@@ -355,6 +355,7 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
         }).trim();
         const rawBodyBeforeLineage = bodyText;
         const allowItemLineage = Boolean(item._temporalMode && item.lineage && item.lineage.length > 1);
+        let renderedLineageText = '';
         if (allowItemLineage) {
             const chainSummary = item.lineage
                 .map(step => {
@@ -362,6 +363,10 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
                     return `Step ${step.step} [#${step.id} ${step.status}${step.created_at ? ` @ ${step.created_at}` : ''}]: ${stepBody}`;
                 })
                 .join(' → ');
+            renderedLineageText = item.lineage
+                .filter(step => String(step?.status || 'ACTIVE').toUpperCase() !== 'INVALIDATED')
+                .map(step => prunePreSynthesis(String(step.content || ''), { maxChars: 240 }).trim())
+                .join(' ');
             bodyText += `\n> **Lineage History (${item.lineage.length} versions)**: ${chainSummary}`;
         }
         let entryText = `### [${item.type.toUpperCase()}] ${item.title} (Score: ${(item.score * 100).toFixed(1)}%)\n${bodyText}\n\n---\n`;
@@ -380,13 +385,16 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
                 bodyText = sliceUtf16Safe(bodyText, remainingBodyChars).trimEnd();
                 entryText = `${entryPrefix}${bodyText}${entrySuffix}`;
                 retainedBodyForGrounding = bodyText;
+                renderedLineageText = '';
             } else {
                 entryText = clampTextToTokenBudget(entryText, effectiveLimitTokens);
                 retainedBodyForGrounding = extractBodyFromPackedEntry(entryText);
+                renderedLineageText = '';
             }
             if (estimateTokens(entryText) > effectiveLimitTokens) {
                 entryText = clampTextToTokenBudget(entryText, effectiveLimitTokens);
                 retainedBodyForGrounding = extractBodyFromPackedEntry(entryText);
+                renderedLineageText = '';
             }
             itemTokens = estimateTokens(entryText);
             if (!entryText || itemTokens > effectiveLimitTokens) {
@@ -402,7 +410,7 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
         }
 
         const packedItem = item.type === 'memory'
-            ? buildRetainedEvidenceItem(item, retainedBodyForGrounding)
+            ? buildRetainedEvidenceItem(item, retainedBodyForGrounding, renderedLineageText)
             : item;
         packed.push(entryText);
         currentTokens += itemTokens;
@@ -503,14 +511,26 @@ function hasMemoryProjectColumn(db) {
     return hasCol;
 }
 
-function buildRetainedEvidenceItem(item, retainedBody) {
+function buildRetainedEvidenceItem(item, retainedBody, renderedLineageText = null) {
     const cleanBody = String(retainedBody ?? '');
     const origContent = String(item?.content ?? '').trim();
     if (cleanBody === origContent) return item;
     const parsed = extractDialogueTurns(cleanBody);
+    const lineageIds = Array.isArray(item?._lineageIds)
+        ? item._lineageIds
+        : (Array.isArray(item?.lineage) ? item.lineage.map(l => l.id) : undefined);
+    const safeLineageText = (renderedLineageText && String(renderedLineageText).trim())
+        ? String(renderedLineageText).trim()
+        : '';
     return {
         ...item,
         content: cleanBody,
+        tags: null,
+        lineage: undefined,
+        _lineageChain: undefined,
+        _lineageText: safeLineageText,
+        lineageText: safeLineageText,
+        ...(lineageIds ? { _lineageIds: lineageIds } : {}),
         _wasTruncated: true,
         _stems: undefined,
         _userStems: undefined,
@@ -525,7 +545,10 @@ function extractRetainedStateSnippet(stateHeader, item) {
     if (item.type === 'memory') {
         const idStr = String(item.id ?? '');
         if (!idStr) return null;
-        const lineRe = new RegExp(`^\\s*-\\s*\\*\\*(?:\\[jean-sre\\s+)?#${escapeRegExp(idStr)}\\]?\\*\\*(?:\\s*\\[[^\\]]+\\])?:\\s*(.*)$`, 'm');
+        const labelPattern = item._source === 'jean-sre'
+            ? `\\[jean-sre\\s+#${escapeRegExp(idStr)}\\]`
+            : `#${escapeRegExp(idStr)}`;
+        const lineRe = new RegExp(`^\\s*-\\s*\\*\\*${labelPattern}\\*\\*(?:\\s*\\[[^\\]]+\\])?:\\s*(.*)$`, 'm');
         const match = header.match(lineRe);
         if (!match) return null;
         return match[1].replace(/\s*\*\[(?:Anchor|DRIFTED):[^\]]*\]\*\s*$/i, '').trim();
@@ -905,7 +928,7 @@ export function executeBathysConditionalClueRetry({
         }
     }
 
-    const scopeProject = (typeof project === 'string' && project.trim()) ? project.trim() : null;
+    const scopeProject = (typeof project === 'string' && project.length > 0) ? project : null;
     const hasLockedSnapshot = lockedRowMap instanceof Map;
     if (hasLockedSnapshot) {
         for (const [lid, row] of lockedRowMap.entries()) {
@@ -2313,6 +2336,7 @@ export async function unifiedRetrieve({
         return 4000;
     };
     const safeLimitTokens = parseSafeLimitTokens(limit_tokens);
+    assertValidExplicitProject(project);
     const targetProject = project || detectCurrentProject();
     const normCategory = category ? normalizeCategory(category) : null;
     const items = [];
@@ -4248,14 +4272,24 @@ export async function unifiedRetrieve({
                         } catch {}
                     }
                 }
+                const existingEvidenceIdKeys = new Set();
+                for (const lid of localKnownIds) {
+                    existingEvidenceIdKeys.add(normalizeMemoryItemIdKey(lid));
+                }
                 for (const it of items) {
                     if (it && it.type === 'memory') {
+                        if (it.id !== undefined && it.id !== null) {
+                            existingEvidenceIdKeys.add(normalizeMemoryItemIdKey(it.id));
+                        }
                         const nid = Number(it.id);
                         if (Number.isFinite(nid)) localKnownIds.add(nid);
                     }
                 }
                 for (const it of stateMatchedItems) {
                     if (it && it.type === 'memory') {
+                        if (it.id !== undefined && it.id !== null) {
+                            existingEvidenceIdKeys.add(normalizeMemoryItemIdKey(it.id));
+                        }
                         const nid = Number(it.id);
                         if (Number.isFinite(nid)) localKnownIds.add(nid);
                     }
@@ -4263,6 +4297,7 @@ export async function unifiedRetrieve({
                 const existingContents = new Set(
                     [...items, ...stateMatchedItems].map(it => String(it.content || '').trim().toLowerCase())
                 );
+                const seenRemoteSyncUuids = new Set();
                 const parseHydraLocalId = (val) => {
                     if (val === undefined || val === null) return null;
                     if (typeof val === 'number' && Number.isInteger(val) && val > 0) return val;
@@ -4310,9 +4345,12 @@ export async function unifiedRetrieve({
                         legacyMeta.syncUuid,
                         chunk?.sync_uuid,
                         chunk?.syncUuid
-                    ].filter(v => v !== undefined && v !== null && String(v).trim() !== '');
+                    ]
+                        .filter(v => v !== undefined && v !== null)
+                        .map(v => String(v).trim())
+                        .filter(Boolean);
                     if (syncUuidCandidates.length > 0) {
-                        if (syncUuidCandidates.some(u => localKnownSyncUuids.has(String(u)))) continue;
+                        if (syncUuidCandidates.some(u => localKnownSyncUuids.has(u) || seenRemoteSyncUuids.has(u))) continue;
                     } else {
                         const localIdCandidates = [
                             parseHydraLocalId(tenantMeta.local_id),
@@ -4328,7 +4366,28 @@ export async function unifiedRetrieve({
 
                     const normText = chunkText.toLowerCase();
                     if (existingContents.has(normText)) continue;
+
+                    const primarySyncUuid = syncUuidCandidates.length > 0 ? syncUuidCandidates[0] : null;
+                    let remoteEvidenceId = chunk.source_id || chunk.id || (primarySyncUuid ? `hydra-${primarySyncUuid}` : `hydra-${idx + 1}`);
+                    let remoteEvidenceIdKey = normalizeMemoryItemIdKey(remoteEvidenceId);
+                    const parsedRemoteLocalId = parseHydraLocalId(remoteEvidenceId);
+                    const collidesWithExisting =
+                        existingEvidenceIdKeys.has(remoteEvidenceIdKey) ||
+                        (parsedRemoteLocalId !== null && localKnownIds.has(parsedRemoteLocalId));
+                    if (collidesWithExisting) {
+                        const baseId = primarySyncUuid ? `hydra-${primarySyncUuid}` : `hydra-remote-${idx + 1}`;
+                        remoteEvidenceId = baseId;
+                        remoteEvidenceIdKey = normalizeMemoryItemIdKey(remoteEvidenceId);
+                        let suffix = 2;
+                        while (existingEvidenceIdKeys.has(remoteEvidenceIdKey)) {
+                            remoteEvidenceId = `${baseId}-${suffix++}`;
+                            remoteEvidenceIdKey = normalizeMemoryItemIdKey(remoteEvidenceId);
+                        }
+                    }
+
                     existingContents.add(normText);
+                    existingEvidenceIdKeys.add(remoteEvidenceIdKey);
+                    for (const u of syncUuidCandidates) seenRemoteSyncUuids.add(u);
 
                     const hasValidRemoteScore = typeof chunk?.score === 'number' && Number.isFinite(chunk.score);
                     const honestHydraScore = hasValidRemoteScore
@@ -4358,10 +4417,10 @@ export async function unifiedRetrieve({
                         : null;
                     items.push({
                         type: 'memory',
-                        id: chunk.source_id || chunk.id || `hydra-${idx + 1}`,
+                        id: remoteEvidenceId,
                         category: resolvedCategory,
                         status: 'ACTIVE',
-                        title: `HydraDB Graph Memory (${chunk.title || chunk.source_id || `chunk-${idx + 1}`})`,
+                        title: `HydraDB Graph Memory (${chunk.title || remoteEvidenceId || `chunk-${idx + 1}`})`,
                         content: chunkText,
                         ...(validatedHydraCreatedAt ? { created_at: validatedHydraCreatedAt } : {}),
                         score: honestHydraScore,

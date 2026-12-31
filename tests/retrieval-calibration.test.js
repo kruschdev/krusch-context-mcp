@@ -1391,6 +1391,23 @@ test('Pillar 4 (INV-V2-09): Zero-LLM Calibrated Feature Fusion (FERN) & Relation
             assert.equal(rescuedIds.includes(4), true, 'projA matching row #4 should still be rescued');
             assert.equal(relRes.relationalBoostById.has(2), false);
             assert.equal(relRes.relationalBoostById.has(3), false);
+
+            // R03 Item 6: whitespace-padded project must NOT be trimmed into 'projA'
+            const paddedRelRes = probeRelationalMemoryGraph(isoDb, {
+                rawQuery: 'Aurora ledger extra',
+                distinctiveTerms: ['aurora', 'ledger', 'extra'],
+                distinctiveStems: ['aurora', 'ledger', 'extra'],
+                evalStems: ['aurora', 'ledger', 'extra'],
+                hop1Items,
+                candidateMap,
+                allCandidateRows: candidateRows,
+                project: '  projA  '
+            });
+            assert.equal(
+                paddedRelRes.rescuedRows.some(r => Number(r.id) === 4),
+                false,
+                'Whitespace-padded project must not trim/alias to projA during relational rescue'
+            );
         } finally {
             isoDb.close();
         }

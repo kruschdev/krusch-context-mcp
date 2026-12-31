@@ -941,7 +941,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         return emptyResult();
     }
 
-    const scopeProject = (typeof project === 'string' && project.trim()) ? project.trim() : null;
+    const scopeProject = (typeof project === 'string' && project.length > 0) ? project : null;
     let hasProjCol = false;
     try {
         hasProjCol = hasMemoryProjectColumn(db);

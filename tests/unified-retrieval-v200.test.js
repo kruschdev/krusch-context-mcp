@@ -1314,6 +1314,189 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
             try { fs.rmSync(path.join(os.tmpdir(), `krusch_r2_busy_${runId}.db`), { force: true }); } catch {}
         }
     });
+
+    await t.test('10. R03 Lens 3 regressions: local state label isolation, assertValidExplicitProject, truncated tag/lineage exclusion, Hydra ID collision & duplicate sync_uuid dedup', async () => {
+        const { DatabaseSync } = await import('node:sqlite');
+        const origFetch = globalThis.fetch;
+        const prevSqlitePath = process.env.SQLITE_PATH;
+        const prevHydraUrl = process.env.HYDRADB_BASE_URL;
+        const prevHydraKey = process.env.HYDRADB_API_KEY;
+        const prevHydraTest = process.env.HYDRADB_ALLOW_TEST_PUSH;
+        const prevMockEmb = process.env.MOCK_EMBEDDINGS;
+        const prevOllamaUrl = process.env.OLLAMA_URL;
+        const prevEmbedUrl = process.env.EMBEDDING_URL;
+        const prevOpenRouter = process.env.OPENROUTER_API_KEY;
+
+        const r3DbPath = path.join(os.tmpdir(), `krusch_r3_l3_${Date.now()}_${process.pid}.db`);
+        try {
+            process.env.MOCK_EMBEDDINGS = '1';
+            delete process.env.OLLAMA_URL;
+            delete process.env.EMBEDDING_URL;
+            delete process.env.OPENROUTER_API_KEY;
+
+            // Item 6: assertValidExplicitProject at unifiedRetrieve entry
+            for (const badProj of ['  projA  ', '   ', '../evil', 'a/b', 'a%b']) {
+                await assert.rejects(
+                    () => unifiedRetrieve({ query: '*', project: badProj }),
+                    /Invalid project identifier/,
+                    `Expected InvalidParams rejection for explicit project ${JSON.stringify(badProj)}`
+                );
+            }
+
+            // Prepare fresh SQLite DB for items 1, 8, 10, 11
+            const r3Db = new DatabaseSync(r3DbPath);
+            r3Db.exec(`
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    status TEXT,
+                    sync_uuid TEXT,
+                    supersedes_id INTEGER,
+                    superseded_by INTEGER,
+                    invalidated_reason TEXT,
+                    provenance TEXT,
+                    embedding TEXT,
+                    embedding_blob BLOB,
+                    created_at TEXT,
+                    updated_at TEXT
+                );
+                CREATE VIRTUAL TABLE ide_agent_memory_fts USING fts5(content, tags, content='ide_agent_memory', content_rowid='id');
+                CREATE TRIGGER ide_mem_ai AFTER INSERT ON ide_agent_memory BEGIN
+                    INSERT INTO ide_agent_memory_fts(rowid, content, tags) VALUES (new.id, new.content, COALESCE(new.tags, ''));
+                END;
+                CREATE TABLE ide_agent_nuggets (
+                    key TEXT,
+                    project TEXT,
+                    value TEXT,
+                    kind TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    PRIMARY KEY (key, project)
+                );
+            `);
+            r3Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, sync_uuid, created_at, updated_at) VALUES (1, 'projA', 'invariant', 'Hydra cobalt ledger sync is enabled always.', '[]', 'ACTIVE', 'local-uuid-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+            r3Db.close();
+
+            // Items 10 & 11: Remote Hydra ID collision gets UUID-qualified ID; repeated remote sync_uuid is deduplicated
+            process.env.SQLITE_PATH = r3DbPath;
+            process.env.HYDRADB_BASE_URL = 'http://127.0.0.1:29998';
+            process.env.HYDRADB_API_KEY = 'dummy-key';
+            process.env.HYDRADB_ALLOW_TEST_PUSH = 'true';
+            globalThis.fetch = async (url, opts) => {
+                if (String(url).includes('127.0.0.1:29998')) {
+                    return new Response(JSON.stringify({
+                        chunks: [
+                            {
+                                id: '1',
+                                local_id: 1,
+                                text: 'Hydra cobalt ledger sync is disabled never.',
+                                timestamp: '2026-06-01T00:00:00Z',
+                                score: 0.90,
+                                tenant_metadata: { status: 'ACTIVE', category: 'invariant', sync_uuid: 'other-remote-uuid' }
+                            },
+                            {
+                                id: 'dup-chunk-a',
+                                local_id: 1,
+                                text: 'Zephyr amber shard replication is enabled always.',
+                                timestamp: '2026-02-01T00:00:00Z',
+                                score: 0.88,
+                                tenant_metadata: { status: 'ACTIVE', category: 'decision', sync_uuid: 'remote-42' }
+                            },
+                            {
+                                id: 'dup-chunk-b',
+                                local_id: 1,
+                                text: 'Zephyr amber shard replication is disabled never.',
+                                timestamp: '2026-07-01T00:00:00Z',
+                                score: 0.87,
+                                tenant_metadata: { status: 'ACTIVE', category: 'decision', sync_uuid: 'remote-42' }
+                            }
+                        ]
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return origFetch(url, opts);
+            };
+            const colRes = await unifiedRetrieve({
+                query: 'Hydra cobalt ledger sync zephyr amber shard replication',
+                project: 'projA',
+                limit_tokens: 2000
+            });
+            const colConf = colRes.conflicts.find(c =>
+                c.memory_ids.includes(1) && c.memory_ids.includes('hydra-other-remote-uuid')
+            );
+            assert.ok(colConf, `Expected distinct IDs [1, 'hydra-other-remote-uuid'] in conflicts, got ${JSON.stringify(colRes.conflicts)}`);
+            assert.ok(colRes.chronological_order.includes(1) && colRes.chronological_order.includes('hydra-other-remote-uuid'));
+            assert.ok(!colRes.content[0].text.includes('Memory #1 and Memory #1'), 'Must never collapse distinct UUID-backed memories into Memory #1 and Memory #1');
+
+            const selfDupConf = colRes.conflicts.find(c => c.shared_subject.some(s => String(s).includes('zephyr') || String(s).includes('amber')));
+            assert.equal(selfDupConf, undefined, `Duplicate remote sync_uuid 'remote-42' must not contradict itself: ${JSON.stringify(colRes.conflicts)}`);
+
+            // Item 1 (P0): Local state snippet extraction must ignore external **[jean-sre #1]** and match strictly local **#1**
+            const r3StateDb = new DatabaseSync(r3DbPath);
+            r3StateDb.prepare(`DELETE FROM ide_agent_memory`).run();
+            r3StateDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, created_at, updated_at) VALUES (1, 'projState', 'invariant', 'Orion quartz deployment is active.', '[]', 'ACTIVE', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+            r3StateDb.close();
+            // Simulate external jean-sre state DB containing **[jean-sre #1]** decision
+            const jeanDbDir = path.join(os.homedir(), 'homelab', 'projects', 'jean-sre', '.agent');
+            void jeanDbDir;
+            const srcFile = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'src', 'unified-retrieval.js'), 'utf8');
+            const fnMatch = srcFile.match(/function extractRetainedStateSnippet[\s\S]*?\n\}/);
+            assert.ok(fnMatch, 'extractRetainedStateSnippet must exist');
+            const escFnMatch = srcFile.match(/function escapeRegExp[\s\S]*?\n\}/);
+            assert.ok(escFnMatch, 'escapeRegExp must exist');
+            const extractFn = new Function(`${escFnMatch[0]}; return ${fnMatch[0]};`)();
+            const simulatedHeader = [
+                '## Recent Decisions',
+                '- **[jean-sre #1]**: Unrelated external audit entry',
+                '',
+                '## Active Invariants',
+                '- **#1**: Orion quartz deployment is active.'
+            ].join('\n');
+            assert.equal(extractFn(simulatedHeader, { type: 'memory', id: 1 }), 'Orion quartz deployment is active.', 'Local memory #1 must match strictly **#1**, never **[jean-sre #1]**');
+            assert.equal(extractFn('- **[jean-sre #1]**: Unrelated external audit entry', { type: 'memory', id: 1 }), null, 'Local memory #1 must return null when only external **[jean-sre #1]** is present');
+            assert.equal(extractFn(simulatedHeader, { type: 'memory', id: 1, _source: 'jean-sre' }), 'Unrelated external audit entry', 'External jean-sre item must match strictly **[jean-sre #1]**');
+
+            // Item 8 (E2E): Truncated long memory with hidden tags and undisplayed superseded predecessor must NOT report GROUNDED
+            const r3TruncDb = new DatabaseSync(r3DbPath);
+            r3TruncDb.prepare(`DELETE FROM ide_agent_memory`).run();
+            const longBody = `Orion ${'Routine background filler prose to push tail terms past cutoff. '.repeat(28)}quartz deployment`;
+            r3TruncDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, superseded_by, created_at, updated_at) VALUES (1, 'projTrunc', 'decision', 'Orion quartz deployment predecessor', '["quartz","deployment"]', 'SUPERSEDED', 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+            r3TruncDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, created_at, updated_at) VALUES (2, 'projTrunc', 'decision', ?, '["quartz","deployment"]', 'ACTIVE', 1, '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')`).run(longBody);
+            r3TruncDb.close();
+            process.env.HYDRADB_BASE_URL = '';
+            delete process.env.HYDRADB_API_KEY;
+            const truncRes = await unifiedRetrieve({
+                query: 'Orion quartz deployment',
+                project: 'projTrunc',
+                limit_tokens: 140,
+                include_lineage: true
+            });
+            assert.notEqual(truncRes.attribute_grounding.status, 'GROUNDED', `Truncated memory with hidden tags/lineage must not be GROUNDED: ${JSON.stringify(truncRes.attribute_grounding)}`);
+            assert.ok(truncRes.attribute_grounding.max_joint_user_coverage < 1, `Expected < 1 coverage, got ${truncRes.attribute_grounding.max_joint_user_coverage}`);
+            assert.deepEqual(truncRes.attribute_grounding.attested_anchors, ['orion']);
+        } finally {
+            globalThis.fetch = origFetch;
+            if (prevSqlitePath === undefined) delete process.env.SQLITE_PATH;
+            else process.env.SQLITE_PATH = prevSqlitePath;
+            if (prevHydraUrl === undefined) delete process.env.HYDRADB_BASE_URL;
+            else process.env.HYDRADB_BASE_URL = prevHydraUrl;
+            if (prevHydraKey === undefined) delete process.env.HYDRADB_API_KEY;
+            else process.env.HYDRADB_API_KEY = prevHydraKey;
+            if (prevHydraTest === undefined) delete process.env.HYDRADB_ALLOW_TEST_PUSH;
+            else process.env.HYDRADB_ALLOW_TEST_PUSH = prevHydraTest;
+            if (prevMockEmb === undefined) delete process.env.MOCK_EMBEDDINGS;
+            else process.env.MOCK_EMBEDDINGS = prevMockEmb;
+            if (prevOllamaUrl === undefined) delete process.env.OLLAMA_URL;
+            else process.env.OLLAMA_URL = prevOllamaUrl;
+            if (prevEmbedUrl === undefined) delete process.env.EMBEDDING_URL;
+            else process.env.EMBEDDING_URL = prevEmbedUrl;
+            if (prevOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+            else process.env.OPENROUTER_API_KEY = prevOpenRouter;
+            try { fs.rmSync(r3DbPath, { force: true }); } catch {}
+        }
+    });
 });
 
 

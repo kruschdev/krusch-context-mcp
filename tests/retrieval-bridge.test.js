@@ -172,7 +172,7 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
 
         // Simulate Step 3a window containing only rows #2..#49 (Row #1 is absent from candidateMap!)
         const activeWindowRows = db.prepare(`
-            SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
+            SELECT id, project, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
             FROM ide_agent_memory
             WHERE id >= 2
             ORDER BY id ASC
@@ -204,7 +204,8 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
             distinctiveStems,
             hop1Items,
             candidateMap,
-            allCandidateRows: activeWindowRows
+            allCandidateRows: activeWindowRows,
+            project: facetProj
         });
 
         assert.equal(bridgeRes.ok, true);
@@ -267,7 +268,7 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
 
         // Candidate window contains rows #2..#48 (Row #1 in Session 8 is rescued via FTS5!)
         const windowRows = db.prepare(`
-            SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
+            SELECT id, project, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
             FROM ide_agent_memory
             WHERE id >= 2
             ORDER BY id ASC
@@ -308,7 +309,8 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
             distinctiveStems,
             hop1Items,
             candidateMap,
-            allCandidateRows: windowRows
+            allCandidateRows: windowRows,
+            project: entityProj
         });
 
         assert.equal(bridgeRes.triggered, true, 'Must trigger via storeSessions >= 5 && hop1Sessions <= 2 && entityBridgeTerms >= 2');
@@ -467,7 +469,7 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
         });
 
         const rows = db.prepare(`
-            SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
+            SELECT id, project, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
             FROM ide_agent_memory
             ORDER BY id ASC
         `).all();
@@ -497,7 +499,8 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
             distinctiveStems,
             hop1Items,
             candidateMap,
-            allCandidateRows: rows
+            allCandidateRows: rows,
+            project: disjointProj
         });
 
         assert.equal(res.triggered, true);
@@ -534,7 +537,8 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
             distinctiveStems,
             hop1Items: pluralityHop1,
             candidateMap,
-            allCandidateRows: rows
+            allCandidateRows: rows,
+            project: disjointProj
         });
         assert.equal(pluralityRes.triggered, true);
         assert.equal(
@@ -570,7 +574,7 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
         // Warm + measure synchronous Hop-2 execution latency
         const db = await getProjectDb(disjointProj);
         const rows = db.prepare(`
-            SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
+            SELECT id, project, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
             FROM ide_agent_memory
             ORDER BY id ASC
         `).all();
@@ -594,7 +598,8 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
             distinctiveStems: ['perimeter', 'firewall', 'rout'],
             hop1Items,
             candidateMap,
-            allCandidateRows: rows
+            allCandidateRows: rows,
+            project: disjointProj
         });
 
         const t0 = performance.now();
@@ -606,7 +611,8 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
             distinctiveStems: ['perimeter', 'firewall', 'rout'],
             hop1Items,
             candidateMap,
-            allCandidateRows: rows
+            allCandidateRows: rows,
+            project: disjointProj
         });
         const elapsedMs = performance.now() - t0;
 
@@ -628,12 +634,13 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
         // 8b. Uint8Array(4096) queryEmbedding blob must produce identical Hop-2 bridgeScores to Float32Array(1024), and NaN row JSON must never yield NaN bridgeScore
         const db = await getProjectDb(disjointProj);
         const rows = db.prepare(`
-            SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
+            SELECT id, project, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
             FROM ide_agent_memory
             ORDER BY id ASC
         `).all();
         const nanPoisonedRow = {
             id: 99999,
+            project: disjointProj,
             category: 'decision',
             content: '[Session 9 | Date: May 29, 2026 | Turn #9/50] USER: Audited audit_trail_facet compliance rules on edge gateway. | ASSISTANT: Clean.',
             tags: '["session-9"]',
@@ -662,7 +669,8 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
             distinctiveStems: ['perimeter', 'firewall', 'rout', stemToken('audit_trail_facet')],
             hop1Items,
             candidateMap,
-            allCandidateRows: rowsWithNan
+            allCandidateRows: rowsWithNan,
+            project: disjointProj
         });
         const blobOut = expandMultiHopBridges(db, {
             rawQuery: 'Summarize perimeter firewall routing and audit_trail_facet across sessions',
@@ -672,7 +680,8 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
             distinctiveStems: ['perimeter', 'firewall', 'rout', stemToken('audit_trail_facet')],
             hop1Items,
             candidateMap,
-            allCandidateRows: rowsWithNan
+            allCandidateRows: rowsWithNan,
+            project: disjointProj
         });
 
         assert.equal(f32Out.triggered, true);
@@ -691,7 +700,7 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
     await t.test('9. Wave 3A regressions: short-token word boundary (api vs capital), normCategory filter, NaN rawScore guard, tied session tie-break, closed DB ok:false & selectCols allowlist', async () => {
         const db = await getProjectDb(disjointProj);
         const rows = db.prepare(`
-            SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
+            SELECT id, project, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
             FROM ide_agent_memory
             ORDER BY id ASC
         `).all();
@@ -701,6 +710,7 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
         // Inject synthetic rows testing: (a) 'capital' vs 'api', (b) wrong category 'bug' when normCategory='decision', (c) null session
         const syntheticCapitalRow = {
             id: 88001,
+            project: disjointProj,
             category: 'decision',
             content: '[Session 9 | Date: Jun 1, 2026] USER: Tracked capital expenditure forecast quarterly. | ASSISTANT: Logged capital plan.',
             tags: '["session-9"]',
@@ -710,6 +720,7 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
         };
         const syntheticApiWordRow = {
             id: 88002,
+            project: disjointProj,
             category: 'decision',
             content: '[Session 9 | Date: Jun 1, 2026] USER: Exposed internal api endpoint over mTLS. | ASSISTANT: Configured api.',
             tags: '["session-9"]',
@@ -719,6 +730,7 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
         };
         const syntheticWrongCatRow = {
             id: 88003,
+            project: disjointProj,
             category: 'bug',
             content: '[Session 8 | Date: Jun 2, 2026] USER: Fixed api crash in worker. | ASSISTANT: Patched.',
             tags: '["session-8"]',
@@ -746,7 +758,8 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
             hop1Items,
             candidateMap,
             allCandidateRows: extRows,
-            normCategory: 'decision'
+            normCategory: 'decision',
+            project: disjointProj
         });
 
         assert.equal(res.ok, true);
@@ -925,6 +938,178 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
             assert.deepEqual([...res.bridgeBoostById.keys()], [50], 'projB rows in allCandidateRows must be excluded before top-12 ranking');
         } finally {
             db.close();
+        }
+    });
+
+    await t.test('12. R03 Lens 3 regressions: omitted project fail-closed, foreign rows do not alter scores, project:null FTS rescue anti-starvation, verbatim project forwarding', () => {
+        // Item 3 & Item 4: score invariance with vs without foreign projB rows + omitted project fails closed to project IS NULL
+        const db = new DatabaseSync(':memory:');
+        try {
+            db.exec(`CREATE TABLE ide_agent_memory (id INTEGER PRIMARY KEY, project TEXT, category TEXT, content TEXT, tags TEXT, status TEXT, supersedes_id INTEGER, superseded_by INTEGER, invalidated_reason TEXT, created_at TEXT, updated_at TEXT, embedding TEXT, embedding_blob BLOB);`);
+            const qVec = makeAxisVec([[0, 1.0]], { dense: true, seed: 91 });
+            const hop1Vec = makeAxisVec([[0, 0.90], [1, 0.43]], { dense: true, seed: 92 });
+            const bridgeVec = makeAxisVec([[0, 0.72], [2, 0.69]], { dense: true, seed: 93 });
+            const ins = db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, embedding_blob) VALUES (?, ?, 'decision', ?, ?, 'ACTIVE', ?)`);
+            ins.run(1, 'projA', '[Session 1] USER: aurora uses zephyrcode routing | ASSISTANT: ok', '["session-1"]', encodeEmbeddingBlob(hop1Vec));
+            for (let i = 2; i <= 40; i++) {
+                ins.run(i, 'projA', `[Session ${i}] USER: routine unrelated note ${i} | ASSISTANT: ok`, `["session-${i}"]`, encodeEmbeddingBlob(makeAxisVec([[10 + (i % 50), 1.0]], { dense: true, seed: i })));
+            }
+            ins.run(50, 'projA', '[Session 50] USER: compare zephyrcode bridge details | ASSISTANT: ok', '["session-50"]', encodeEmbeddingBlob(bridgeVec));
+            const projAOnlyRows = db.prepare(`SELECT * FROM ide_agent_memory ORDER BY id ASC`).all();
+            for (let i = 100; i <= 111; i++) {
+                ins.run(i, 'projB', `[Session ${i}] USER: compare zephyrcode bridge details urgent | ASSISTANT: ok`, `["session-${i}"]`, encodeEmbeddingBlob(bridgeVec));
+            }
+            const withProjBRows = db.prepare(`SELECT * FROM ide_agent_memory ORDER BY id ASC`).all();
+            const candidateMap = new Map([[1, projAOnlyRows[0]]]);
+            const hop1Items = [{
+                id: 1,
+                type: 'memory',
+                category: 'decision',
+                content: projAOnlyRows[0].content,
+                tags: projAOnlyRows[0].tags,
+                rawScore: 0.78,
+                score: 0.78,
+                _sessionId: 1
+            }];
+
+            // Item 4: identical projA scores with vs without 12 projB candidates
+            const baseRes = expandMultiHopBridges(db, {
+                rawQuery: 'compare aurora across sessions',
+                queryEmbedding: qVec,
+                hasRealQueryEmbedding: true,
+                distinctiveTerms: ['aurora', 'compare'],
+                distinctiveStems: ['aurora', 'compar'],
+                hop1Items,
+                candidateMap,
+                allCandidateRows: projAOnlyRows,
+                project: 'projA'
+            });
+            const pollutedRes = expandMultiHopBridges(db, {
+                rawQuery: 'compare aurora across sessions',
+                queryEmbedding: qVec,
+                hasRealQueryEmbedding: true,
+                distinctiveTerms: ['aurora', 'compare'],
+                distinctiveStems: ['aurora', 'compar'],
+                hop1Items,
+                candidateMap,
+                allCandidateRows: withProjBRows,
+                project: 'projA'
+            });
+            assert.equal(baseRes.triggered, true);
+            assert.equal(pollutedRes.triggered, true);
+            assert.deepEqual(
+                pollutedRes.bridgeBoostById.get(50),
+                baseRes.bridgeBoostById.get(50),
+                'Foreign projB rows must not alter in-scope projA bridgeScore or bonus'
+            );
+
+            // Item 3: omitted options.project on a project-scoped DB fails closed to project IS NULL
+            const omittedRes = expandMultiHopBridges(db, {
+                rawQuery: 'compare aurora across sessions',
+                queryEmbedding: qVec,
+                hasRealQueryEmbedding: true,
+                distinctiveTerms: ['aurora', 'compare'],
+                distinctiveStems: ['aurora', 'compar'],
+                hop1Items,
+                candidateMap,
+                allCandidateRows: withProjBRows
+            });
+            assert.equal(omittedRes.rescuedRows.length, 0, 'Omitted project on project-scoped DB must not return projA/projB rows');
+            assert.equal(omittedRes.bridgeBoostById.size, 0);
+
+            // Item 6: whitespace-padded project must NOT be trimmed into 'projA'
+            const paddedRes = expandMultiHopBridges(db, {
+                rawQuery: 'compare aurora across sessions',
+                queryEmbedding: qVec,
+                hasRealQueryEmbedding: true,
+                distinctiveTerms: ['aurora', 'compare'],
+                distinctiveStems: ['aurora', 'compar'],
+                hop1Items,
+                candidateMap,
+                allCandidateRows: withProjBRows,
+                project: '  projA  '
+            });
+            assert.equal(paddedRes.bridgeBoostById.has(50), false, 'Whitespace-padded project must not trim/alias to projA');
+        } finally {
+            db.close();
+        }
+
+        // Item 5: explicit project: null FTS rescue filters m.project IS NULL BEFORE LIMIT 80
+        const nullDb = new DatabaseSync(':memory:');
+        try {
+            nullDb.exec(`
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    status TEXT,
+                    supersedes_id INTEGER,
+                    superseded_by INTEGER,
+                    invalidated_reason TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    embedding TEXT,
+                    embedding_blob BLOB
+                );
+                CREATE VIRTUAL TABLE ide_agent_memory_fts USING fts5(content, tags, content='ide_agent_memory', content_rowid='id');
+                CREATE TRIGGER ide_mem_ai AFTER INSERT ON ide_agent_memory BEGIN
+                    INSERT INTO ide_agent_memory_fts(rowid, content, tags) VALUES (new.id, new.content, COALESCE(new.tags, ''));
+                END;
+            `);
+            const qVec = makeAxisVec([[0, 1.0]], { dense: true, seed: 94 });
+            const hop1Vec = makeAxisVec([[0, 0.90], [1, 0.43]], { dense: true, seed: 95 });
+            const bridgeVec = makeAxisVec([[0, 0.72], [2, 0.69]], { dense: true, seed: 96 });
+            const ins = nullDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, embedding_blob) VALUES (?, ?, 'decision', ?, ?, 'ACTIVE', ?)`);
+            // 40 null-project rows to clear store-size gate
+            ins.run(1, null, '[Session 1] USER: aurora uses zephyrcode routing | ASSISTANT: ok', '["session-1"]', encodeEmbeddingBlob(hop1Vec));
+            for (let i = 2; i <= 40; i++) {
+                ins.run(i, null, `[Session ${i}] USER: routine null note ${i} | ASSISTANT: ok`, `["session-${i}"]`, encodeEmbeddingBlob(makeAxisVec([[10 + (i % 50), 1.0]], { dense: true, seed: i })));
+            }
+            // Lower-BM25 target null-project row #50 (NOT included in allCandidateRows so only FTS can rescue it!)
+            const filler = 'unrelated background prose '.repeat(25);
+            ins.run(50, null, `[Session 50] USER: ${filler} zephyrcode bridge target | ASSISTANT: ok`, '["session-50"]', encodeEmbeddingBlob(bridgeVec));
+            // 85 higher-BM25 foreign rows that would fill LIMIT 80 if m.project IS NULL were applied after LIMIT
+            for (let i = 100; i < 185; i++) {
+                ins.run(i, 'otherProj', `[Session ${i}] USER: zephyrcode zephyrcode zephyrcode bridge | ASSISTANT: ok`, `["session-${i}"]`, encodeEmbeddingBlob(bridgeVec));
+            }
+            const nullRowsWithout50 = nullDb.prepare(`SELECT * FROM ide_agent_memory WHERE project IS NULL AND id != 50 ORDER BY id ASC`).all();
+            const candidateMap = new Map([[1, nullRowsWithout50[0]]]);
+            const hop1Items = [{
+                id: 1,
+                type: 'memory',
+                category: 'decision',
+                content: nullRowsWithout50[0].content,
+                tags: nullRowsWithout50[0].tags,
+                rawScore: 0.78,
+                score: 0.78,
+                _sessionId: 1
+            }];
+            const nullRes = expandMultiHopBridges(nullDb, {
+                rawQuery: 'compare aurora across sessions',
+                queryEmbedding: qVec,
+                hasRealQueryEmbedding: true,
+                distinctiveTerms: ['aurora', 'compare'],
+                distinctiveStems: ['aurora', 'compar'],
+                hop1Items,
+                candidateMap,
+                allCandidateRows: nullRowsWithout50,
+                project: null
+            });
+            assert.equal(nullRes.ok, true);
+            assert.equal(nullRes.triggered, true);
+            assert.ok(
+                nullRes.rescuedRows.some(r => Number(r.id) === 50),
+                'project: null FTS rescue must apply AND m.project IS NULL before LIMIT 80 so row #50 is not starved by 85 foreign rows'
+            );
+            assert.equal(
+                nullRes.rescuedRows.some(r => r.project !== null),
+                false,
+                'project: null FTS rescue must never return non-null project rows'
+            );
+        } finally {
+            nullDb.close();
         }
     });
 });

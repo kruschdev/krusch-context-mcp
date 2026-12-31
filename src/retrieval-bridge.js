@@ -6,7 +6,7 @@
  * projection over pre-decoded 1024d Float32Array blobs (0 extra network calls).
  */
 
-import { getParsedEmbedding, decodeEmbeddingBlob, cosineSimilarity, searchMemoryFts } from './sqlite-engine.js';
+import { getParsedEmbedding, decodeEmbeddingBlob, cosineSimilarity, searchMemoryFts, buildFtsMatchQuery } from './sqlite-engine.js';
 import { calibrateQuerySimilarity } from './embedding-helper.js';
 import { parseSessionId } from './text-utils.js';
 import {
@@ -630,15 +630,14 @@ export function expandMultiHopBridges(db, options = {}) {
 
     const baseSafeSelectCols = validateSelectCols(selectCols);
     const eligibilityFn = typeof isRowEligible === 'function' ? isRowEligible : null;
-    const hasExplicitProjectOpt = Boolean(options && typeof options === 'object' && options.project !== undefined);
-    const scopeProject = (typeof project === 'string' && project.trim()) ? project.trim() : null;
+    const scopeProject = (typeof project === 'string' && project.length > 0) ? project : null;
     let dbHasProjCol = false;
     try {
         dbHasProjCol = hasMemoryProjectColumn(db);
     } catch {
         return makeNonTriggered(false);
     }
-    const enforceProjectScope = Boolean(dbHasProjCol && (scopeProject || hasExplicitProjectOpt));
+    const enforceProjectScope = dbHasProjCol;
     const safeSelectCols = (enforceProjectScope && !baseSafeSelectCols.split(',').map(c => c.trim()).includes('project'))
         ? `project, ${baseSafeSelectCols}`
         : baseSafeSelectCols;
@@ -650,11 +649,15 @@ export function expandMultiHopBridges(db, options = {}) {
             : row.project === null;
     };
 
+    const scopedCandidateRows = enforceProjectScope
+        ? (Array.isArray(allCandidateRows) ? allCandidateRows.filter(isRowProjectAllowed) : [])
+        : (Array.isArray(allCandidateRows) ? allCandidateRows : []);
+
     // Gate 1: Store size, real query embedding, and sequence-order guard
     if (
         !db ||
         !Array.isArray(allCandidateRows) ||
-        allCandidateRows.length < 40 ||
+        scopedCandidateRows.length < 40 ||
         hasRealQueryEmbedding !== true ||
         isSequenceOrderQuery(rawQuery) ||
         !Array.isArray(hop1Items) ||
@@ -687,7 +690,7 @@ export function expandMultiHopBridges(db, options = {}) {
         distinctiveTerms,
         distinctiveStems,
         hop1Items: sortedHop1,
-        allCandidateRows,
+        allCandidateRows: scopedCandidateRows,
         maxBridgeTerms: 6
     });
 
@@ -704,8 +707,8 @@ export function expandMultiHopBridges(db, options = {}) {
         if (sid !== null) hop1Sessions.add(sid);
     }
     const storeSessions = new Set();
-    for (let i = 0; i < allCandidateRows.length; i++) {
-        const sid = resolveSessionId(allCandidateRows[i]);
+    for (let i = 0; i < scopedCandidateRows.length; i++) {
+        const sid = resolveSessionId(scopedCandidateRows[i]);
         if (sid !== null) storeSessions.add(sid);
     }
 
@@ -799,14 +802,43 @@ export function expandMultiHopBridges(db, options = {}) {
     // Hop-2 Step 3: Query SQLite via FTS5 (active rows only) + scan disjoint-session rows in allCandidateRows
     const hop2Pool = new Map();
     let dbError = false;
-    const ftsRows = searchMemoryFts(db, allBridgeTerms, {
-        includeSuperseded: false,
-        includeAllActive: true,
-        category: normCategory,
-        project: scopeProject,
-        selectCols: safeSelectCols,
-        limit: 80
-    });
+    let ftsRows = null;
+    if (enforceProjectScope && !scopeProject) {
+        try {
+            const matchExpr = buildFtsMatchQuery(allBridgeTerms);
+            if (matchExpr) {
+                const qualCols = safeSelectCols.split(',').map(c => c.trim()).filter(Boolean).map(c => `m.${c}`).join(', ');
+                let nullFtsSql = `
+                    SELECT ${qualCols}, (-bm25(ide_agent_memory_fts, 1.0, 0.5)) AS _fts_score
+                    FROM ide_agent_memory_fts
+                    JOIN ide_agent_memory m ON m.id = ide_agent_memory_fts.rowid
+                    WHERE ide_agent_memory_fts MATCH ?
+                      AND m.status = 'ACTIVE'
+                      AND m.project IS NULL
+                `;
+                const nullFtsParams = [matchExpr];
+                if (normCategory) {
+                    nullFtsSql += ` AND m.category = ?`;
+                    nullFtsParams.push(normCategory);
+                }
+                nullFtsSql += ` ORDER BY _fts_score DESC, m.id DESC LIMIT 80`;
+                ftsRows = db.prepare(nullFtsSql).all(...nullFtsParams);
+            } else {
+                ftsRows = [];
+            }
+        } catch {
+            ftsRows = null;
+        }
+    } else {
+        ftsRows = searchMemoryFts(db, allBridgeTerms, {
+            includeSuperseded: false,
+            includeAllActive: true,
+            category: normCategory,
+            project: scopeProject,
+            selectCols: safeSelectCols,
+            limit: 80
+        });
+    }
 
     if (Array.isArray(ftsRows)) {
         for (const ftsRow of ftsRows) {
@@ -871,8 +903,8 @@ export function expandMultiHopBridges(db, options = {}) {
     }
 
     const allBridgePairs = [...uncoveredPairs, ...entityPairs];
-    for (let i = 0; i < allCandidateRows.length; i++) {
-        const row = allCandidateRows[i];
+    for (let i = 0; i < scopedCandidateRows.length; i++) {
+        const row = scopedCandidateRows[i];
         const numId = Number(row?.id);
         if (!Number.isFinite(numId) || excludedHop1Ids.has(numId) || hop2Pool.has(numId)) continue;
         if (row.status && row.status !== 'ACTIVE') continue;
