@@ -1371,6 +1371,61 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R12 FP failed: ${snippet}`);
         }
     });
+
+    await t.test('20. R13-L1 regressions: masked union/intersect, as/satisfies logical tails, class extends rejection, paren cache assertions, indexed/union type params, and property-name primitives', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        const falseNegativeFixes = [
+            // Carbon P1-1: masked union/intersection ignores string contents
+            'res.writeHead(200, ["X", a<b, "Content-Type", "x | string">(0) ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", "x & number">(0) ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", "a | string">(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", ("x | string")>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", "foo\\" | \\"bar">(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Carbon P1-3: class ... extends ... and comma-reset hasExtends
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (class A extends B {}, fast ? 0 : 1)>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", class A extends B {} >(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Astra #2: logical fallback preserves header alignment
+            'res.writeHead(200, ["X", read<Config, T, "Cache-Control", Policy>(cfg) || "default", "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            // Astra #5: parenthesized runtime cache assertions are not swallowed
+            'res.writeHead(200, ["X", a<b, "Cache-Control", ("no-cache" as const), "Y", c>(0), "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", ("no-cache" satisfies string), "Y", c>(0), "Content-Type", "text/event-stream"]);',
+            // Astra #6: property access named after primitive type does not trigger TS union/intersection
+            'res.writeHead(200, ["X", a<b, "Content-Type", (cfg?.number & 1)>(0) ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);',
+            // Control: mapped-type `as` inside `{ ... }` (cDepth > 0) stays valid TS generic
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<{ [K in keyof T as string]: number }, string>(cfg)]]);'
+        ];
+        for (const snippet of falseNegativeFixes) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R13 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R13 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R13 FN failed: ${snippet}`);
+        }
+
+        const falsePositiveFixes = [
+            // Carbon P1-2: as/satisfies + non-ternary logical tail
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Other>(cfg) as string || "default", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Other>(cfg) satisfies string || "default", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Other>(cfg) as string && obj?.val, "Content-Type", "text/event-stream"]);',
+            // Astra #1: generic call with logical fallback without cache directive
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Policy>(cfg) || "default", "Content-Type", "text/event-stream"]);',
+            // Astra #3: indexed access with type parameter
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Config[K]>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            // Astra #4: PascalCase union and intersection type args
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", A | B>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", A & B>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of falsePositiveFixes) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R13 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R13 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R13 FP failed: ${snippet}`);
+        }
+    });
 });
 
 
