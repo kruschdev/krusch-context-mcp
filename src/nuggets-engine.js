@@ -11,7 +11,10 @@ import {
     withGlobalNuggetLock,
     nextGlobalNuggetOpGen,
     nextGlobalNuggetOpTs,
-    recordGlobalNuggetAckOpWithStatus
+    recordGlobalNuggetAckOpWithStatus,
+    extractPgUpdatedAtText,
+    recordPendingGlobalNuggetAck,
+    reconcilePendingGlobalNuggetAcks
 } from './sqlite-engine.js';
 import { getStorageMode } from './storage-adapter.js';
 import { detectCurrentProject, assertValidExplicitProject, MAX_PROJECT_NAME_LENGTH } from './project-helper.js';
@@ -284,6 +287,9 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
         let preSnapshot = null;
         let preTombstone = null;
         let forgetGenBefore = getNuggetForgetGen(snapDb, pgProject, key);
+        if (pgProject === null) {
+            try { reconcilePendingGlobalNuggetAcks(snapDb); } catch {}
+        }
         const opGen = pgProject === null ? nextGlobalNuggetOpGen(snapDb) : 0;
         const opTs = pgProject === null ? nextGlobalNuggetOpTs(key, snapDb) : new Date().toISOString();
         const hadInitialLocalSnapshot = Boolean(cacheProject && localDb && isSqliteDbOpen(localDb));
@@ -317,8 +323,8 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                                 value = EXCLUDED.value,
                                 kind = EXCLUDED.kind,
                                 embedding = EXCLUDED.embedding,
-                                updated_at = GREATEST(CURRENT_TIMESTAMP, EXCLUDED.updated_at, COALESCE(ide_agent_nuggets.updated_at, '-infinity'::timestamptz))
-                            RETURNING id, updated_at
+                                updated_at = GREATEST(CURRENT_TIMESTAMP, EXCLUDED.updated_at, COALESCE(ide_agent_nuggets.updated_at + interval '1 microsecond', '-infinity'::timestamptz))
+                            RETURNING id, updated_at::text AS updated_at_text, updated_at
                         `, [pgProject, key, resolvedValue, kind, embeddingStr, opTs]);
                     } catch (tsColErr) {
                         if (tsColErr?.code !== '42703') throw tsColErr;
@@ -339,7 +345,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                         RETURNING id
                     `, [pgProject, key, resolvedValue, kind, embeddingStr]);
                 }
-                remoteUpdatedAt = upsertRes?.rows?.[0]?.updated_at ?? null;
+                remoteUpdatedAt = extractPgUpdatedAtText(upsertRes?.rows?.[0]);
             } catch (conflictErr) {
                 if (conflictErr?.code !== '42P10') throw conflictErr;
                 let legacyRes;
@@ -353,9 +359,9 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                                 value = EXCLUDED.value,
                                 kind = EXCLUDED.kind,
                                 embedding = EXCLUDED.embedding,
-                                updated_at = GREATEST(CURRENT_TIMESTAMP, EXCLUDED.updated_at, COALESCE(ide_agent_nuggets.updated_at, '-infinity'::timestamptz))
+                                updated_at = GREATEST(CURRENT_TIMESTAMP, EXCLUDED.updated_at, COALESCE(ide_agent_nuggets.updated_at + interval '1 microsecond', '-infinity'::timestamptz))
                             WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
-                            RETURNING id, updated_at
+                            RETURNING id, updated_at::text AS updated_at_text, updated_at
                         `, [pgProject, key, resolvedValue, kind, embeddingStr, opTs]);
                     } catch (tsColErr) {
                         if (tsColErr?.code !== '42703') throw tsColErr;
@@ -383,7 +389,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                     dupErr.code = '23505';
                     throw dupErr;
                 }
-                remoteUpdatedAt = legacyRes?.rows?.[0]?.updated_at ?? null;
+                remoteUpdatedAt = extractPgUpdatedAtText(legacyRes?.rows?.[0]);
             }
         } catch (err) {
             pgErr = err;
@@ -397,7 +403,13 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
 
         if (!pgErr) {
             if (pgProject === null) {
-                recordGlobalNuggetAckOpWithStatus(key, 'remember', opGen, opTs, remoteUpdatedAt, snapDb);
+                const ackRes = recordGlobalNuggetAckOpWithStatus(key, 'remember', opGen, opTs, remoteUpdatedAt, snapDb);
+                if (!ackRes?.persisted) {
+                    const ackTargetDb = (snapDb && isSqliteDbOpen(snapDb))
+                        ? snapDb
+                        : await ensureOpenProjectDb(localDb, cacheProject, { hydrate: false });
+                    recordPendingGlobalNuggetAck(key, 'remember', opGen, opTs, remoteUpdatedAt, ackTargetDb);
+                }
             }
             // Refresh local SQLite cache using non-hydrating reopen inside withDbSyncLock
             // to prevent AB-BA deadlocks and self-deadlock on cached closed handles.
@@ -932,6 +944,9 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
     // and persist tombstone until PG delete is acknowledged.
     let candidateDb = initialDb;
     const runForgetAttempt = async (activeDb) => {
+        if (targetProject === null) {
+            try { reconcilePendingGlobalNuggetAcks(activeDb); } catch {}
+        }
         const opGen = targetProject === null ? nextGlobalNuggetOpGen(activeDb) : 0;
         const opTs = targetProject === null ? nextGlobalNuggetOpTs(key, activeDb) : new Date().toISOString();
         bumpNuggetForgetGen(activeDb, targetProject, key);
@@ -968,6 +983,9 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
                 if (targetProject === null) {
                     const ackRes = recordGlobalNuggetAckOpWithStatus(key, 'forget', opGen, opTs, null, activeDb);
                     ackPersisted = Boolean(ackRes?.persisted);
+                    if (!ackPersisted) {
+                        recordPendingGlobalNuggetAck(key, 'forget', opGen, opTs, null, activeDb);
+                    }
                 }
                 if (ackPersisted) {
                     const postDeleteDb = await ensureOpenProjectDb(activeDb, sqliteLookupProject, { hydrate: false });
