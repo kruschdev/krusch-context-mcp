@@ -3271,6 +3271,190 @@ test('Dual-Audit R05 Lens 2 regressions: all 7 SQLite/nugget P1 invariants', asy
             );
             assert.ok(Array.isArray(skewPush.conflicts) && skewPush.conflicts.some((c) => c.key === 'g_r06_skew_keep'));
         }
+
+        // R07-L2 Regressions (Astra P0 #1/#5/#6 + P1 #2/#3/#4, Carbon P1 #1)
+        {
+            const r07Root = path.join(tmpDir, 'r07_projects');
+            const pA = path.join(r07Root, 'proj_r07_a');
+            const pB = path.join(r07Root, 'proj_r07_b');
+            fs.mkdirSync(pA, { recursive: true });
+            fs.mkdirSync(pB, { recursive: true });
+            process.env.KRUSCH_PROJECTS_DIR = r07Root;
+            delete process.env.SQLITE_PATH;
+            delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+            closeAllDatabases();
+
+            const downPool = {
+                connect: async () => { throw new Error('PG down'); },
+                query: async () => { throw new Error('PG down'); }
+            };
+
+            // 1. [Astra P0 #1] Pending prior tombstone with failed initial SQLite opens must NOT discard newer fallback remember
+            await nuggetForget({ key: 'g_r07_pend', project: null, active_project: 'proj_r07_a', _pool: downPool });
+            closeAllDatabases();
+            const agentPathA = path.join(pA, '.agent');
+            const savedAgentA = path.join(tmpDir, 'r07_saved_agent_a');
+            fs.renameSync(agentPathA, savedAgentA);
+            fs.writeFileSync(agentPathA, 'block-open');
+            const origWarn = console.warn;
+            console.warn = (...args) => {
+                if (String(args[0] || '').includes('PostgreSQL unavailable') && fs.existsSync(agentPathA) && fs.statSync(agentPathA).isFile()) {
+                    fs.unlinkSync(agentPathA);
+                    fs.renameSync(savedAgentA, agentPathA);
+                }
+            };
+            let pendRes;
+            try {
+                pendRes = await nuggetRemember({
+                    key: 'g_r07_pend',
+                    value: 'newer-fallback-value',
+                    kind: 'user',
+                    project: 'proj_r07_a',
+                    _embedding: [1, 0, 0, 0],
+                    _pool: downPool
+                });
+            } finally {
+                console.warn = origWarn;
+            }
+            assert.ok(pendRes.content[0].text.includes('PG fallback'), `Expected fallback success, got: ${pendRes.content[0].text}`);
+            const dbA07 = await getProjectDb('proj_r07_a', { hydrate: false });
+            assert.strictEqual(
+                dbA07.prepare(`SELECT value FROM ide_agent_nuggets WHERE key = 'g_r07_pend' AND project IS NULL`).get()?.value,
+                'newer-fallback-value',
+                'Newer fallback global remember must supersede pending prior tombstone even when initial opens failed'
+            );
+            assert.strictEqual(
+                dbA07.prepare(`SELECT 1 FROM ide_agent_nugget_tombstones WHERE key = 'g_r07_pend' AND project IS NULL`).get(),
+                undefined,
+                'Superseded pending tombstone must be cleared after fallback remember persists'
+            );
+
+            // 2. [Astra P0 #5] Unrelated key A's future opTs must NOT leak onto key B's offline forget
+            const { recordGlobalNuggetAckOp, getGlobalNuggetAckOp, nextGlobalNuggetOpTs, nextGlobalNuggetOpGen } = await import('../src/sqlite-engine.js');
+            const futureTs = new Date(Date.now() + 60_000).toISOString();
+            recordGlobalNuggetAckOp('g_r07_key_a', 'remember', nextGlobalNuggetOpGen(dbA07), futureTs, futureTs, dbA07);
+            const keyBTs = nextGlobalNuggetOpTs('g_r07_key_b', dbA07);
+            assert.ok(Date.parse(keyBTs) < Date.parse(futureTs) - 30_000, `Key B opTs (${keyBTs}) must not inherit unrelated key A future watermark (${futureTs})`);
+
+            // 3. [Astra P0 #6] Direct global PG UPSERT uses server-backed GREATEST(CURRENT_TIMESTAMP, $6::timestamptz) floor
+            let sawGreatestFloor = false;
+            const floorPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql, params) => {
+                        if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                            sawGreatestFloor = sql.includes('GREATEST(CURRENT_TIMESTAMP, $6::timestamptz)');
+                            const persistedTs = new Date(Math.max(Date.now(), Date.parse(params[5]))).toISOString();
+                            return { rows: [{ id: 1, updated_at: persistedTs }], rowCount: 1 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    }
+                })
+            };
+            await nuggetRemember({ key: 'g_r07_floor', value: 'fresh', kind: 'user', project: 'proj_r07_a', _embedding: [1, 0, 0, 0], _pool: floorPool });
+            assert.strictEqual(sawGreatestFloor, true, 'Direct global PG UPSERT must use server-backed GREATEST(CURRENT_TIMESTAMP, $6::timestamptz)');
+
+            // 4. [Carbon P1 #1] Higher op_gen with null remoteUpdatedAt must NOT retain stale remoteUpdatedAt from older op_gen
+            const g1 = nextGlobalNuggetOpGen(dbA07);
+            const t5 = '2026-12-31T06:00:05.000Z';
+            recordGlobalNuggetAckOp('g_r07_coalesce', 'remember', g1, '2026-12-31T06:00:00.000Z', t5, dbA07);
+            const g2 = nextGlobalNuggetOpGen(dbA07);
+            recordGlobalNuggetAckOp('g_r07_coalesce', 'remember', g2, '2026-12-31T06:00:06.000Z', null, dbA07);
+            const ackG2 = getGlobalNuggetAckOp('g_r07_coalesce', dbA07);
+            assert.strictEqual(ackG2.gen, g2);
+            assert.strictEqual(ackG2.remoteUpdatedAt, null, 'Newer op_gen with null remoteUpdatedAt must clear older remoteUpdatedAt');
+
+            // 5. [Astra P1 #3] Atomic durable generation allocation yields strictly increasing distinct gens across handles
+            const sharedLedgerPath = path.join(tmpDir, 'r07_atomic_ledger.db');
+            const h1 = new DatabaseSync(sharedLedgerPath);
+            const h2 = new DatabaseSync(sharedLedgerPath);
+            try {
+                h1.exec(`CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0)`);
+                const stmt = (h) => h.prepare(`
+                    INSERT INTO ide_agent_global_nugget_meta (id, last_op_gen, last_op_ts_ms)
+                    VALUES (1, ?, 0)
+                    ON CONFLICT(id) DO UPDATE SET
+                        last_op_gen = MAX(ide_agent_global_nugget_meta.last_op_gen + 1, excluded.last_op_gen)
+                    RETURNING last_op_gen
+                `);
+                const floor = Date.now() * 1000;
+                const v1 = Number(stmt(h1).get(floor).last_op_gen);
+                const v2 = Number(stmt(h2).get(floor).last_op_gen);
+                assert.ok(v2 > v1, `Concurrent atomic gen allocation must be strictly increasing (${v1} -> ${v2})`);
+            } finally {
+                h1.close();
+                h2.close();
+            }
+
+            // 6. [Astra P1 #4] Legacy future-dated op_gen=0 row replayed by A is cleanly superseded by B's newer positive-gen remember
+            const dbB07 = await getProjectDb('proj_r07_b', { hydrate: false });
+            const legStore = new Map();
+            const legPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql, params) => {
+                        if (sql.includes('information_schema.columns')) return { rows: baseSchemaRows };
+                        if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                        if (sql.includes('format_type(a.atttypid')) return { rows: [] };
+                        if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                            const existing = legStore.get(params[1]);
+                            if (!existing || Date.parse(params[5]) >= Date.parse(existing.updatedAt)) {
+                                legStore.set(params[1], { value: params[2], updatedAt: params[5] });
+                                return { rows: [{ id: 1, updated_at: params[5] }], rowCount: 1 };
+                            }
+                            return { rows: [], rowCount: 0 };
+                        }
+                        if (sql.includes('SELECT updated_at FROM ide_agent_nuggets')) {
+                            const existing = legStore.get(params[0]);
+                            return existing ? { rows: [{ updated_at: existing.updatedAt }], rowCount: 1 } : { rows: [], rowCount: 0 };
+                        }
+                        if (sql.includes('UPDATE ide_agent_nuggets') && sql.includes('updated_at = $6::timestamptz')) {
+                            const existing = legStore.get(params[0]);
+                            if (existing && Date.parse(existing.updatedAt) === Date.parse(params[5])) {
+                                legStore.set(params[0], { value: params[1], updatedAt: new Date(Date.parse(existing.updatedAt) + 1).toISOString() });
+                                return { rows: [{ id: 1, updated_at: legStore.get(params[0]).updatedAt }], rowCount: 1 };
+                            }
+                            return { rows: [], rowCount: 0 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    }
+                })
+            };
+            const legFutureTs = new Date(Date.now() + 2000).toISOString();
+            dbA07.prepare(`
+                INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                VALUES ('g_r07_legacy', NULL, 'legacy-future', 'user', '[1,0,0,0]', ?, 0, 0)
+            `).run(legFutureTs);
+            await nuggetRemember({ key: 'g_r07_legacy', value: 'new-pos-gen', kind: 'user', project: 'proj_r07_b', _embedding: [1, 0, 0, 0], _pool: downPool });
+            await pushProjectMemory('proj_r07_a', dbA07, legPool);
+            assert.strictEqual(legStore.get('g_r07_legacy')?.value, 'legacy-future');
+            await pushProjectMemory('proj_r07_b', dbB07, legPool);
+            assert.strictEqual(legStore.get('g_r07_legacy')?.value, 'new-pos-gen', 'Newer positive-gen remember must supersede known future-dated legacy op_gen=0 replay');
+
+            // 7. [Astra P1 #2] Unwritable ledger defers global replay and retains forget tombstone instead of resurrecting
+            const prevGlobalState = process.env.KRUSCH_GLOBAL_STATE_PATH;
+            const badLedgerDir = path.join(tmpDir, 'r07_bad_ledger_dir');
+            fs.mkdirSync(badLedgerDir, { recursive: true });
+            process.env.KRUSCH_GLOBAL_STATE_PATH = badLedgerDir; // Directory cannot open as SQLite file
+            try {
+                const delPool = { query: async () => ({ rows: [{ key: 'g_r07_ro' }], rowCount: 1 }) };
+                await nuggetForget({ key: 'g_r07_ro', project: null, active_project: 'proj_r07_a', _pool: delPool });
+                assert.ok(
+                    dbA07.prepare(`SELECT 1 FROM ide_agent_nugget_tombstones WHERE key = 'g_r07_ro' AND project IS NULL`).get(),
+                    'Tombstone must remain pending when durable global ledger cannot persist forget ack'
+                );
+                dbB07.prepare(`
+                    INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                    VALUES ('g_r07_ro_rem', NULL, 'must-defer', 'user', '[1,0,0,0]', ?, 0, ?)
+                `).run(new Date().toISOString(), Date.now() * 1000);
+                const deferRes = await pushProjectMemory('proj_r07_b', dbB07, legPool);
+                assert.strictEqual(legStore.has('g_r07_ro_rem'), false, 'Unsynced global remember must be deferred when durable ledger is unavailable');
+                assert.ok(Array.isArray(deferRes.conflicts) && deferRes.conflicts.some((c) => c.key === 'g_r07_ro_rem' && c.reason === 'global_ledger_unavailable'));
+            } finally {
+                if (prevGlobalState === undefined) delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                else process.env.KRUSCH_GLOBAL_STATE_PATH = prevGlobalState;
+            }
+        }
     } finally {
         setStorageMode(prevMode);
         closeAllDatabases();

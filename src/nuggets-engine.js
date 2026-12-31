@@ -11,7 +11,7 @@ import {
     withGlobalNuggetLock,
     nextGlobalNuggetOpGen,
     nextGlobalNuggetOpTs,
-    recordGlobalNuggetAckOp
+    recordGlobalNuggetAckOpWithStatus
 } from './sqlite-engine.js';
 import { getStorageMode } from './storage-adapter.js';
 import { detectCurrentProject, assertValidExplicitProject, MAX_PROJECT_NAME_LENGTH } from './project-helper.js';
@@ -134,18 +134,29 @@ function readNuggetTombstoneSnapshot(localDb, key, scopeProject) {
     if (!localDb) return null;
     try {
         return scopeProject !== null && scopeProject !== undefined
-            ? (localDb.prepare(`SELECT rowid AS _rowid, deleted_at FROM ide_agent_nugget_tombstones WHERE key = ? AND project = ? LIMIT 1`).get(key, scopeProject) || null)
-            : (localDb.prepare(`SELECT rowid AS _rowid, deleted_at FROM ide_agent_nugget_tombstones WHERE key = ? AND project IS NULL LIMIT 1`).get(key) || null);
+            ? (localDb.prepare(`SELECT rowid AS _rowid, deleted_at, COALESCE(op_gen, 0) AS op_gen FROM ide_agent_nugget_tombstones WHERE key = ? AND project = ? LIMIT 1`).get(key, scopeProject) || null)
+            : (localDb.prepare(`SELECT rowid AS _rowid, deleted_at, COALESCE(op_gen, 0) AS op_gen FROM ide_agent_nugget_tombstones WHERE key = ? AND project IS NULL LIMIT 1`).get(key) || null);
     } catch {
         return null;
     }
 }
 
-function hasNewerNuggetTombstone(localDb, key, scopeProject, preTombstone) {
+function hasNewerNuggetTombstone(localDb, key, scopeProject, preTombstone, { opGen = 0, hadInitialSnapshot = true } = {}) {
     const curr = readNuggetTombstoneSnapshot(localDb, key, scopeProject);
     if (!curr) return false;
-    if (!preTombstone) return true;
-    return curr._rowid !== preTombstone._rowid || curr.deleted_at !== preTombstone.deleted_at;
+    if (preTombstone) {
+        return (
+            curr._rowid !== preTombstone._rowid ||
+            curr.deleted_at !== preTombstone.deleted_at ||
+            Number(curr.op_gen || 0) !== Number(preTombstone.op_gen || 0)
+        );
+    }
+    // When initial SQLite opens failed, preTombstone was unavailable; only treat a global tombstone
+    // as concurrent if its durable op_gen is strictly newer than this remember's opGen.
+    if (!hadInitialSnapshot && (scopeProject === null || scopeProject === undefined) && opGen > 0) {
+        return Number(curr.op_gen || 0) > opGen;
+    }
+    return true;
 }
 
 function loadPendingNuggetTombstones(localDb, targetProject) {
@@ -275,7 +286,8 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
         let forgetGenBefore = getNuggetForgetGen(snapDb, pgProject, key);
         const opGen = pgProject === null ? nextGlobalNuggetOpGen(snapDb) : 0;
         const opTs = pgProject === null ? nextGlobalNuggetOpTs(key, snapDb) : new Date().toISOString();
-        if (cacheProject && localDb && isSqliteDbOpen(localDb)) {
+        const hadInitialLocalSnapshot = Boolean(cacheProject && localDb && isSqliteDbOpen(localDb));
+        if (hadInitialLocalSnapshot) {
             try {
                 preSnapshot = pgProject !== null
                     ? (localDb.prepare(
@@ -299,9 +311,13 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                     try {
                         upsertRes = await client.query(`
                             INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding, updated_at)
-                            VALUES ($1, $2, $3, $4, $5::vector, $6::timestamptz)
+                            VALUES ($1, $2, $3, $4, $5::vector, GREATEST(CURRENT_TIMESTAMP, $6::timestamptz))
                             ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
-                            SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = EXCLUDED.updated_at
+                            SET project = EXCLUDED.project,
+                                value = EXCLUDED.value,
+                                kind = EXCLUDED.kind,
+                                embedding = EXCLUDED.embedding,
+                                updated_at = GREATEST(CURRENT_TIMESTAMP, EXCLUDED.updated_at, COALESCE(ide_agent_nuggets.updated_at, '-infinity'::timestamptz))
                             RETURNING id, updated_at
                         `, [pgProject, key, resolvedValue, kind, embeddingStr, opTs]);
                     } catch (tsColErr) {
@@ -331,9 +347,13 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                     try {
                         legacyRes = await client.query(`
                             INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding, updated_at)
-                            VALUES ($1, $2, $3, $4, $5::vector, $6::timestamptz)
+                            VALUES ($1, $2, $3, $4, $5::vector, GREATEST(CURRENT_TIMESTAMP, $6::timestamptz))
                             ON CONFLICT (key) DO UPDATE
-                            SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = EXCLUDED.updated_at
+                            SET project = EXCLUDED.project,
+                                value = EXCLUDED.value,
+                                kind = EXCLUDED.kind,
+                                embedding = EXCLUDED.embedding,
+                                updated_at = GREATEST(CURRENT_TIMESTAMP, EXCLUDED.updated_at, COALESCE(ide_agent_nuggets.updated_at, '-infinity'::timestamptz))
                             WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
                             RETURNING id, updated_at
                         `, [pgProject, key, resolvedValue, kind, embeddingStr, opTs]);
@@ -377,7 +397,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
 
         if (!pgErr) {
             if (pgProject === null) {
-                recordGlobalNuggetAckOp(key, 'remember', opGen, opTs, remoteUpdatedAt, snapDb);
+                recordGlobalNuggetAckOpWithStatus(key, 'remember', opGen, opTs, remoteUpdatedAt, snapDb);
             }
             // Refresh local SQLite cache using non-hydrating reopen inside withDbSyncLock
             // to prevent AB-BA deadlocks and self-deadlock on cached closed handles.
@@ -390,7 +410,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                             (pgProject !== null && localDb !== snapDb && getNuggetForgetGen(localDb, pgProject, key) !== 0);
                         const forgottenConcurrently =
                             genChanged ||
-                            hasNewerNuggetTombstone(localDb, key, pgProject, preTombstone);
+                            hasNewerNuggetTombstone(localDb, key, pgProject, preTombstone, { opGen, hadInitialSnapshot: hadInitialLocalSnapshot });
                         if (!forgottenConcurrently) {
                             if (preSnapshot) {
                                 localDb.prepare(`
@@ -471,7 +491,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                 (pgProject !== null && localDb !== snapDb && getNuggetForgetGen(localDb, pgProject, key) !== 0);
             const forgottenConcurrently =
                 genChanged ||
-                hasNewerNuggetTombstone(localDb, key, pgProject, preTombstone);
+                hasNewerNuggetTombstone(localDb, key, pgProject, preTombstone, { opGen, hadInitialSnapshot: hadInitialLocalSnapshot });
             if (!forgottenConcurrently) {
                 localDb.prepare(`
                     INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced, op_gen)
@@ -480,8 +500,9 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                     SET project = excluded.project, value = excluded.value, kind = excluded.kind, embedding = excluded.embedding, updated_at = excluded.updated_at, pg_synced = 0, op_gen = excluded.op_gen
                 `).run(key, pgProject, resolvedValue, kind, embeddingStr, opTs, opGen);
                 clearNuggetTombstone(localDb, key, pgProject);
+                return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/context.db) [PG fallback]: '${key}'` }] };
             }
-            return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/context.db) [PG fallback]: '${key}'` }] };
+            return { content: [{ type: "text", text: `[krusch-context] ⚠️ Nugget '${key}' fallback write skipped because a concurrent forget superseded it.` }] };
         }
         throw pgErr;
     };
@@ -943,12 +964,18 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
                 if (res && res.rowCount > 0) {
                     deletedPg = true;
                 }
+                let ackPersisted = true;
                 if (targetProject === null) {
-                    recordGlobalNuggetAckOp(key, 'forget', opGen, opTs, null, activeDb);
+                    const ackRes = recordGlobalNuggetAckOpWithStatus(key, 'forget', opGen, opTs, null, activeDb);
+                    ackPersisted = Boolean(ackRes?.persisted);
                 }
-                const postDeleteDb = await ensureOpenProjectDb(activeDb, sqliteLookupProject, { hydrate: false });
-                if (postDeleteDb && isSqliteDbOpen(postDeleteDb)) {
-                    clearNuggetTombstone(postDeleteDb, key, targetProject);
+                if (ackPersisted) {
+                    const postDeleteDb = await ensureOpenProjectDb(activeDb, sqliteLookupProject, { hydrate: false });
+                    if (postDeleteDb && isSqliteDbOpen(postDeleteDb)) {
+                        clearNuggetTombstone(postDeleteDb, key, targetProject);
+                    }
+                } else {
+                    pgError = pgError || 'global nugget ledger unavailable for durable forget acknowledgment';
                 }
             } catch (err) {
                 pgError = err?.message || String(err);
