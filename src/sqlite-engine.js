@@ -757,10 +757,11 @@ export function resolveProjectDbPath(projectName) {
  * the underlying file path & inode on cache hits to self-heal rotated/unlinked DBs,
  * enforces LRU eviction, and closes late-resolving handles after closeAllDatabases().
  */
-export async function getProjectDb(projectName) {
+export async function getProjectDb(projectName, options = {}) {
     if (!projectName) {
         projectName = detectCurrentProject() || 'default';
     }
+    const hydrate = options?.hydrate !== false;
 
     const overridePath = resolveSqlitePathOverride();
     const targetDbPath = resolveProjectDbPath(projectName);
@@ -791,7 +792,7 @@ export async function getProjectDb(projectName) {
                 dbCache.set(cacheKey, cached);
                 _pinHandleForTurn(cacheKey);
                 // On shared SQLITE_PATH handles, ensure each project hydrates independently once
-                if (!_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
+                if (hydrate && !_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
                     await _hydrateProjectOnHandle(projectName, cached, cacheKey, _dbCacheGeneration);
                 }
                 return cached;
@@ -802,7 +803,7 @@ export async function getProjectDb(projectName) {
             _clearHydrationStateForCacheKey(cacheKey);
         } else {
             const resolved = await cached;
-            if (resolved && !_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
+            if (hydrate && resolved && !_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
                 await _hydrateProjectOnHandle(projectName, resolved, cacheKey, _dbCacheGeneration);
             }
             return resolved;
@@ -812,7 +813,7 @@ export async function getProjectDb(projectName) {
     const initGen = _dbCacheGeneration;
     const wrappedPromise = (async () => {
         try {
-            const db = await _initProjectDb(projectName, cacheKey, initGen);
+            const db = await _initProjectDb(projectName, cacheKey, initGen, false);
             if (_dbCacheGeneration !== initGen) {
                 if (db && typeof db.close === 'function') {
                     try { db.close(); } catch {}
@@ -843,7 +844,15 @@ export async function getProjectDb(projectName) {
         }
     })();
     dbCache.set(cacheKey, wrappedPromise);
-    return wrappedPromise;
+    const db = await wrappedPromise;
+    if (hydrate && db && _dbCacheGeneration === initGen && !_projectHydrationState.get(_hydrationKey(cacheKey, projectName))?.hydrated) {
+        try {
+            await _hydrateProjectOnHandle(projectName, db, cacheKey, initGen);
+        } catch {
+            // Postgres pull is optional; ignore failure in SQLite standalone mode
+        }
+    }
+    return db;
 }
 
 /**
@@ -955,13 +964,15 @@ export function ensureCanonicalSqliteSchema(db) {
             kind TEXT NOT NULL,
             embedding TEXT,
             pg_synced BOOLEAN DEFAULT 0,
+            op_gen INTEGER DEFAULT 0,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS ide_agent_nugget_tombstones (
             key TEXT NOT NULL,
             project TEXT,
-            deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            op_gen INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS ide_agent_sync_state (
             project TEXT PRIMARY KEY,
@@ -1015,6 +1026,8 @@ export function ensureCanonicalSqliteSchema(db) {
         `ALTER TABLE ide_agent_memory ADD COLUMN pg_superseded_by TEXT;`,
         `ALTER TABLE ide_agent_nuggets ADD COLUMN project TEXT;`,
         `ALTER TABLE ide_agent_nuggets ADD COLUMN pg_synced BOOLEAN DEFAULT 0;`,
+        `ALTER TABLE ide_agent_nuggets ADD COLUMN op_gen INTEGER DEFAULT 0;`,
+        `ALTER TABLE ide_agent_nugget_tombstones ADD COLUMN op_gen INTEGER DEFAULT 0;`,
         `ALTER TABLE ide_agent_sync_state ADD COLUMN has_more INTEGER DEFAULT 0;`,
         `ALTER TABLE auditor_feedback ADD COLUMN project TEXT;`
     ];
@@ -1045,13 +1058,14 @@ export function ensureCanonicalSqliteSchema(db) {
                     kind TEXT NOT NULL,
                     embedding TEXT,
                     pg_synced BOOLEAN DEFAULT 0,
+                    op_gen INTEGER DEFAULT 0,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
                 );
             `);
             db.exec(`
-                INSERT OR IGNORE INTO ide_agent_nuggets (key, project, value, kind, embedding, pg_synced, created_at, updated_at)
-                SELECT key, project, value, kind, embedding, COALESCE(pg_synced, 0), created_at, updated_at
+                INSERT OR IGNORE INTO ide_agent_nuggets (key, project, value, kind, embedding, pg_synced, op_gen, created_at, updated_at)
+                SELECT key, project, value, kind, embedding, COALESCE(pg_synced, 0), COALESCE(op_gen, 0), created_at, updated_at
                 FROM ide_agent_nuggets_legacy_mig;
             `);
             db.exec(`DROP TABLE ide_agent_nuggets_legacy_mig;`);
@@ -1174,6 +1188,9 @@ function _openAndCheckProjectDb(dbPath) {
  * @param {import('node:sqlite').DatabaseSync} db
  */
 function ensureMemorySyncUuids(db) {
+    // Normalize empty-string sync_uuid on mapped legacy rows to SQL NULL so the partial unique index
+    // (WHERE sync_uuid IS NOT NULL) permits multiple legacy rows awaiting remote UUID adoption.
+    db.prepare(`UPDATE ide_agent_memory SET sync_uuid = NULL WHERE sync_uuid = '' AND pg_id IS NOT NULL`).run();
     const missing = db.prepare(`SELECT id FROM ide_agent_memory WHERE (sync_uuid IS NULL OR sync_uuid = '') AND pg_id IS NULL`).all();
     if (missing.length === 0) return;
     const upd = db.prepare(`UPDATE ide_agent_memory SET sync_uuid = ? WHERE id = ? AND (sync_uuid IS NULL OR sync_uuid = '') AND pg_id IS NULL`);
@@ -1187,7 +1204,7 @@ function ensureMemorySyncUuids(db) {
 /**
  * Internal: Creates, migrates, and seeds a project SQLite database.
  */
-async function _initProjectDb(projectName, cacheKey = null, initGen = _dbCacheGeneration) {
+async function _initProjectDb(projectName, cacheKey = null, initGen = _dbCacheGeneration, hydrate = true) {
     const overridePath = resolveSqlitePathOverride();
     const repoPath = overridePath ? null : resolveProjectPath(projectName);
     let dbPath = overridePath || path.join(repoPath, '.agent', 'context.db');
@@ -1283,11 +1300,13 @@ async function _initProjectDb(projectName, cacheKey = null, initGen = _dbCacheGe
     }
 
     // Synchronous read-ahead + per-(db, project) hydration & dirty push retry on reopen
-    const resolvedCacheKey = cacheKey || _canonicalizeDbCacheKey(dbPath);
-    try {
-        await _hydrateProjectOnHandle(projectName, db, resolvedCacheKey, initGen);
-    } catch {
-        // Postgres pull is optional; ignore failure in SQLite standalone mode
+    if (hydrate) {
+        const resolvedCacheKey = cacheKey || _canonicalizeDbCacheKey(dbPath);
+        try {
+            await _hydrateProjectOnHandle(projectName, db, resolvedCacheKey, initGen);
+        } catch {
+            // Postgres pull is optional; ignore failure in SQLite standalone mode
+        }
     }
     
     return db;
@@ -1474,6 +1493,45 @@ const _dbSyncLocks = new WeakMap();
 const _pushLocks = new Map();
 export const GLOBAL_NUGGET_LOCK_KEY = '__krusch_global_nugget__';
 let _globalNuggetLockChain = Promise.resolve();
+let _globalNuggetOpSeq = 0;
+const _globalNuggetAckOp = new Map();
+
+/**
+ * Allocates a process-wide monotonic generation for global (project IS NULL) nugget writes and tombstones.
+ * @returns {number}
+ */
+export function nextGlobalNuggetOpGen() {
+    _globalNuggetOpSeq += 1;
+    return _globalNuggetOpSeq;
+}
+
+/**
+ * Records an acknowledged (committed to PG) global nugget operation for a key so stale queued writes
+ * or tombstones in other project DBs cannot resurrect forgotten keys or erase newer writes on replay.
+ * @param {string} key
+ * @param {'remember'|'forget'} op
+ * @param {number} [opGen]
+ * @returns {number}
+ */
+export function recordGlobalNuggetAckOp(key, op, opGen) {
+    const numeric = Number(opGen);
+    const gen = Number.isFinite(numeric) && numeric > 0 ? numeric : nextGlobalNuggetOpGen();
+    if (gen > _globalNuggetOpSeq) _globalNuggetOpSeq = gen;
+    const prev = _globalNuggetAckOp.get(key);
+    if (!prev || gen >= prev.gen) {
+        _globalNuggetAckOp.set(key, { gen, op });
+    }
+    return gen;
+}
+
+/**
+ * Returns the latest acknowledged global nugget operation recorded for a key, or null.
+ * @param {string} key
+ * @returns {{ gen: number, op: 'remember' | 'forget' } | null}
+ */
+export function getGlobalNuggetAckOp(key) {
+    return _globalNuggetAckOp.get(key) || null;
+}
 
 /**
  * Process-wide mutex serializing all global (project IS NULL) nugget writes, forgets,
@@ -2782,7 +2840,9 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
         const dirtyUpdates = [];
         const dimClearedEntries = [];
         const nuggetUpdates = [];
+        const staleGlobalNuggetDeletes = [];
         const clearedTombstones = [];
+        const committedGlobalOps = [];
         const conflicts = [];
         const skippedRows = [];
         let spSeq = 0;
@@ -2813,11 +2873,24 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
 
         const validDirtyMems = [];
         const mismatchedDirtyMems = [];
+        const persistMismatchUuid = db.prepare(`UPDATE ide_agent_memory SET sync_uuid = ? WHERE id = ? AND (sync_uuid IS NULL OR sync_uuid = '')`);
+        const readRowUuid = db.prepare(`SELECT sync_uuid FROM ide_agent_memory WHERE id = ?`);
         for (const mem of dirtyMems) {
             const pgIdParam = normalizePgIdParam(mem.pg_id, schema.idIsUuid);
             if (pgIdParam !== null) {
                 validDirtyMems.push({ ...mem, pgIdParam });
             } else {
+                // Incompatible-ID dirty rows enter the INSERT path, so persist a durable sync_uuid
+                // beforehand to keep lost-ack retries idempotent via ON CONFLICT (sync_uuid).
+                if (!mem.sync_uuid) {
+                    const retryUuid = crypto.randomUUID();
+                    const updRes = persistMismatchUuid.run(retryUuid, mem.id);
+                    if (updRes && updRes.changes > 0) {
+                        mem.sync_uuid = retryUuid;
+                    } else {
+                        mem.sync_uuid = readRowUuid.get(mem.id)?.sync_uuid || retryUuid;
+                    }
+                }
                 mismatchedDirtyMems.push(mem);
             }
         }
@@ -3285,12 +3358,26 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
         let pendingTombstones = [];
         try {
             pendingTombstones = db.prepare(
-                `SELECT key, project FROM ide_agent_nugget_tombstones WHERE project = ? OR project IS NULL`
+                `SELECT key, project, deleted_at, COALESCE(op_gen, 0) AS op_gen FROM ide_agent_nugget_tombstones WHERE project = ? OR project IS NULL`
             ).all(projectName);
         } catch {}
         const tombstonedScopeKeys = new Set();
         for (const tomb of pendingTombstones) {
             const tombProj = tomb.project ?? null;
+            const tombOpGen = Number(tomb.op_gen || 0);
+            if (tombProj === null) {
+                const ack = getGlobalNuggetAckOp(tomb.key);
+                if (ack && tombOpGen < ack.gen) {
+                    clearedTombstones.push({
+                        key: tomb.key,
+                        project: null,
+                        staleOnly: true,
+                        deletedAt: tomb.deleted_at ?? null,
+                        opGen: tombOpGen
+                    });
+                    continue;
+                }
+            }
             tombstonedScopeKeys.add(`${tombProj ?? ''}::${tomb.key}`);
             const sp = `sp_push_row_${++spSeq}`;
             try {
@@ -3298,7 +3385,28 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                 if (tombProj !== null) {
                     await client.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project = $2`, [tomb.key, tombProj]);
                 } else {
-                    await client.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL`, [tomb.key]);
+                    const tombIso = safeIsoTimestamp(tomb.deleted_at, null);
+                    const delRes = tombIso
+                        ? await client.query(
+                            `DELETE FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL AND updated_at <= $2::timestamptz`,
+                            [tomb.key, tombIso]
+                        )
+                        : await client.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL`, [tomb.key]);
+                    if (delRes && delRes.rowCount > 0) {
+                        committedGlobalOps.push({ key: tomb.key, op: 'forget', opGen: tombOpGen });
+                    } else if (tombOpGen > 0) {
+                        let pgStillPresent = false;
+                        if (tombIso) {
+                            const existsRes = await client.query(
+                                `SELECT 1 FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL LIMIT 1`,
+                                [tomb.key]
+                            );
+                            pgStillPresent = Boolean(existsRes && (existsRes.rowCount > 0 || (Array.isArray(existsRes.rows) && existsRes.rows.length > 0)));
+                        }
+                        if (!pgStillPresent) {
+                            committedGlobalOps.push({ key: tomb.key, op: 'forget', opGen: tombOpGen });
+                        }
+                    }
                 }
                 await client.query(`RELEASE SAVEPOINT ${sp}`);
                 clearedTombstones.push({ key: tomb.key, project: tombProj });
@@ -3315,17 +3423,32 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
 
         // 2b. Push unsynced project nuggets (exact project = ?) and global nuggets (project IS NULL) separately without coercion
         const unsyncedProjectNugs = db.prepare(
-            `SELECT key, project, value, kind, embedding, updated_at FROM ide_agent_nuggets WHERE pg_synced = 0 AND project = ?`
+            `SELECT key, project, value, kind, embedding, updated_at, COALESCE(op_gen, 0) AS op_gen FROM ide_agent_nuggets WHERE pg_synced = 0 AND project = ?`
         ).all(projectName);
         const unsyncedGlobalNugs = db.prepare(
-            `SELECT key, project, value, kind, embedding, updated_at FROM ide_agent_nuggets WHERE pg_synced = 0 AND project IS NULL`
+            `SELECT key, project, value, kind, embedding, updated_at, COALESCE(op_gen, 0) AS op_gen FROM ide_agent_nuggets WHERE pg_synced = 0 AND project IS NULL`
         ).all();
         const unsyncedNugs = [...unsyncedProjectNugs, ...unsyncedGlobalNugs];
 
         for (const nug of unsyncedNugs) {
             const nugProj = nug.project ?? null;
+            const nugOpGen = Number(nug.op_gen || 0);
             if (tombstonedScopeKeys.has(`${nugProj ?? ''}::${nug.key}`)) {
                 continue;
+            }
+            if (nugProj === null) {
+                const ack = getGlobalNuggetAckOp(nug.key);
+                if (ack && nugOpGen < ack.gen) {
+                    staleGlobalNuggetDeletes.push({
+                        key: nug.key,
+                        value: nug.value,
+                        kind: nug.kind,
+                        embedding: nug.embedding ?? null,
+                        updatedAt: nug.updated_at ?? null,
+                        opGen: nugOpGen
+                    });
+                    continue;
+                }
             }
             let embedStr = nug.embedding;
             if (embedStr && !embedStr.startsWith('[')) {
@@ -3351,24 +3474,44 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                 }
             }
 
-            const nugSql = schema.hasNuggetsProjectKeyIndex
-                ? `INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
-                   VALUES ($1, $2, $3, $4, $5)
-                   ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
-                   SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
-                   RETURNING id`
-                : `INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
-                   VALUES ($1, $2, $3, $4, $5)
-                   ON CONFLICT (key) DO UPDATE
-                   SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
-                   WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
-                   RETURNING id`;
+            const nugIso = nugProj === null ? safeIsoTimestamp(nug.updated_at, null) : null;
+            const useGlobalTsGuard = nugProj === null && Boolean(nugIso);
+            const nugSql = useGlobalTsGuard
+                ? (schema.hasNuggetsProjectKeyIndex
+                    ? `INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding, updated_at)
+                       VALUES ($1, $2, $3, $4, $5, $6::timestamptz)
+                       ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                       SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = EXCLUDED.updated_at
+                       WHERE EXCLUDED.updated_at >= COALESCE(ide_agent_nuggets.updated_at, '-infinity'::timestamptz)
+                       RETURNING id`
+                    : `INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding, updated_at)
+                       VALUES ($1, $2, $3, $4, $5, $6::timestamptz)
+                       ON CONFLICT (key) DO UPDATE
+                       SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = EXCLUDED.updated_at
+                       WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
+                         AND EXCLUDED.updated_at >= COALESCE(ide_agent_nuggets.updated_at, '-infinity'::timestamptz)
+                       RETURNING id`)
+                : (schema.hasNuggetsProjectKeyIndex
+                    ? `INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
+                       VALUES ($1, $2, $3, $4, $5)
+                       ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                       SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
+                       RETURNING id`
+                    : `INSERT INTO ide_agent_nuggets (project, key, value, kind, embedding)
+                       VALUES ($1, $2, $3, $4, $5)
+                       ON CONFLICT (key) DO UPDATE
+                       SET project = EXCLUDED.project, value = EXCLUDED.value, kind = EXCLUDED.kind, embedding = EXCLUDED.embedding, updated_at = CURRENT_TIMESTAMP
+                       WHERE ide_agent_nuggets.project IS NOT DISTINCT FROM EXCLUDED.project
+                       RETURNING id`);
+            const nugParams = useGlobalTsGuard
+                ? [nugProj, nug.key, nug.value, nug.kind, embedStr, nugIso]
+                : [nugProj, nug.key, nug.value, nug.kind, embedStr];
 
             const sp = `sp_push_row_${++spSeq}`;
             let res;
             try {
                 await client.query(`SAVEPOINT ${sp}`);
-                res = await client.query(nugSql, [nugProj, nug.key, nug.value, nug.kind, embedStr]);
+                res = await client.query(nugSql, nugParams);
                 await client.query(`RELEASE SAVEPOINT ${sp}`);
             } catch (rowErr) {
                 if (isPermanentRowDataError(rowErr)) {
@@ -3389,18 +3532,26 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                     embedding: nug.embedding ?? null,
                     updatedAt: nug.updated_at ?? null
                 });
+                if (nugProj === null) {
+                    committedGlobalOps.push({ key: nug.key, op: 'remember', opGen: nugOpGen });
+                }
             } else {
-                console.warn(`[sqlite-engine] PG nugget upsert skipped for project '${nugProj ?? 'global'}' key='${nug.key}' (possible cross-project collision on legacy unique key).`);
+                console.warn(`[sqlite-engine] PG nugget upsert skipped for project '${nugProj ?? 'global'}' key='${nug.key}' (stale timestamp or cross-project collision on legacy unique key).`);
             }
         }
 
         await client.query('COMMIT');
+
+        for (const op of committedGlobalOps) {
+            recordGlobalNuggetAckOp(op.key, op.op, op.opGen > 0 ? op.opGen : undefined);
+        }
 
         // Apply SQLite sync flags strictly AFTER PG COMMIT succeeds, guarded by sync_gen
         if (
             insertedUpdates.length > 0 ||
             dirtyUpdates.length > 0 ||
             nuggetUpdates.length > 0 ||
+            staleGlobalNuggetDeletes.length > 0 ||
             clearedTombstones.length > 0 ||
             dimClearedEntries.length > 0
         ) {
@@ -3440,8 +3591,22 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                   AND COALESCE(embedding, '') = COALESCE(?, '')
                   AND COALESCE(updated_at, '') = COALESCE(?, '')
             `);
+            const deleteStaleGlobalNugget = db.prepare(`
+                DELETE FROM ide_agent_nuggets
+                WHERE key = ? AND project IS NULL AND pg_synced = 0
+                  AND value = ? AND kind = ?
+                  AND COALESCE(embedding, '') = COALESCE(?, '')
+                  AND COALESCE(updated_at, '') = COALESCE(?, '')
+                  AND COALESCE(op_gen, 0) = ?
+            `);
             const deleteTombProj = db.prepare(`DELETE FROM ide_agent_nugget_tombstones WHERE key = ? AND project = ?`);
             const deleteTombGlobal = db.prepare(`DELETE FROM ide_agent_nugget_tombstones WHERE key = ? AND project IS NULL`);
+            const deleteStaleTombGlobal = db.prepare(`
+                DELETE FROM ide_agent_nugget_tombstones
+                WHERE key = ? AND project IS NULL
+                  AND COALESCE(deleted_at, '') = COALESCE(?, '')
+                  AND COALESCE(op_gen, 0) = ?
+            `);
 
             withTransaction(db, () => {
                 for (const u of insertedUpdates) {
@@ -3460,9 +3625,14 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                         markNuggetGlobal.run(n.key, n.value, n.kind, n.embedding, n.updatedAt);
                     }
                 }
+                for (const s of staleGlobalNuggetDeletes) {
+                    deleteStaleGlobalNugget.run(s.key, s.value, s.kind, s.embedding, s.updatedAt, s.opGen);
+                }
                 for (const t of clearedTombstones) {
                     if (t.project !== null) {
                         deleteTombProj.run(t.key, t.project);
+                    } else if (t.staleOnly) {
+                        deleteStaleTombGlobal.run(t.key, t.deletedAt, t.opGen);
                     } else {
                         deleteTombGlobal.run(t.key);
                     }
@@ -3609,15 +3779,28 @@ export async function pushHydraProjectMemory(projectName, db, hydraClient = getH
         `).run(colPrefixLike, colPrefix, resolvedProj);
     } catch {}
 
+    // Defer rows lacking a durable sync_uuid (e.g. mapped legacy rows awaiting remote UUID adoption)
+    // and rows whose supersedes_id does not resolve to a target with a durable sync_uuid, preventing
+    // replica-unsafe numeric fallback IDs like `${safeCollection}-mem-42`.
     const unsyncedRows = db.prepare(`
-        SELECT id, category, content, tags, status, supersedes_id, superseded_by,
-               invalidated_reason, provenance, created_at, sync_uuid, sync_gen
-        FROM ide_agent_memory
-        WHERE COALESCE(hydra_synced, 0) = 0
-          AND (project = ? OR project IS NULL)
-        ORDER BY id ASC
+        SELECT m.id, m.category, m.content, m.tags, m.status, m.supersedes_id, m.superseded_by,
+               m.invalidated_reason, m.provenance, m.created_at, m.sync_uuid, m.sync_gen
+        FROM ide_agent_memory m
+        WHERE COALESCE(m.hydra_synced, 0) = 0
+          AND m.sync_uuid IS NOT NULL AND m.sync_uuid != ''
+          AND (m.project = ? OR m.project IS NULL)
+          AND (
+              m.supersedes_id IS NULL
+              OR EXISTS (
+                  SELECT 1 FROM ide_agent_memory t
+                  WHERE t.id = m.supersedes_id
+                    AND (t.project = ? OR t.project IS NULL)
+                    AND t.sync_uuid IS NOT NULL AND t.sync_uuid != ''
+              )
+          )
+        ORDER BY m.id ASC
         LIMIT 100
-    `).all(resolvedProj);
+    `).all(resolvedProj, resolvedProj);
 
     if (unsyncedRows.length === 0) {
         return { pushedCount: 0, skipped: false };
@@ -3629,23 +3812,35 @@ export async function pushHydraProjectMemory(projectName, db, hydraClient = getH
     if (supIds.length > 0) {
         const placeholders = supIds.map(() => '?').join(',');
         const targetRows = db.prepare(
-            `SELECT id, sync_uuid FROM ide_agent_memory WHERE id IN (${placeholders}) AND (project = ? OR project IS NULL)`
+            `SELECT id, sync_uuid FROM ide_agent_memory WHERE id IN (${placeholders}) AND (project = ? OR project IS NULL) AND sync_uuid IS NOT NULL AND sync_uuid != ''`
         ).all(...supIds, resolvedProj);
         for (const tr of targetRows) {
-            if (tr.sync_uuid) targetUuidMap.set(Number(tr.id), String(tr.sync_uuid));
+            targetUuidMap.set(Number(tr.id), String(tr.sync_uuid));
         }
     }
 
     const docIdByLocalId = new Map();
-    const items = unsyncedRows.map((row) => {
-        const docKey = row.sync_uuid ? String(row.sync_uuid) : String(row.id);
+    const publishableRows = unsyncedRows.filter((row) => {
+        if (!row.sync_uuid) return false;
+        if (row.supersedes_id !== null && row.supersedes_id !== undefined && !targetUuidMap.has(Number(row.supersedes_id))) {
+            return false;
+        }
+        return true;
+    });
+    if (publishableRows.length === 0) {
+        return { pushedCount: 0, skipped: false };
+    }
+
+    const items = publishableRows.map((row) => {
+        const docKey = String(row.sync_uuid);
         const hydraDocId = `${safeCollection}-mem-${docKey}`;
         docIdByLocalId.set(Number(row.id), hydraDocId);
         const relationIds = [];
-        if (row.supersedes_id) {
+        if (row.supersedes_id !== null && row.supersedes_id !== undefined) {
             const targetUuid = targetUuidMap.get(Number(row.supersedes_id));
-            const relKey = targetUuid ? String(targetUuid) : String(row.supersedes_id);
-            relationIds.push(`${safeCollection}-mem-${relKey}`);
+            if (targetUuid) {
+                relationIds.push(`${safeCollection}-mem-${String(targetUuid)}`);
+            }
         }
         let parsedProv = null;
         if (row.provenance) {
@@ -3699,12 +3894,12 @@ export async function pushHydraProjectMemory(projectName, db, hydraClient = getH
             WHERE id = ? AND COALESCE(sync_gen, 0) = ?
         `);
         withTransaction(db, () => {
-            for (const row of unsyncedRows) {
-                const hydraDocId = docIdByLocalId.get(Number(row.id)) || `${safeCollection}-mem-${row.sync_uuid || row.id}`;
+            for (const row of publishableRows) {
+                const hydraDocId = docIdByLocalId.get(Number(row.id)) || `${safeCollection}-mem-${row.sync_uuid}`;
                 upd.run(hydraDocId, row.id, Number(row.sync_gen || 0));
             }
         });
-        return { pushedCount: unsyncedRows.length, skipped: false };
+        return { pushedCount: publishableRows.length, skipped: false };
     } catch (err) {
         console.error(`[sqlite-engine] HydraDB push warning for ${projectName}: ${err.message}`);
         return { pushedCount: 0, skipped: false, error: err.message };

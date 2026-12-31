@@ -263,3 +263,40 @@ test('HydraDB bridge: independent replicas with local id=1 emit disjoint sync_uu
         replicaB.close();
     }
 });
+
+test('HydraDB bridge: defers mapped rows and lineage edges lacking durable sync_uuid (R05 Astra #3)', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const { ensureCanonicalSqliteSchema } = await import('../src/sqlite-engine.js');
+    const prevAllow = process.env.HYDRADB_ALLOW_TEST_PUSH;
+    process.env.HYDRADB_ALLOW_TEST_PUSH = 'true';
+    const db = new DatabaseSync(':memory:');
+    const pushedItems = [];
+    const fakeClient = {
+        isConfigured: () => true,
+        async ingestAppKnowledge(items) {
+            pushedItems.push(...items);
+            return { accepted: true };
+        }
+    };
+    try {
+        ensureCanonicalSqliteSchema(db);
+        // Mapped legacy parent row lacking sync_uuid (must be deferred, never P-mem-42)
+        db.prepare(`INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, sync_uuid, hydra_synced) VALUES (42, 'P', 1001, 'decision', 'deferred parent', 'SUPERSEDED', NULL, 0)`).run();
+        // Child with valid sync_uuid pointing to deferred parent 42 (must also be deferred)
+        db.prepare(`INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, supersedes_id, sync_uuid, hydra_synced) VALUES (43, 'P', 1002, 'decision', 'child of deferred parent', 'ACTIVE', 42, '77777777-1111-4111-8111-777777777777', 0)`).run();
+        // Independent row with valid sync_uuid and no unresolved lineage (must push normally)
+        db.prepare(`INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, sync_uuid, hydra_synced) VALUES (44, 'P', 1003, 'lesson', 'ready row', 'ACTIVE', '88888888-2222-4222-8222-888888888888', 0)`).run();
+
+        const res = await pushHydraProjectMemory('P', db, fakeClient);
+        assert.equal(res.pushedCount, 1, 'Only the row with durable sync_uuid and resolved lineage should push');
+        assert.equal(pushedItems.length, 1);
+        assert.equal(pushedItems[0].id, 'P-mem-88888888-2222-4222-8222-888888888888');
+        assert.equal(db.prepare(`SELECT hydra_synced FROM ide_agent_memory WHERE id = 42`).get().hydra_synced, 0);
+        assert.equal(db.prepare(`SELECT hydra_synced FROM ide_agent_memory WHERE id = 43`).get().hydra_synced, 0);
+        assert.equal(db.prepare(`SELECT hydra_synced FROM ide_agent_memory WHERE id = 44`).get().hydra_synced, 1);
+    } finally {
+        if (prevAllow === undefined) delete process.env.HYDRADB_ALLOW_TEST_PUSH;
+        else process.env.HYDRADB_ALLOW_TEST_PUSH = prevAllow;
+        db.close();
+    }
+});

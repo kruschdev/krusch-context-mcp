@@ -18,6 +18,7 @@ import {
     isSqliteCorruptionError,
     withTransaction,
     withDbSyncLock,
+    withGlobalNuggetLock,
     cosineSimilarity,
     encodeEmbeddingBlob,
     decodeEmbeddingBlob,
@@ -2763,4 +2764,312 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     });
+});
+
+test('Dual-Audit R05 Lens 2 regressions: all 7 SQLite/nugget P1 invariants', async () => {
+    const prevMode = getStorageMode();
+    const prevPath = process.env.SQLITE_PATH;
+    const prevProjDir = process.env.KRUSCH_PROJECTS_DIR;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r05-l2-'));
+    const baseSchemaRows = [
+        { column_name: 'id', data_type: 'integer', schema_name: 'public' },
+        { column_name: 'category', data_type: 'text', schema_name: 'public' },
+        { column_name: 'content', data_type: 'text', schema_name: 'public' },
+        { column_name: 'tags', data_type: 'text', schema_name: 'public' },
+        { column_name: 'embedding', data_type: 'USER-DEFINED', schema_name: 'public' },
+        { column_name: 'status', data_type: 'text', schema_name: 'public' },
+        { column_name: 'sync_uuid', data_type: 'uuid', schema_name: 'public' },
+        { column_name: 'updated_at', data_type: 'timestamp with time zone', schema_name: 'public' }
+    ];
+    const baseIdxRows = [
+        { indexname: 'idx_agent_memory_project_sync_uuid', indexdef: 'CREATE UNIQUE INDEX idx_agent_memory_project_sync_uuid ON ide_agent_memory (COALESCE(project, \'\'), sync_uuid) WHERE sync_uuid IS NOT NULL' },
+        { indexname: 'idx_agent_nuggets_project_key', indexdef: 'CREATE UNIQUE INDEX idx_agent_nuggets_project_key ON ide_agent_nuggets (COALESCE(project, \'\'), key)' }
+    ];
+
+    try {
+        setStorageMode('postgres');
+
+        // 1. [Carbon #1, Astra #5] Prior global forget (nonzero _globalNuggetForgetGen) must NOT suppress a later global remember fallback on a replacement handle
+        {
+            process.env.SQLITE_PATH = path.join(tmpDir, 'r05_item1.db');
+            delete process.env.KRUSCH_PROJECTS_DIR;
+            closeAllDatabases();
+            await getProjectDb('proj_r05_1');
+
+            const upPool = {
+                query: async () => ({ rows: [{ key: 'g_re_rem' }], rowCount: 1 })
+            };
+            await nuggetForget({ key: 'g_re_rem', project: null, active_project: 'proj_r05_1', _pool: upPool });
+
+            const downAfterClosePool = {
+                connect: async () => {
+                    closeAllDatabases();
+                    throw new Error('PG offline');
+                }
+            };
+            const remRes = await nuggetRemember({
+                key: 'g_re_rem',
+                value: 'persisted-on-replacement',
+                kind: 'user',
+                project: 'proj_r05_1',
+                _embedding: [1, 0, 0, 0],
+                _pool: downAfterClosePool
+            });
+            assert.ok(remRes.content[0].text.includes('PG fallback'), `Expected PG fallback, got: ${remRes.content[0].text}`);
+            const checkDb = await getProjectDb('proj_r05_1', { hydrate: false });
+            const saved = checkDb.prepare(`SELECT value, pg_synced FROM ide_agent_nuggets WHERE key = 'g_re_rem' AND project IS NULL`).get();
+            assert.strictEqual(saved?.value, 'persisted-on-replacement', 'Legitimate global fallback write must persist even when _globalNuggetForgetGen > 0');
+            assert.strictEqual(Number(saved?.pg_synced), 0);
+        }
+
+        // 2. [Carbon #2] nuggetRemember nests withDbSyncLock(snapDb) BEFORE acquiring globalNuggetLock when initialDb is closed
+        {
+            process.env.SQLITE_PATH = path.join(tmpDir, 'r05_item2.db');
+            closeAllDatabases();
+            const initialDb = await getProjectDb('proj_r05_2');
+            let releaseInitial;
+            const initialGate = new Promise((resolve) => { releaseInitial = resolve; });
+            const initialBlocker = withDbSyncLock(initialDb, 'proj_r05_2', () => initialGate);
+
+            let enteredPg = false;
+            const orderPool = {
+                connect: async () => {
+                    enteredPg = true;
+                    return {
+                        release() {},
+                        query: async () => ({ rows: [{ id: 1 }], rowCount: 1 })
+                    };
+                }
+            };
+            const remPromise = nuggetRemember({
+                key: 'g_nested_lock',
+                value: 'waits-on-snapDb',
+                kind: 'user',
+                project: 'proj_r05_2',
+                _embedding: [1, 0, 0, 0],
+                _pool: orderPool
+            });
+            await new Promise((r) => setTimeout(r, 15));
+            closeAllDatabases();
+            const snapDb = await getProjectDb('proj_r05_2', { hydrate: false });
+            let releaseSnap;
+            const snapGate = new Promise((resolve) => { releaseSnap = resolve; });
+            const snapBlocker = withDbSyncLock(snapDb, 'proj_r05_2', () => snapGate);
+
+            releaseInitial();
+            await initialBlocker;
+            await new Promise((r) => setTimeout(r, 20));
+            assert.strictEqual(enteredPg, false, 'nuggetRemember must wait on replacement snapDb lock BEFORE entering global lock / PG');
+            releaseSnap();
+            await snapBlocker;
+            await remPromise;
+            assert.strictEqual(enteredPg, true);
+        }
+
+        // 3. [Carbon #3, Astra #6] Global nuggetForget queued behind globalNuggetLock recovers cleanly when its activeDb closes while waiting
+        {
+            process.env.SQLITE_PATH = path.join(tmpDir, 'r05_item3.db');
+            closeAllDatabases();
+            const gDb = await getProjectDb('proj_r05_3');
+            gDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, pg_synced) VALUES ('g_closed_wait', NULL, 'to-forget', 'user', '[1,0,0,0]', 1)`).run();
+
+            let releaseGlobal;
+            const globalGate = new Promise((resolve) => { releaseGlobal = resolve; });
+            const globalBlocker = withGlobalNuggetLock(() => globalGate);
+            const gPool = {
+                query: async () => ({ rows: [{ key: 'g_closed_wait' }], rowCount: 1 })
+            };
+            const forgetPromise = nuggetForget({
+                key: 'g_closed_wait',
+                project: null,
+                active_project: 'proj_r05_3',
+                _pool: gPool
+            });
+            await new Promise((r) => setTimeout(r, 20));
+            closeAllDatabases();
+            releaseGlobal();
+            await globalBlocker;
+
+            const forgetRes = await forgetPromise;
+            assert.ok(forgetRes.content[0].text.includes('Forgot nugget'), `Expected clean global forget after handle close while queued, got: ${forgetRes.content[0].text}`);
+            const verifyDb = await getProjectDb('proj_r05_3', { hydrate: false });
+            assert.strictEqual(verifyDb.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = 'g_closed_wait' AND project IS NULL`).get(), undefined);
+        }
+
+        // 4. [Carbon #4] getProjectDb(project, { hydrate: false }) never invokes pullProjectMemory / dbSyncLock hydration
+        {
+            process.env.SQLITE_PATH = path.join(tmpDir, 'r05_item4.db');
+            closeAllDatabases();
+            const hDb = await getProjectDb('proj_r05_4a', { hydrate: false });
+            assert.ok(hDb, 'Non-hydrating getProjectDb should open handle');
+            let releaseLock;
+            const lockGate = new Promise((resolve) => { releaseLock = resolve; });
+            const lockBlocker = withDbSyncLock(hDb, 'proj_r05_4a', () => lockGate);
+            // Calling getProjectDb for another project on the shared SQLITE_PATH with { hydrate: false } must resolve immediately without blocking on dbSyncLock
+            const fastRes = await Promise.race([
+                getProjectDb('proj_r05_4b', { hydrate: false }).then((d) => ({ ok: Boolean(d) })),
+                new Promise((resolve) => setTimeout(() => resolve({ ok: false, timedOut: true }), 200))
+            ]);
+            releaseLock();
+            await lockBlocker;
+            assert.strictEqual(fastRes.ok, true, 'Non-hydrating getProjectDb must not block on hydration / dbSyncLock');
+        }
+
+        // 5. [Astra #1] Multiple mapped legacy rows with empty-string sync_uuid = '' normalize to NULL before idx_memory_sync_uuid creation
+        {
+            const legacyDb = new DatabaseSync(':memory:');
+            try {
+                legacyDb.exec(`
+                    CREATE TABLE ide_agent_memory (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        project TEXT,
+                        category TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        tags TEXT,
+                        embedding TEXT,
+                        pg_id INTEGER,
+                        pg_synced BOOLEAN DEFAULT 1,
+                        sync_uuid TEXT,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                    );
+                    INSERT INTO ide_agent_memory (project, category, content, pg_id, pg_synced, sync_uuid) VALUES
+                        ('proj_legacy', 'lesson', 'legacy row 1', 101, 1, ''),
+                        ('proj_legacy', 'lesson', 'legacy row 2', 102, 1, '');
+                `);
+                assert.doesNotThrow(() => ensureCanonicalSqliteSchema(legacyDb));
+                const rows = legacyDb.prepare(`SELECT pg_id, sync_uuid FROM ide_agent_memory ORDER BY pg_id ASC`).all();
+                assert.strictEqual(rows.length, 2);
+                assert.strictEqual(rows[0].sync_uuid, null, 'Empty sync_uuid on mapped legacy row 101 must normalize to NULL');
+                assert.strictEqual(rows[1].sync_uuid, null, 'Empty sync_uuid on mapped legacy row 102 must normalize to NULL');
+            } finally {
+                legacyDb.close();
+            }
+        }
+
+        // 6. [Astra #2] Incompatible-ID dirty row lacking sync_uuid persists a durable sync_uuid before INSERT for idempotent lost-ack retry
+        {
+            const mmDb = new DatabaseSync(':memory:');
+            try {
+                ensureCanonicalSqliteSchema(mmDb);
+                mmDb.prepare(`INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, sync_uuid, pg_synced) VALUES (1, 'proj_mm', '42', 'decision', 'mismatched int id row', 'ACTIVE', NULL, 0)`).run();
+                mmDb.prepare(`INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, sync_uuid, pg_synced) VALUES (2, 'proj_mm', '22222222-2222-4222-8222-222222222222', 'decision', 'compatible uuid row', 'ACTIVE', NULL, 0)`).run();
+                const uuidSchemaRows = [
+                    { column_name: 'id', data_type: 'uuid', schema_name: 'public' },
+                    { column_name: 'category', data_type: 'text', schema_name: 'public' },
+                    { column_name: 'content', data_type: 'text', schema_name: 'public' },
+                    { column_name: 'tags', data_type: 'text', schema_name: 'public' },
+                    { column_name: 'embedding', data_type: 'USER-DEFINED', schema_name: 'public' },
+                    { column_name: 'status', data_type: 'text', schema_name: 'public' },
+                    { column_name: 'sync_uuid', data_type: 'uuid', schema_name: 'public' },
+                    { column_name: 'updated_at', data_type: 'timestamp with time zone', schema_name: 'public' }
+                ];
+                const remoteByUuid = new Map();
+                const insertSqls = [];
+                const mmPool = {
+                    connect: async () => ({
+                        release() {},
+                        query: async (sql, params) => {
+                            if (sql.includes('information_schema.columns')) return { rows: uuidSchemaRows };
+                            if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                            if (sql.includes('format_type(a.atttypid')) return { rows: [] };
+                            if (sql.includes('INSERT INTO ide_agent_memory')) {
+                                insertSqls.push({ sql, params });
+                                const uuidParam = params[params.length - 1];
+                                remoteByUuid.set(uuidParam, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+                                if (insertSqls.length === 1) {
+                                    // Simulate committed write with lost acknowledgement on first attempt
+                                    throw new Error('simulated lost ack');
+                                }
+                                return { rows: [{ id: remoteByUuid.get(uuidParam), status: 'ACTIVE', updated_at_cursor: '2026-06-01T00:00:00.000Z' }], rowCount: 1 };
+                            }
+                            if (sql.includes('UPDATE ide_agent_memory')) {
+                                return { rows: [{ id: '22222222-2222-4222-8222-222222222222', status: 'ACTIVE', updated_at_cursor: '2026-06-01T00:00:00.000Z' }], rowCount: 1 };
+                            }
+                            return { rows: [], rowCount: 0 };
+                        }
+                    })
+                };
+
+                await pushProjectMemory('proj_mm', mmDb, mmPool);
+                const row1AfterFail = mmDb.prepare(`SELECT sync_uuid FROM ide_agent_memory WHERE id = 1`).get();
+                const row2AfterFail = mmDb.prepare(`SELECT sync_uuid FROM ide_agent_memory WHERE id = 2`).get();
+                assert.ok(row1AfterFail.sync_uuid, 'Incompatible-ID row entering INSERT must persist a durable sync_uuid');
+                assert.strictEqual(row2AfterFail.sync_uuid, null, 'Compatible mapped row must keep deferred UUID adoption');
+                assert.ok(insertSqls[0].sql.includes('sync_uuid') && insertSqls[0].sql.includes('ON CONFLICT'), 'Incompatible-ID INSERT must include sync_uuid and ON CONFLICT');
+
+                await pushProjectMemory('proj_mm', mmDb, mmPool);
+                assert.strictEqual(remoteByUuid.size, 1, 'Lost-ack retry must reuse persisted sync_uuid idempotently');
+                assert.strictEqual(insertSqls[1].params[insertSqls[1].params.length - 1], row1AfterFail.sync_uuid);
+            } finally {
+                mmDb.close();
+            }
+        }
+
+        // 8. [Astra #4] Cross-DB replay cannot resurrect a newer acked global forget or erase a newer acked global remember
+        {
+            const projRoot = path.join(tmpDir, 'r05_item8_projects');
+            fs.mkdirSync(path.join(projRoot, 'proj_r05_a'), { recursive: true });
+            fs.mkdirSync(path.join(projRoot, 'proj_r05_b'), { recursive: true });
+            process.env.KRUSCH_PROJECTS_DIR = projRoot;
+            delete process.env.SQLITE_PATH;
+            closeAllDatabases();
+            const dbA = await getProjectDb('proj_r05_a', { hydrate: false });
+            const dbB = await getProjectDb('proj_r05_b', { hydrate: false });
+
+            const remoteGlobal = new Map();
+            const downPool = {
+                connect: async () => { throw new Error('PG down'); },
+                query: async () => { throw new Error('PG down'); }
+            };
+            const upPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async (sql, params) => {
+                        if (sql.includes('information_schema.columns')) return { rows: baseSchemaRows };
+                        if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                        if (sql.includes('format_type(a.atttypid')) return { rows: [] };
+                        if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                            remoteGlobal.set(params[1], { value: params[2], updatedAt: params[5] || new Date().toISOString() });
+                            return { rows: [{ id: 1 }], rowCount: 1 };
+                        }
+                        if (sql.includes('DELETE FROM ide_agent_nuggets') && sql.includes('project IS NULL')) {
+                            const existed = remoteGlobal.delete(params[0]);
+                            return { rows: existed ? [{ key: params[0] }] : [], rowCount: existed ? 1 : 0 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    }
+                }),
+                query: async (sql, params) => {
+                    if (sql.includes('DELETE FROM ide_agent_nuggets') && sql.includes('project IS NULL')) {
+                        const existed = remoteGlobal.delete(params[0]);
+                        return { rows: existed ? [{ key: params[0] }] : [], rowCount: existed ? 1 : 0 };
+                    }
+                    return { rows: [], rowCount: 0 };
+                }
+            };
+
+            // Sequence A: A queues global write during outage -> B forgets successfully -> A retries push (must NOT resurrect)
+            await nuggetRemember({ key: 'g_r05_seq1', value: 'stale-write', kind: 'user', project: 'proj_r05_a', _embedding: [1, 0, 0, 0], _pool: downPool });
+            await nuggetForget({ key: 'g_r05_seq1', project: null, active_project: 'proj_r05_b', _pool: upPool });
+            await pushProjectMemory('proj_r05_a', dbA, upPool);
+            assert.strictEqual(remoteGlobal.has('g_r05_seq1'), false, 'Stale queued global write from proj A must NOT resurrect newer acked global forget from proj B');
+            assert.strictEqual(dbA.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = 'g_r05_seq1' AND project IS NULL`).get(), undefined, 'Superseded local pending global write should be cleaned up');
+
+            // Sequence B: B queues global tombstone during outage -> A remembers successfully -> B retries push (must NOT delete)
+            await nuggetForget({ key: 'g_r05_seq2', project: null, active_project: 'proj_r05_b', _pool: downPool });
+            await nuggetRemember({ key: 'g_r05_seq2', value: 'newer-live-val', kind: 'user', project: 'proj_r05_a', _embedding: [1, 0, 0, 0], _pool: upPool });
+            await pushProjectMemory('proj_r05_b', dbB, upPool);
+            assert.strictEqual(remoteGlobal.get('g_r05_seq2')?.value, 'newer-live-val', 'Stale queued global tombstone from proj B must NOT delete newer acked global remember from proj A');
+            assert.strictEqual(dbB.prepare(`SELECT 1 FROM ide_agent_nugget_tombstones WHERE key = 'g_r05_seq2' AND project IS NULL`).get(), undefined, 'Superseded local pending global tombstone should be cleaned up');
+        }
+    } finally {
+        setStorageMode(prevMode);
+        closeAllDatabases();
+        if (prevPath === undefined) delete process.env.SQLITE_PATH;
+        else process.env.SQLITE_PATH = prevPath;
+        if (prevProjDir === undefined) delete process.env.KRUSCH_PROJECTS_DIR;
+        else process.env.KRUSCH_PROJECTS_DIR = prevProjDir;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
 });
