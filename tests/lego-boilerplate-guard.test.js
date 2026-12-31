@@ -3671,6 +3671,87 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R38 jsx-paren-ctrl FP: ${snippet}`);
         }
     });
+
+    await t.test('46. R39-L1 regressions: fragment-wrapped elements, statement-boundary generic calls, TS generic function types, and brace-scoped JSX parens', () => {
+        const makeDiff = (snippet, file = 'src/a.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        const makeStrayCloseDiff = (body) => [
+            '--- a/src/a.tsx',
+            '+++ b/src/a.tsx',
+            '@@ -10,4 +10,5 @@',
+            '+headers["Cache-Control"]="no-cache";',
+            ...body.split('\n').map((l) => ` ${l}`),
+            ' })()}',
+            ' </Box>'
+        ].join('\n');
+
+        // 1. Carbon R39 P1: fragment-wrapped elements and unclosed HTML tags before control-flow JSX
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nconst x = <><span>a</span></>;\nif (a) <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (isValidElement(<><span></span></>)) <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (isValidElement(<><span>1)</span></>)) <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (isValidElement(<><span>1</span><span>2)</span></>)) <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nconst x = <><Comp<T>>1</Comp></>;\nif (a) <Box>res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nconst x = <div><br></div>;\nif (a) <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nfunction f() { const x = <><p>a</p></>; if (x) <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box> }'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R39 frag-ctrl FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R39 frag-ctrl FP: ${snippet}`);
+        }
+
+        // 2. Astra R39 P1-1: statement-boundary generic calls & declaration controls
+        for (const body of [
+            'const x = 1 as const\nget\n<Box>() && res.setHeader("Content-Type", "text/event-stream");',
+            'break\nget\n<Box>() && res.setHeader("Content-Type", "text/event-stream");',
+            'continue\nget\n<Box>() && res.setHeader("Content-Type", "text/event-stream");',
+            'function f\n<Box>() {}\nres.setHeader("Content-Type", "text/event-stream");',
+            'export default function\n<Box>() {}\nres.setHeader("Content-Type", "text/event-stream");'
+        ]) {
+            assert.equal(
+                detectHandRolledBoilerplate(makeStrayCloseDiff(body))[0]?.id,
+                'INV-LEGO-SSE',
+                `diff R39 stmt-boundary-gen FN: ${body}`
+            );
+        }
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nbreak outer\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\ncontinue outer\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nlet\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nexport let\nview\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R39 decl-control FP: ${snippet}`);
+        }
+
+        // 3. Astra R39 P1-2: TS generic function types do not poison subsequent parens
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\ntype Id = <T>(x:T) => T;\nif (ok) <Box>res.setHeader("Content-Type", "text/event-stream")</Box>;',
+            'headers["Cache-Control"]="no-cache";\nconst id = <T extends object>(x: T) => x;\nif (ok) <Box>res.setHeader("Content-Type", "text/event-stream")</Box>;'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R39 ts-gen-fn FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R39 ts-gen-fn FP: ${snippet}`);
+        }
+        assert.equal(
+            detectHandRolledBoilerplate(makeStrayCloseDiff('type Id = <T>(x: T) => T;\nconst a = get\n  <Box>() && res.setHeader("Content-Type", "text/event-stream");'))[0]?.id,
+            'INV-LEGO-SSE',
+            'diff R39 ts-gen-fn stray-close FN'
+        );
+
+        // 4. Astra R39 P1-3: nested JSX expression parens stay brace-scoped
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nif (ok(<A>{!<b>)</b>}</A>))\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>;',
+            'headers["Cache-Control"]="no-cache";\nif (ok(<A>{fn(!<b>)</b>)}</A>))\n<Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>;',
+            'headers["Cache-Control"]="no-cache";\nif (ok(<A>{() => { if (x(<span>1)</span>)) <C>(note) res.setHeader("Content-Type", "text/event-stream")</C> }}</A>))\n<Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>;'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R39 brace-scoped-paren FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R39 brace-scoped-paren FP: ${snippet}`);
+        }
+    });
 });
 
 
