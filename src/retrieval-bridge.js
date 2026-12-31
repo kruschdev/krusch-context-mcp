@@ -44,14 +44,14 @@ const memoryProjectColCache = new WeakMap();
 function hasMemoryProjectColumn(db) {
     if (!db || typeof db.prepare !== 'function') return false;
     if (memoryProjectColCache.has(db)) return memoryProjectColCache.get(db);
-    let hasCol = false;
-    try {
-        const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
-        hasCol = Array.isArray(cols) && cols.some(c => c && c.name === 'project');
-    } catch {
-        hasCol = false;
+    const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
+    if (!Array.isArray(cols)) {
+        throw new Error('PRAGMA table_info(ide_agent_memory) returned non-array result');
     }
-    memoryProjectColCache.set(db, hasCol);
+    const hasCol = cols.some(c => c && c.name === 'project');
+    if (cols.length > 0) {
+        memoryProjectColCache.set(db, hasCol);
+    }
     return hasCol;
 }
 
@@ -618,11 +618,6 @@ export function expandMultiHopBridges(db, options = {}) {
         selectCols = 'id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob'
     } = options || {};
 
-    const safeSelectCols = validateSelectCols(selectCols);
-    const eligibilityFn = typeof isRowEligible === 'function' ? isRowEligible : null;
-    const scopeProject = (typeof project === 'string' && project.trim()) ? project.trim() : null;
-    const hasProjCol = Boolean(scopeProject && hasMemoryProjectColumn(db));
-
     const makeNonTriggered = (ok = true) => ({
         ok,
         triggered: false,
@@ -632,6 +627,28 @@ export function expandMultiHopBridges(db, options = {}) {
         rescuedRows: [],
         bridgeBoostById: new Map()
     });
+
+    const baseSafeSelectCols = validateSelectCols(selectCols);
+    const eligibilityFn = typeof isRowEligible === 'function' ? isRowEligible : null;
+    const hasExplicitProjectOpt = Boolean(options && typeof options === 'object' && options.project !== undefined);
+    const scopeProject = (typeof project === 'string' && project.trim()) ? project.trim() : null;
+    let dbHasProjCol = false;
+    try {
+        dbHasProjCol = hasMemoryProjectColumn(db);
+    } catch {
+        return makeNonTriggered(false);
+    }
+    const enforceProjectScope = Boolean(dbHasProjCol && (scopeProject || hasExplicitProjectOpt));
+    const safeSelectCols = (enforceProjectScope && !baseSafeSelectCols.split(',').map(c => c.trim()).includes('project'))
+        ? `project, ${baseSafeSelectCols}`
+        : baseSafeSelectCols;
+    const isRowProjectAllowed = (row) => {
+        if (!enforceProjectScope) return true;
+        if (!row || row.project === undefined) return false;
+        return scopeProject
+            ? (row.project === scopeProject || row.project === null)
+            : row.project === null;
+    };
 
     // Gate 1: Store size, real query embedding, and sequence-order guard
     if (
@@ -796,6 +813,7 @@ export function expandMultiHopBridges(db, options = {}) {
             const numId = Number(ftsRow?.id);
             if (!Number.isFinite(numId) || excludedHop1Ids.has(numId)) continue;
             const mergedRow = (candidateMap instanceof Map ? candidateMap.get(numId) : null) || ftsRow;
+            if (!isRowProjectAllowed(mergedRow)) continue;
             if (normCategory && mergedRow.category !== normCategory) continue;
             if (eligibilityFn && !eligibilityFn(mergedRow)) continue;
             const rowSessionId = getItemFeatures(mergedRow).sessionId;
@@ -817,9 +835,13 @@ export function expandMultiHopBridges(db, options = {}) {
             if (likeClauses.length > 0) {
                 let sql = `SELECT ${safeSelectCols} FROM ide_agent_memory WHERE status = 'ACTIVE'`;
                 const sqlParams = [];
-                if (hasProjCol) {
-                    sql += ` AND (project = ? OR project IS NULL)`;
-                    sqlParams.push(scopeProject);
+                if (enforceProjectScope) {
+                    if (scopeProject) {
+                        sql += ` AND (project = ? OR project IS NULL)`;
+                        sqlParams.push(scopeProject);
+                    } else {
+                        sql += ` AND project IS NULL`;
+                    }
                 }
                 if (normCategory) {
                     sql += ` AND category = ?`;
@@ -831,6 +853,7 @@ export function expandMultiHopBridges(db, options = {}) {
                     const numId = Number(fallbackRow?.id);
                     if (!Number.isFinite(numId) || excludedHop1Ids.has(numId)) continue;
                     const mergedRow = (candidateMap instanceof Map ? candidateMap.get(numId) : null) || fallbackRow;
+                    if (!isRowProjectAllowed(mergedRow)) continue;
                     if (normCategory && mergedRow.category !== normCategory) continue;
                     if (eligibilityFn && !eligibilityFn(mergedRow)) continue;
                     const rowSessionId = getItemFeatures(mergedRow).sessionId;
@@ -853,6 +876,7 @@ export function expandMultiHopBridges(db, options = {}) {
         const numId = Number(row?.id);
         if (!Number.isFinite(numId) || excludedHop1Ids.has(numId) || hop2Pool.has(numId)) continue;
         if (row.status && row.status !== 'ACTIVE') continue;
+        if (!isRowProjectAllowed(row)) continue;
         if (normCategory && row.category !== normCategory) continue;
         if (eligibilityFn && !eligibilityFn(row)) continue;
 
@@ -869,6 +893,7 @@ export function expandMultiHopBridges(db, options = {}) {
     const scoredHop2 = [];
     for (const [numId, row] of hop2Pool.entries()) {
         if (row.status && row.status !== 'ACTIVE') continue;
+        if (!isRowProjectAllowed(row)) continue;
         if (normCategory && row.category !== normCategory) continue;
         if (eligibilityFn && !eligibilityFn(row)) continue;
         const feat = getItemFeatures(row);

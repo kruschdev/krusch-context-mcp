@@ -492,14 +492,14 @@ const memoryProjectColCache = new WeakMap();
 function hasMemoryProjectColumn(db) {
     if (!db || typeof db.prepare !== 'function') return false;
     if (memoryProjectColCache.has(db)) return memoryProjectColCache.get(db);
-    let hasCol = false;
-    try {
-        const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
-        hasCol = Array.isArray(cols) && cols.some(c => c && c.name === 'project');
-    } catch {
-        hasCol = false;
+    const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
+    if (!Array.isArray(cols)) {
+        throw new Error('PRAGMA table_info(ide_agent_memory) returned non-array result');
     }
-    memoryProjectColCache.set(db, hasCol);
+    const hasCol = cols.some(c => c && c.name === 'project');
+    if (cols.length > 0) {
+        memoryProjectColCache.set(db, hasCol);
+    }
     return hasCol;
 }
 
@@ -511,11 +511,34 @@ function buildRetainedEvidenceItem(item, retainedBody) {
     return {
         ...item,
         content: cleanBody,
+        _wasTruncated: true,
         _stems: undefined,
         _userStems: undefined,
         _userRaw: undefined,
         _hasDialogueTurn: parsed.hasDialogue
     };
+}
+
+function extractRetainedStateSnippet(stateHeader, item) {
+    const header = String(stateHeader || '');
+    if (!header || !item) return null;
+    if (item.type === 'memory') {
+        const idStr = String(item.id ?? '');
+        if (!idStr) return null;
+        const lineRe = new RegExp(`^\\s*-\\s*\\*\\*(?:\\[jean-sre\\s+)?#${escapeRegExp(idStr)}\\]?\\*\\*(?:\\s*\\[[^\\]]+\\])?:\\s*(.*)$`, 'm');
+        const match = header.match(lineRe);
+        if (!match) return null;
+        return match[1].replace(/\s*\*\[(?:Anchor|DRIFTED):[^\]]*\]\*\s*$/i, '').trim();
+    }
+    if (item.type === 'nugget') {
+        const keyStr = String(item.key ?? '');
+        if (!keyStr) return null;
+        const lineRe = new RegExp(`^\\s*-\\s*\\*\\*${escapeRegExp(keyStr)}\\*\\*(?:\\s*\\([^)]*\\))?:\\s*(.*)$`, 'm');
+        const match = header.match(lineRe);
+        if (!match) return null;
+        return match[1].trim();
+    }
+    return null;
 }
 
 function extractBodyFromPackedEntry(entryText) {
@@ -529,9 +552,9 @@ function normalizeMemoryItemIdKey(rawId) {
     if (typeof rawId === 'number' && Number.isFinite(rawId)) return rawId;
     if (typeof rawId === 'string') {
         const trimmed = rawId.trim();
-        if (trimmed !== '') {
+        if (/^(?:0|-?[1-9]\d*)$/.test(trimmed)) {
             const n = Number(trimmed);
-            if (Number.isFinite(n)) return n;
+            if (Number.isSafeInteger(n) && String(n) === trimmed) return n;
         }
         return rawId;
     }
@@ -1904,12 +1927,26 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
         return false;
     };
 
-    const readFtsCountStrict = () => {
+    const readFtsCountStrict = (dbHasProjCol, projScope) => {
         const docsizeCheck = db.prepare(
             `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_memory_fts_docsize' LIMIT 1`
         ).get();
         if (docsizeCheck) {
-            const ftsRow = db.prepare(`SELECT COUNT(*) AS cnt FROM ide_agent_memory_fts_docsize`).get();
+            const ftsRow = dbHasProjCol
+                ? (projScope
+                    ? db.prepare(`
+                        SELECT COUNT(*) AS cnt
+                        FROM ide_agent_memory_fts_docsize d
+                        JOIN ide_agent_memory m ON m.id = d.id
+                        WHERE (m.project = ? OR m.project IS NULL)
+                    `).get(projScope)
+                    : db.prepare(`
+                        SELECT COUNT(*) AS cnt
+                        FROM ide_agent_memory_fts_docsize d
+                        JOIN ide_agent_memory m ON m.id = d.id
+                        WHERE m.project IS NULL
+                    `).get())
+                : db.prepare(`SELECT COUNT(*) AS cnt FROM ide_agent_memory_fts_docsize`).get();
             if (!ftsRow || !Number.isFinite(Number(ftsRow.cnt))) {
                 throw new Error('FTS5 docsize index count returned a non-finite value');
             }
@@ -1919,7 +1956,21 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
             `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ide_agent_memory_fts' LIMIT 1`
         ).get();
         if (!tableCheck) return null;
-        const ftsRow = db.prepare(`SELECT COUNT(*) AS cnt FROM ide_agent_memory_fts`).get();
+        const ftsRow = dbHasProjCol
+            ? (projScope
+                ? db.prepare(`
+                    SELECT COUNT(*) AS cnt
+                    FROM ide_agent_memory_fts f
+                    JOIN ide_agent_memory m ON m.id = f.rowid
+                    WHERE (m.project = ? OR m.project IS NULL)
+                `).get(projScope)
+                : db.prepare(`
+                    SELECT COUNT(*) AS cnt
+                    FROM ide_agent_memory_fts f
+                    JOIN ide_agent_memory m ON m.id = f.rowid
+                    WHERE m.project IS NULL
+                `).get())
+            : db.prepare(`SELECT COUNT(*) AS cnt FROM ide_agent_memory_fts`).get();
         if (!ftsRow || !Number.isFinite(Number(ftsRow.cnt))) {
             throw new Error('FTS5 index count returned a non-finite value');
         }
@@ -2039,7 +2090,7 @@ export function computeKnowledgeScopeManifest(db, options = {}) {
                 allSql += ` ORDER BY id ASC`;
                 const allRows = db.prepare(allSql).all(...allParams);
 
-                const measuredFtsCount = readFtsCountStrict();
+                const measuredFtsCount = readFtsCountStrict(hasProjCol, targetProject);
                 const rowDigests = allRows.map((r) => ({
                     id: Number(r.id),
                     category: r.category || 'decision',
@@ -2477,9 +2528,13 @@ export async function unifiedRetrieve({
                                 if (gov.hasSnapshotNuggets && !gov.snapshotNuggetSet.has(String(n.key))) continue;
                                 allowedNuggetRows.push(n);
                             }
+                            const isHandoff = (n) => {
+                                const k = String(n?.key || '').toLowerCase();
+                                return n?.kind === 'handoff' || k === 'handoff' || k.startsWith('handoff:');
+                            };
                             allowedNuggetRows.sort((a, b) => {
-                                const aHandoff = a.kind === 'handoff' ? 0 : 1;
-                                const bHandoff = b.kind === 'handoff' ? 0 : 1;
+                                const aHandoff = isHandoff(a) ? 0 : 1;
+                                const bHandoff = isHandoff(b) ? 0 : 1;
                                 if (aHandoff !== bHandoff) return aHandoff - bHandoff;
                                 const updCmp = String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
                                 if (updCmp !== 0) return updCmp;
@@ -2774,7 +2829,7 @@ export async function unifiedRetrieve({
                         govSnapshotDb = db;
                     } catch {}
                 }
-                if (gov.active && (gov.expectedManifestHash !== null || !verifiedManifestHash)) {
+                if (gov.active) {
                     let revalidatedManifest;
                     try {
                         revalidatedManifest = computeKnowledgeScopeManifest(db, {
@@ -2796,8 +2851,11 @@ export async function unifiedRetrieve({
                             `Failed to revalidate live Knowledge-Scope Manifest inside read snapshot: ${revalErr.message}`
                         );
                     }
-                    if (!manifestRevalidateMismatch && gov.expectedManifestHash !== null) {
-                        const expBuf = Buffer.from(gov.expectedManifestHash, 'hex');
+                    const requiredManifestHash = gov.expectedManifestHash !== null
+                        ? gov.expectedManifestHash
+                        : verifiedManifestHash;
+                    if (!manifestRevalidateMismatch && requiredManifestHash !== null) {
+                        const expBuf = Buffer.from(requiredManifestHash, 'hex');
                         const actBuf = Buffer.from(revalidatedManifest.manifest_hash, 'hex');
                         const hashesMatch = expBuf.length === actBuf.length && crypto.timingSafeEqual(expBuf, actBuf);
                         if (!hashesMatch) {
@@ -2824,9 +2882,17 @@ export async function unifiedRetrieve({
                 const rowCache = new Map();
                 const hasProv = hasProvenanceColumn(db);
                 const provCol = hasProv ? ', provenance' : '';
+                const projSelectCol = hasProjCol ? ', project' : '';
                 const selectCols = (isWildcard || !embeddingArray)
-                    ? `id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at${provCol}`
-                    : `id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at${provCol}, embedding, embedding_blob`;
+                    ? `id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at${projSelectCol}${provCol}`
+                    : `id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at${projSelectCol}${provCol}, embedding, embedding_blob`;
+                const isRowProjectAllowed = (row) => {
+                    if (!hasProjCol) return true;
+                    if (!row || row.project === undefined) return false;
+                    return targetProject
+                        ? (row.project === targetProject || row.project === null)
+                        : row.project === null;
+                };
 
                 let provLookupStmt = null;
                 const rowApprovalMemo = new Map();
@@ -3170,8 +3236,8 @@ export async function unifiedRetrieve({
                                 const existing = candidateMap.get(Number(row.id));
                                 if (!existing) candidateMap.set(Number(row.id), row);
                             } else if (row.status === 'SUPERSEDED') {
-                                const { chain, terminalActiveRow } = buildMemoryLineageChain(db, row, rowCache);
-                                if (terminalActiveRow && (!normCategory || terminalActiveRow.category === normCategory)) {
+                                const { chain, terminalActiveRow } = buildMemoryLineageChain(db, row, rowCache, { project: targetProject });
+                                if (terminalActiveRow && isRowProjectAllowed(terminalActiveRow) && (!normCategory || terminalActiveRow.category === normCategory)) {
                                     const existing = candidateMap.get(Number(terminalActiveRow.id));
                                     const mergedTarget = existing || terminalActiveRow;
                                     if (!checkCandidateRowApproval(mergedTarget)) continue;
@@ -3338,7 +3404,7 @@ export async function unifiedRetrieve({
                     let lineage = temporalMode ? (r._lineageChain || null) : null;
                     if (temporalMode) {
                         if (!lineage && (r.supersedes_id || r.superseded_by)) {
-                            lineage = sanitizeLineageChain(buildMemoryLineageChain(db, r, rowCache).chain);
+                            lineage = sanitizeLineageChain(buildMemoryLineageChain(db, r, rowCache, { project: targetProject }).chain);
                             r._lineageChain = lineage;
                         } else if (lineage && (gov.active || normCategory)) {
                             lineage = sanitizeLineageChain(lineage);
@@ -3989,6 +4055,7 @@ export async function unifiedRetrieve({
                         candidateMap,
                         allCandidateRows,
                         normCategory,
+                        project: targetProject,
                         selectCols
                     });
                     if (relProbe.triggered) {
@@ -3996,7 +4063,7 @@ export async function unifiedRetrieve({
                             const newlyProbedRows = [];
                             for (const rescuedRow of relProbe.rescuedRows) {
                                 const numId = Number(rescuedRow.id);
-                                if (!checkCandidateRowApproval(rescuedRow)) {
+                                if (!isRowProjectAllowed(rescuedRow) || !checkCandidateRowApproval(rescuedRow)) {
                                     relProbe.relationalBoostById.delete(numId);
                                     continue;
                                 }
@@ -4244,18 +4311,20 @@ export async function unifiedRetrieve({
                         chunk?.sync_uuid,
                         chunk?.syncUuid
                     ].filter(v => v !== undefined && v !== null && String(v).trim() !== '');
-                    if (syncUuidCandidates.some(u => localKnownSyncUuids.has(String(u)))) continue;
-
-                    const localIdCandidates = [
-                        parseHydraLocalId(tenantMeta.local_id),
-                        parseHydraLocalId(legacyMeta.local_id),
-                        parseHydraLocalId(addlMeta.local_id),
-                        parseHydraLocalId(chunk?.local_id),
-                        parseHydraLocalId(chunk?.source_id),
-                        parseHydraLocalId(chunk?.sourceId),
-                        parseHydraLocalId(chunk?.id)
-                    ].filter(v => v !== null);
-                    if (localIdCandidates.some(lid => localKnownIds.has(lid))) continue;
+                    if (syncUuidCandidates.length > 0) {
+                        if (syncUuidCandidates.some(u => localKnownSyncUuids.has(String(u)))) continue;
+                    } else {
+                        const localIdCandidates = [
+                            parseHydraLocalId(tenantMeta.local_id),
+                            parseHydraLocalId(legacyMeta.local_id),
+                            parseHydraLocalId(addlMeta.local_id),
+                            parseHydraLocalId(chunk?.local_id),
+                            parseHydraLocalId(chunk?.source_id),
+                            parseHydraLocalId(chunk?.sourceId),
+                            parseHydraLocalId(chunk?.id)
+                        ].filter(v => v !== null);
+                        if (localIdCandidates.some(lid => localKnownIds.has(lid))) continue;
+                    }
 
                     const normText = chunkText.toLowerCase();
                     if (existingContents.has(normText)) continue;
@@ -4273,6 +4342,20 @@ export async function unifiedRetrieve({
                         legacyMeta.cosine_similarity
                     ].find(v => typeof v === 'number' && Number.isFinite(v) && v >= -1 && v <= 1);
                     const rawHydraCosine = explicitCosine !== undefined ? explicitCosine : null;
+                    const rawHydraTimestamp =
+                        chunk?.timestamp ||
+                        chunk?.created_at ||
+                        tenantMeta.created_at ||
+                        tenantMeta.timestamp ||
+                        addlMeta.created_at ||
+                        addlMeta.timestamp ||
+                        legacyMeta.created_at ||
+                        legacyMeta.timestamp ||
+                        null;
+                    const parsedHydraTs = rawHydraTimestamp ? parseUtcTimestamp(rawHydraTimestamp) : null;
+                    const validatedHydraCreatedAt = (parsedHydraTs && Number.isFinite(parsedHydraTs.getTime()))
+                        ? parsedHydraTs.toISOString()
+                        : null;
                     items.push({
                         type: 'memory',
                         id: chunk.source_id || chunk.id || `hydra-${idx + 1}`,
@@ -4280,6 +4363,7 @@ export async function unifiedRetrieve({
                         status: 'ACTIVE',
                         title: `HydraDB Graph Memory (${chunk.title || chunk.source_id || `chunk-${idx + 1}`})`,
                         content: chunkText,
+                        ...(validatedHydraCreatedAt ? { created_at: validatedHydraCreatedAt } : {}),
                         score: honestHydraScore,
                         rawScore: honestHydraScore,
                         rawSemanticScore: rawHydraCosine
@@ -4345,7 +4429,14 @@ export async function unifiedRetrieve({
         packed.totalTokens = estimateTokens(packed.contextText);
 
         const activeStateEvidence = stateHeaderActive
-            ? stateMatchedItems.filter(it => it && it.score >= 0.50)
+            ? stateMatchedItems
+                .filter(it => it && it.score >= 0.50)
+                .map(it => {
+                    const retainedSnippet = extractRetainedStateSnippet(stateHeader, it);
+                    if (retainedSnippet === null) return null;
+                    return buildRetainedEvidenceItem(it, retainedSnippet);
+                })
+                .filter(Boolean)
             : [];
         const evidenceItems = [...packed.packedItems];
         const packedMemIdKeys = new Set(
@@ -4848,6 +4939,7 @@ export async function unifiedRetrieve({
         const targetStateTokens = Math.max(0, estimateTokens(stateHeader) - overTokens - 3);
         if (targetStateTokens >= 12) {
             stateHeader = `${clampTextToTokenBudget(stateHeader, targetStateTokens).trimEnd()}\n\n`;
+            syncPoppedCollections({ itemsChanged: true });
         } else {
             stateHeader = '';
             stateHeaderActive = false;

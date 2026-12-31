@@ -1059,5 +1059,95 @@ test('Pillar 1 — Two-Level Hierarchical Episode Rollups (src/episode-rollup.js
         ], { similarityThreshold: 0.88 });
         assert.equal(keptUserDir.length, 2, 'Reversed directional USER instructions must not collapse');
     });
+
+    await t.test('12. R02 Lens 3 regressions: project:null shared DB scoping & transient PRAGMA table_info failure never cached', () => {
+        const db = new DatabaseSync(':memory:');
+        try {
+            db.exec(`
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    status TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    embedding TEXT,
+                    embedding_blob BLOB
+                );
+            `);
+            const ins = db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, created_at, updated_at) VALUES (?, ?, 'lesson', ?, '[]', 'ACTIVE', '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z')`);
+            for (let i = 1; i <= 20; i++) {
+                ins.run(i, 'projA', `[Session 1 | Date: 2026-09-01] USER: Alpha secret ${i} | ASSISTANT: ok`);
+                ins.run(100 + i, 'projB', `[Session 1 | Date: 2026-09-01] USER: Beta secret ${i} | ASSISTANT: ok`);
+            }
+
+            // Item 4: project: null must NOT aggregate projA/projB rows into a NULL rollup
+            const nullBuilt = ensureEpisodeRollups(db, { project: null, minRows: 20 });
+            assert.equal(nullBuilt.ok, true);
+            assert.equal(nullBuilt.active, false, 'project:null on shared DB with zero NULL-project rows must not build rollups from projA/projB');
+            const nullSearch = searchEpisodeRollups(db, { project: null, evalTerms: ['alpha', 'beta'], minRows: 20 });
+            assert.equal(nullSearch.active, false);
+            assert.equal(nullSearch.episodes.length, 0);
+
+            // Adding real NULL-project rows builds ONLY from NULL-project rows
+            for (let i = 201; i <= 220; i++) {
+                ins.run(i, null, `[Session 1 | Date: 2026-09-01] USER: Legacy shared note ${i} | ASSISTANT: ok`);
+            }
+            const nullBuilt2 = ensureEpisodeRollups(db, { project: null, minRows: 20 });
+            assert.equal(nullBuilt2.active, true);
+            const nullRollup = db.prepare(`SELECT child_ids_json FROM ide_episode_rollups WHERE project IS NULL`).get();
+            const nullChildIds = JSON.parse(nullRollup.child_ids_json);
+            assert.equal(nullChildIds.length, 20);
+            assert.ok(nullChildIds.every(id => id >= 201 && id <= 220), 'NULL-project rollup must contain ONLY NULL-project child IDs');
+
+            // Item 3: transient SQLITE_BUSY on first PRAGMA table_info must fail closed & retry cleanly
+            const busyDb = new DatabaseSync(':memory:');
+            try {
+                busyDb.exec(`
+                    CREATE TABLE ide_agent_memory (
+                        id INTEGER PRIMARY KEY,
+                        project TEXT,
+                        category TEXT,
+                        content TEXT,
+                        tags TEXT,
+                        status TEXT,
+                        created_at TEXT,
+                        updated_at TEXT,
+                        embedding TEXT,
+                        embedding_blob BLOB
+                    );
+                `);
+                const insBusy = busyDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, created_at, updated_at) VALUES (?, ?, 'lesson', ?, '[]', 'ACTIVE', '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z')`);
+                for (let i = 1; i <= 10; i++) {
+                    insBusy.run(i, 'projA', `[Session 1 | Date: 2026-09-01] USER: Alpha ${i} | ASSISTANT: ok`);
+                    insBusy.run(100 + i, 'projB', `[Session 1 | Date: 2026-09-01] USER: Beta ${i} | ASSISTANT: ok`);
+                }
+                const origPrepare = busyDb.prepare.bind(busyDb);
+                let threwOnce = false;
+                busyDb.prepare = (sql) => {
+                    if (!threwOnce && String(sql).includes('PRAGMA table_info(ide_agent_memory)')) {
+                        threwOnce = true;
+                        throw new Error('SQLITE_BUSY: database is locked');
+                    }
+                    return origPrepare(sql);
+                };
+                const failRes = ensureEpisodeRollups(busyDb, { project: 'projA', minRows: 20 });
+                assert.equal(threwOnce, true);
+                assert.equal(failRes.ok, false, 'Transient PRAGMA error must fail closed');
+                assert.equal(failRes.active, false);
+
+                // Subsequent call after recovery retries schema discovery and isolates projA (10 rows < 20)
+                const retryRes = ensureEpisodeRollups(busyDb, { project: 'projA', minRows: 20 });
+                assert.equal(retryRes.ok, true);
+                assert.equal(retryRes.active, false, 'Recovered projA (10 rows) must NOT combine with projB (10 rows) to hit minRows=20');
+            } finally {
+                busyDb.close();
+            }
+        } finally {
+            db.close();
+        }
+    });
 });
 

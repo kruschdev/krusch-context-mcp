@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
     getProjectDb,
     resolveProjectPath,
@@ -1010,6 +1012,306 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
             else process.env.HYDRADB_API_KEY = prevHydraKey;
             if (prevHydraTest === undefined) delete process.env.HYDRADB_ALLOW_TEST_PUSH;
             else process.env.HYDRADB_ALLOW_TEST_PUSH = prevHydraTest;
+        }
+    });
+
+    await t.test('9. R02 Lens 3 E2E regressions: graph rescue isolation, legacy lineage isolation, transient PRAGMA retry, scoped FTS manifest, post-await revalidation, handoff key priority, truncated grounding, Hydra unsafe IDs/timestamps/sync_uuid dedup', async () => {
+        const origFetch = globalThis.fetch;
+        const prevSqlitePath = process.env.SQLITE_PATH;
+        const prevHydraUrl = process.env.HYDRADB_BASE_URL;
+        const prevHydraKey = process.env.HYDRADB_API_KEY;
+        const prevHydraTest = process.env.HYDRADB_ALLOW_TEST_PUSH;
+        const prevMockEmb = process.env.MOCK_EMBEDDINGS;
+        const prevOllamaUrl = process.env.OLLAMA_URL;
+        const prevEmbedUrl = process.env.EMBEDDING_URL;
+        const prevOpenRouter = process.env.OPENROUTER_API_KEY;
+
+        const r2SharedPath = path.join(os.tmpdir(), `krusch_r2_shared_${runId}.db`);
+        const { DatabaseSync } = await import('node:sqlite');
+        try {
+            // Item 1 (E2E): relational graph rescue must never pull projB #2 into projA
+            const gDb = new DatabaseSync(r2SharedPath);
+            gDb.exec(`
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    provenance TEXT,
+                    status TEXT,
+                    supersedes_id INTEGER,
+                    superseded_by INTEGER,
+                    invalidated_reason TEXT,
+                    sync_uuid TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    embedding TEXT,
+                    embedding_blob BLOB
+                );
+                CREATE TABLE ide_agent_nuggets (
+                    key TEXT NOT NULL,
+                    project TEXT,
+                    kind TEXT NOT NULL DEFAULT 'project',
+                    value TEXT NOT NULL,
+                    created_at TEXT,
+                    updated_at TEXT
+                );
+                CREATE VIRTUAL TABLE ide_agent_memory_fts USING fts5(content, tags, content='ide_agent_memory', content_rowid='id', tokenize='porter unicode61');
+                CREATE TRIGGER ide_agent_memory_ai AFTER INSERT ON ide_agent_memory BEGIN
+                    INSERT INTO ide_agent_memory_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags);
+                END;
+                CREATE TRIGGER ide_agent_memory_au AFTER UPDATE ON ide_agent_memory BEGIN
+                    INSERT INTO ide_agent_memory_fts(ide_agent_memory_fts, rowid, content, tags) VALUES('delete', old.id, old.content, old.tags);
+                    INSERT INTO ide_agent_memory_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags);
+                END;
+            `);
+            const insG = gDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, sync_uuid, created_at, updated_at) VALUES (?, ?, 'decision', ?, '[]', 'ACTIVE', ?, ?, ?)`);
+            insG.run(1, 'projA', 'Aurora ledger see Memory #2 rule INV-42', 'uuid-a-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            insG.run(2, 'projB', 'Aurora ledger confidential beta secrets INV-42', 'uuid-b-2', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');
+            gDb.close();
+
+            process.env.SQLITE_PATH = r2SharedPath;
+            const sharedDb = await getProjectDb('projA');
+
+            const rescueRes = await unifiedRetrieve({ query: 'Aurora ledger', project: 'projA', limit_tokens: 900 });
+            assert.ok(!rescueRes.content[0].text.includes('confidential beta secrets'), 'Default fusion relational rescue must not leak projB #2 into projA');
+            assert.ok(!rescueRes.citations.some(c => Number(c.id) === 2), 'projB #2 must not appear in projA citations');
+
+            // Item 2 (E2E): legacy NULL memory superseded by projB ACTIVE memory must not leak into projA
+            sharedDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, superseded_by, created_at, updated_at) VALUES (30, NULL, 'decision', 'Legacy v1 atlas spec', '[]', 'SUPERSEDED', 31, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+            sharedDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, created_at, updated_at) VALUES (31, 'projB', 'decision', 'Confidential beta atlas v2', '[]', 'ACTIVE', 30, '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')`).run();
+            const linNoInc = await unifiedRetrieve({ query: 'atlas spec', project: 'projA', include_lineage: false, limit_tokens: 900 });
+            const linYesInc = await unifiedRetrieve({ query: 'atlas spec history', project: 'projA', include_lineage: true, limit_tokens: 900 });
+            assert.ok(!linNoInc.content[0].text.includes('Confidential beta atlas v2'), 'include_lineage:false must not leak projB replacement');
+            assert.ok(!linYesInc.content[0].text.includes('Confidential beta atlas v2'), 'include_lineage:true must not leak projB replacement');
+            assert.ok(!linYesInc.chronological_order.includes(31), 'projB replacement ID must not appear in projA chronological_order');
+
+            // Item 6 (E2E): inserting unrelated projB memory must NOT invalidate projA's lock_corpus_index manifest
+            const manA1 = computeKnowledgeScopeManifest(sharedDb, { project: 'projA', lock_corpus_index: true });
+            sharedDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, created_at, updated_at) VALUES (40, 'projB', 'decision', 'Unrelated projB delta entry', '[]', 'ACTIVE', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')`).run();
+            const manARes = await unifiedRetrieve({
+                query: 'Aurora ledger',
+                project: 'projA',
+                limit_tokens: 900,
+                governance: {
+                    active: true,
+                    lock_corpus_index: true,
+                    expected_manifest_hash: manA1.manifest_hash
+                }
+            });
+            assert.notEqual(manARes.epistemic_status, 'GOVERNANCE_BLOCKED', `Unrelated projB insert must not invalidate projA manifest: ${JSON.stringify(manARes.governance)}`);
+
+            // Item 8 (E2E): governed state handoff-first sort prioritizes key='handoff' with kind='project'
+            const insNug = sharedDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, kind, value, created_at, updated_at) VALUES (?, 'projA', 'project', ?, ?, ?)`);
+            insNug.run('handoff', 'Resume deploying Aurora v2 after QA', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            for (let i = 1; i <= 22; i++) {
+                insNug.run(`note-${String(i).padStart(2, '0')}`, `Ordinary nugget ${i}`, '2026-06-01T00:00:00Z', `2026-06-${String(Math.min(28, i)).padStart(2, '0')}T00:00:00Z`);
+            }
+            const govStateNug = await unifiedRetrieve({
+                query: '*',
+                mode: 'state',
+                project: 'projA',
+                limit_tokens: 2400,
+                governance: { active: true }
+            });
+            assert.ok(govStateNug.content[0].text.includes('Resume deploying Aurora v2 after QA'), 'key=handoff (kind=project) must survive top-20 governed state nugget cutoff');
+
+            // Item 9 (E2E): truncated packed evidence AND truncated governed state evidence must not report GROUNDED / coverage 1
+            const truncE2eProj = `test_r2_trunc_${runId}`;
+            const truncE2eDb = await getProjectDb(truncE2eProj);
+            truncE2eDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at) VALUES (?, 'decision', ?, '[]', 'ACTIVE', '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')`)
+                .run(truncE2eProj, `Orion ${'Background filler prose. '.repeat(35)}quartz deployment`);
+            const truncPackedRes = await unifiedRetrieve({
+                query: 'Orion quartz deployment',
+                project: truncE2eProj,
+                limit_tokens: 120
+            });
+            assert.notEqual(truncPackedRes.attribute_grounding.status, 'GROUNDED', `Truncated packed evidence must not be GROUNDED: ${JSON.stringify(truncPackedRes.attribute_grounding)}`);
+            assert.ok(truncPackedRes.attribute_grounding.max_joint_user_coverage < 1, `Expected <1 coverage, got ${truncPackedRes.attribute_grounding.max_joint_user_coverage}`);
+
+            const truncStateRes = await unifiedRetrieve({
+                query: 'Orion quartz deployment',
+                project: truncE2eProj,
+                include_state: true,
+                limit_tokens: 900,
+                governance: { active: true }
+            });
+            assert.notEqual(truncStateRes.attribute_grounding.status, 'GROUNDED', `Truncated governed state evidence must not be GROUNDED: ${JSON.stringify(truncStateRes.attribute_grounding)}`);
+            assert.ok(truncStateRes.attribute_grounding.max_joint_user_coverage < 1, `Expected <1 state coverage, got ${truncStateRes.attribute_grounding.max_joint_user_coverage}`);
+            ephemeralProjects.push(truncE2eProj);
+
+            // Item 7 (E2E): governed hybrid include_state without expected_manifest_hash revalidates after embedding await
+            const revalProj = `test_r2_reval_${runId}`;
+            const revalDb = await getProjectDb(revalProj);
+            const revalTargetId = Number(revalDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at) VALUES (?, 'decision', 'Quasar baseline setting alpha', '[]', 'ACTIVE', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run(revalProj).lastInsertRowid);
+            for (let i = 1; i <= 6; i++) {
+                revalDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status, created_at, updated_at) VALUES (?, 'decision', ?, '[]', 'ACTIVE', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')`).run(revalProj, `Newer state item ${i}`);
+            }
+            process.env.MOCK_EMBEDDINGS = '0';
+            process.env.OLLAMA_URL = 'http://127.0.0.1:19999';
+            delete process.env.EMBEDDING_URL;
+            delete process.env.OPENROUTER_API_KEY;
+            let mutatedDuringEmbed = false;
+            globalThis.fetch = async (url, opts) => {
+                if (String(url).includes('/api/embed')) {
+                    mutatedDuringEmbed = true;
+                    revalDb.prepare(`UPDATE ide_agent_memory SET content = 'Quasar MUTATED during embed await' WHERE id = ?`).run(revalTargetId);
+                    const vec = Array.from({ length: 1024 }, (_, idx) => Math.sin(idx + 1) * 0.05);
+                    return new Response(JSON.stringify({ embeddings: [vec] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return origFetch(url, opts);
+            };
+            const revalRes = await unifiedRetrieve({
+                query: 'Quasar baseline setting',
+                project: revalProj,
+                include_state: true,
+                limit_tokens: 1200,
+                governance: { active: true }
+            });
+            assert.equal(mutatedDuringEmbed, true, 'Embedding fetch hook must fire and mutate DB during await');
+            assert.equal(revalRes.epistemic_status, 'GOVERNANCE_BLOCKED');
+            assert.equal(revalRes.governance?.block_reason, 'MANIFEST_MISMATCH');
+            ephemeralProjects.push(revalProj);
+            process.env.MOCK_EMBEDDINGS = prevMockEmb ?? '1';
+            if (prevOllamaUrl === undefined) delete process.env.OLLAMA_URL;
+            else process.env.OLLAMA_URL = prevOllamaUrl;
+
+            // Item 3 (E2E): transient SQLITE_BUSY on first PRAGMA table_info fails closed and retries on next call
+            const origSharedPrepare = sharedDb.prepare.bind(sharedDb);
+            const busyProj = `test_r2_busy_${runId}`;
+            const busyDbPath = path.join(os.tmpdir(), `krusch_r2_busy_${runId}.db`);
+            const rawBusy = new DatabaseSync(busyDbPath);
+            rawBusy.exec(`
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    status TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    embedding TEXT,
+                    embedding_blob BLOB
+                );
+                CREATE TABLE ide_agent_nuggets (
+                    key TEXT NOT NULL,
+                    project TEXT,
+                    kind TEXT NOT NULL DEFAULT 'project',
+                    value TEXT NOT NULL,
+                    created_at TEXT,
+                    updated_at TEXT
+                );
+            `);
+            rawBusy.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, created_at, updated_at) VALUES (1, 'projA', 'decision', 'Alpha secret item', '[]', 'ACTIVE', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+            rawBusy.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, created_at, updated_at) VALUES (2, 'projB', 'decision', 'Beta secret item', '[]', 'ACTIVE', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+            rawBusy.close();
+            process.env.SQLITE_PATH = busyDbPath;
+            const busyHandle = await getProjectDb(busyProj);
+            const origBusyPrepare = busyHandle.prepare.bind(busyHandle);
+            let busyThrewOnce = false;
+            busyHandle.prepare = (sql) => {
+                if (!busyThrewOnce && String(sql).includes('PRAGMA table_info(ide_agent_memory)')) {
+                    busyThrewOnce = true;
+                    throw new Error('SQLITE_BUSY: database is locked');
+                }
+                return origBusyPrepare(sql);
+            };
+            const busyFirst = await unifiedRetrieve({ query: '*', mode: 'state', project: 'projA', limit_tokens: 900, governance: { active: true } });
+            assert.equal(busyThrewOnce, true);
+            assert.equal(busyFirst.epistemic_status, 'GOVERNANCE_BLOCKED');
+            assert.equal(busyFirst.governance?.block_reason, 'MANIFEST_EVALUATION_ERROR');
+            const busySecond = await unifiedRetrieve({ query: '*', mode: 'state', project: 'projA', limit_tokens: 900, governance: { active: true } });
+            assert.ok(busySecond.content[0].text.includes('Alpha secret item'));
+            assert.ok(!busySecond.content[0].text.includes('Beta secret item'), 'Recovered PRAGMA lookup must isolate projA from projB');
+            void origSharedPrepare;
+
+            // Items 10a, 10b & 12 (E2E): Hydra unsafe-int IDs, timestamps, and sync_uuid dedup precedence over local_id
+            process.env.SQLITE_PATH = r2SharedPath;
+            process.env.HYDRADB_BASE_URL = 'http://127.0.0.1:29999';
+            process.env.HYDRADB_API_KEY = 'dummy-key';
+            process.env.HYDRADB_ALLOW_TEST_PUSH = 'true';
+            globalThis.fetch = async (url, opts) => {
+                if (String(url).includes('127.0.0.1:29999')) {
+                    return new Response(JSON.stringify({
+                        chunks: [
+                            {
+                                id: '9007199254740992',
+                                text: 'Hydra cobalt ledger sync is enabled always.',
+                                timestamp: '2026-01-10T00:00:00Z',
+                                score: 0.85,
+                                tenant_metadata: { status: 'ACTIVE', category: 'decision', sync_uuid: 'remote-big-1' }
+                            },
+                            {
+                                id: '9007199254740993',
+                                text: 'Hydra cobalt ledger sync is disabled never.',
+                                timestamp: '2026-12-10T00:00:00Z',
+                                score: 0.84,
+                                tenant_metadata: { status: 'ACTIVE', category: 'decision', sync_uuid: 'remote-big-2' }
+                            },
+                            {
+                                id: 'hydra-a',
+                                text: 'Hydra quartz cluster mode is enabled always.',
+                                timestamp: '2026-12-20T00:00:00Z',
+                                created_at: '2026-12-20T00:00:00Z',
+                                score: 0.83,
+                                tenant_metadata: { status: 'ACTIVE', category: 'decision', sync_uuid: 'remote-ts-a' }
+                            },
+                            {
+                                id: 'hydra-z',
+                                text: 'Hydra quartz cluster mode is disabled never.',
+                                timestamp: '2026-01-20T00:00:00Z',
+                                created_at: '2026-01-20T00:00:00Z',
+                                score: 0.82,
+                                tenant_metadata: { status: 'ACTIVE', category: 'decision', sync_uuid: 'remote-ts-z' }
+                            },
+                            {
+                                id: '1',
+                                local_id: 1,
+                                text: 'Remote replica unique note colliding on local_id 1',
+                                timestamp: '2026-05-01T00:00:00Z',
+                                score: 0.80,
+                                tenant_metadata: { status: 'ACTIVE', category: 'decision', sync_uuid: 'uuid-distinct-remote-1' }
+                            }
+                        ]
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return origFetch(url, opts);
+            };
+            const hydraRes = await unifiedRetrieve({ query: 'Hydra cobalt quartz remote replica', project: 'projA', limit_tokens: 2000 });
+            const bigConf = hydraRes.conflicts.find(c => c.memory_ids.includes('9007199254740992'));
+            assert.ok(bigConf, `Expected conflict for unsafe-int IDs: ${JSON.stringify(hydraRes.conflicts)}`);
+            assert.deepEqual(bigConf.memory_ids, ['9007199254740992', '9007199254740993']);
+            assert.ok(hydraRes.chronological_order.includes('9007199254740992') && hydraRes.chronological_order.includes('9007199254740993'));
+
+            const tsConf = hydraRes.conflicts.find(c => c.memory_ids.includes('hydra-a') && c.memory_ids.includes('hydra-z'));
+            assert.ok(tsConf, `Expected conflict for hydra-a/hydra-z: ${JSON.stringify(hydraRes.conflicts)}`);
+            assert.equal(tsConf.newer_id, 'hydra-a', 'December 2026 hydra-a must beat January 2026 hydra-z');
+            assert.equal(tsConf.older_id, 'hydra-z');
+
+            assert.ok(hydraRes.content[0].text.includes('Remote replica unique note colliding on local_id 1'), 'Different sync_uuid must prevent local_id fallback dedup');
+            ephemeralProjects.push(busyProj);
+        } finally {
+            globalThis.fetch = origFetch;
+            if (prevSqlitePath === undefined) delete process.env.SQLITE_PATH;
+            else process.env.SQLITE_PATH = prevSqlitePath;
+            if (prevHydraUrl === undefined) delete process.env.HYDRADB_BASE_URL;
+            else process.env.HYDRADB_BASE_URL = prevHydraUrl;
+            if (prevHydraKey === undefined) delete process.env.HYDRADB_API_KEY;
+            else process.env.HYDRADB_API_KEY = prevHydraKey;
+            if (prevHydraTest === undefined) delete process.env.HYDRADB_ALLOW_TEST_PUSH;
+            else process.env.HYDRADB_ALLOW_TEST_PUSH = prevHydraTest;
+            if (prevMockEmb === undefined) delete process.env.MOCK_EMBEDDINGS;
+            else process.env.MOCK_EMBEDDINGS = prevMockEmb;
+            if (prevOllamaUrl === undefined) delete process.env.OLLAMA_URL;
+            else process.env.OLLAMA_URL = prevOllamaUrl;
+            if (prevEmbedUrl === undefined) delete process.env.EMBEDDING_URL;
+            else process.env.EMBEDDING_URL = prevEmbedUrl;
+            if (prevOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+            else process.env.OPENROUTER_API_KEY = prevOpenRouter;
+            try { fs.rmSync(r2SharedPath, { force: true }); } catch {}
+            try { fs.rmSync(path.join(os.tmpdir(), `krusch_r2_busy_${runId}.db`), { force: true }); } catch {}
         }
     });
 });

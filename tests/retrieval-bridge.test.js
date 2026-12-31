@@ -852,4 +852,79 @@ test('Pillar 2 (v2.0): 2-Hop Multi-Session Bridge Expansion Suite (src/retrieval
         assert.deepEqual([...res.bridgeBoostById.keys()], [50], 'Unapproved bridge rows must not displace approved row #50 before top-12 cutoff');
         db.close();
     });
+
+    await t.test('11. R02 Lens 3 regressions: in-memory allCandidateRows project filter & transient PRAGMA failure retry', () => {
+        const db = new DatabaseSync(':memory:');
+        try {
+            db.exec(`CREATE TABLE ide_agent_memory (id INTEGER PRIMARY KEY, project TEXT, category TEXT, content TEXT, tags TEXT, status TEXT, supersedes_id INTEGER, superseded_by INTEGER, invalidated_reason TEXT, created_at TEXT, updated_at TEXT, embedding TEXT, embedding_blob BLOB);`);
+            const qVec = makeAxisVec([[0, 1.0]], { dense: true, seed: 81 });
+            const hop1Vec = makeAxisVec([[0, 0.90], [1, 0.43]], { dense: true, seed: 82 });
+            const bridgeVec = makeAxisVec([[0, 0.72], [2, 0.69]], { dense: true, seed: 83 });
+            const ins = db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, embedding_blob) VALUES (?, ?, 'decision', ?, ?, 'ACTIVE', ?)`);
+            ins.run(1, 'projA', '[Session 1] USER: aurora uses zephyrcode routing | ASSISTANT: ok', '["session-1"]', encodeEmbeddingBlob(hop1Vec));
+            for (let i = 2; i <= 40; i++) {
+                ins.run(i, 'projA', `[Session ${i}] USER: routine unrelated note ${i} | ASSISTANT: ok`, `["session-${i}"]`, encodeEmbeddingBlob(makeAxisVec([[10 + (i % 50), 1.0]], { dense: true, seed: i })));
+            }
+            // Approved projA candidate #50 + 12 stronger projB candidates #100..#111 in allCandidateRows
+            ins.run(50, 'projA', '[Session 50] USER: compare zephyrcode bridge details | ASSISTANT: ok', '["session-50"]', encodeEmbeddingBlob(bridgeVec));
+            for (let i = 100; i <= 111; i++) {
+                ins.run(i, 'projB', `[Session ${i}] USER: compare zephyrcode bridge details urgent | ASSISTANT: ok`, `["session-${i}"]`, encodeEmbeddingBlob(bridgeVec));
+            }
+            const allRows = db.prepare(`SELECT * FROM ide_agent_memory ORDER BY id ASC`).all();
+            const candidateMap = new Map([[1, allRows[0]]]);
+            const hop1Items = [{
+                id: 1,
+                type: 'memory',
+                category: 'decision',
+                content: allRows[0].content,
+                tags: allRows[0].tags,
+                rawScore: 0.78,
+                score: 0.78,
+                _sessionId: 1
+            }];
+
+            // Item 3: transient SQLITE_BUSY on PRAGMA table_info fails closed and retries on next call
+            const origPrepare = db.prepare.bind(db);
+            let threwOnce = false;
+            db.prepare = (sql) => {
+                if (!threwOnce && String(sql).includes('PRAGMA table_info(ide_agent_memory)')) {
+                    threwOnce = true;
+                    throw new Error('SQLITE_BUSY: locked');
+                }
+                return origPrepare(sql);
+            };
+            const busyRes = expandMultiHopBridges(db, {
+                rawQuery: 'compare aurora across sessions',
+                queryEmbedding: qVec,
+                hasRealQueryEmbedding: true,
+                distinctiveTerms: ['aurora', 'compare'],
+                distinctiveStems: ['aurora', 'compar'],
+                hop1Items,
+                candidateMap,
+                allCandidateRows: allRows,
+                project: 'projA'
+            });
+            assert.equal(threwOnce, true);
+            assert.equal(busyRes.ok, false, 'Transient PRAGMA failure must fail closed');
+            assert.equal(busyRes.triggered, false);
+
+            // Item 5: recovered call filters projB candidates out of allCandidateRows BEFORE top-12 truncation
+            const res = expandMultiHopBridges(db, {
+                rawQuery: 'compare aurora across sessions',
+                queryEmbedding: qVec,
+                hasRealQueryEmbedding: true,
+                distinctiveTerms: ['aurora', 'compare'],
+                distinctiveStems: ['aurora', 'compar'],
+                hop1Items,
+                candidateMap,
+                allCandidateRows: allRows,
+                project: 'projA'
+            });
+            assert.equal(res.ok, true);
+            assert.equal(res.triggered, true);
+            assert.deepEqual([...res.bridgeBoostById.keys()], [50], 'projB rows in allCandidateRows must be excluded before top-12 ranking');
+        } finally {
+            db.close();
+        }
+    });
 });

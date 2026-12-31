@@ -21,10 +21,9 @@ function normalizeEpistemicIdKey(rawId) {
     if (typeof rawId === 'number' && Number.isFinite(rawId)) return rawId;
     if (typeof rawId === 'string') {
         const trimmed = rawId.trim();
-        if (trimmed !== '') {
+        if (/^(?:0|-?[1-9]\d*)$/.test(trimmed)) {
             const n = Number(trimmed);
-            if (Number.isFinite(n)) return n;
-            return trimmed;
+            if (Number.isSafeInteger(n) && String(n) === trimmed) return n;
         }
         return rawId;
     }
@@ -56,34 +55,92 @@ const EXPLICIT_METRIC_LABELS = new Set([
     'shards', 'shard', 'nodes', 'node', 'instances', 'instance', 'rate',
     'budget', 'size', 'count', 'version', 'weight', 'batch', 'concurrency'
 ]);
+const EXPLICIT_METRIC_LABEL_STEMS = new Set([...EXPLICIT_METRIC_LABELS].map(stemToken));
 
 const lineageStmtCache = new WeakMap();
+const memoryProjectColCache = new WeakMap();
 
-function getLineageStatements(db) {
-    let stmts = lineageStmtCache.get(db);
-    if (!stmts) {
-        stmts = {
+function hasMemoryProjectColumn(db) {
+    if (!db || typeof db.prepare !== 'function') return false;
+    if (memoryProjectColCache.has(db)) return memoryProjectColCache.get(db);
+    const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
+    if (!Array.isArray(cols)) {
+        throw new Error('PRAGMA table_info(ide_agent_memory) returned non-array result');
+    }
+    const hasCol = cols.some(c => c && c.name === 'project');
+    if (cols.length > 0) {
+        memoryProjectColCache.set(db, hasCol);
+    }
+    return hasCol;
+}
+
+function getLineageStatements(db, hasProjCol = false) {
+    let entry = lineageStmtCache.get(db);
+    if (!entry) {
+        entry = {};
+        lineageStmtCache.set(db, entry);
+    }
+    const cacheKey = hasProjCol ? 'scoped' : 'legacy';
+    if (!entry[cacheKey]) {
+        const projSelect = hasProjCol ? ', project' : '';
+        const base = {
             byId: db.prepare(`
-                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
+                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob${projSelect}
                 FROM ide_agent_memory
                 WHERE id = ?
             `),
             childBySupersedes: db.prepare(`
-                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
+                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob${projSelect}
                 FROM ide_agent_memory
                 WHERE supersedes_id = ?
                 ORDER BY id DESC LIMIT 1
             `),
             parentBySupersededBy: db.prepare(`
-                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob
+                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob${projSelect}
                 FROM ide_agent_memory
                 WHERE superseded_by = ?
                 ORDER BY id ASC LIMIT 1
             `)
         };
-        lineageStmtCache.set(db, stmts);
+        if (hasProjCol) {
+            base.byIdScoped = db.prepare(`
+                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob, project
+                FROM ide_agent_memory
+                WHERE id = ? AND (project = ? OR project IS NULL)
+            `);
+            base.childBySupersedesScoped = db.prepare(`
+                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob, project
+                FROM ide_agent_memory
+                WHERE supersedes_id = ? AND (project = ? OR project IS NULL)
+                ORDER BY id DESC LIMIT 1
+            `);
+            base.parentBySupersededByScoped = db.prepare(`
+                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob, project
+                FROM ide_agent_memory
+                WHERE superseded_by = ? AND (project = ? OR project IS NULL)
+                ORDER BY id ASC LIMIT 1
+            `);
+            base.byIdNull = db.prepare(`
+                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob, project
+                FROM ide_agent_memory
+                WHERE id = ? AND project IS NULL
+            `);
+            base.childBySupersedesNull = db.prepare(`
+                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob, project
+                FROM ide_agent_memory
+                WHERE supersedes_id = ? AND project IS NULL
+                ORDER BY id DESC LIMIT 1
+            `);
+            base.parentBySupersededByNull = db.prepare(`
+                SELECT id, category, content, tags, status, supersedes_id, superseded_by, invalidated_reason, created_at, updated_at, embedding, embedding_blob, project
+                FROM ide_agent_memory
+                WHERE superseded_by = ? AND project IS NULL
+                ORDER BY id ASC LIMIT 1
+            `);
+        }
+        entry[cacheKey] = base;
     }
-    return stmts;
+    return entry[cacheKey];
 }
 
 /**
@@ -92,38 +149,78 @@ function getLineageStatements(db) {
  * @param {object} db - SQLite DatabaseSync instance
  * @param {object} seedRow - Memory row from ide_agent_memory
  * @param {Map<number, object>} [rowCache] - Optional ID -> row cache
+ * @param {object} [options] - Optional scoping options (`{ project }`)
  * @returns {{ chain: Array<object>, terminalActiveRow: object|null }}
  */
-export function buildMemoryLineageChain(db, seedRow, rowCache = new Map()) {
+export function buildMemoryLineageChain(db, seedRow, rowCache = new Map(), options = {}) {
     if (!db || !seedRow) return { chain: [], terminalActiveRow: null };
 
-    const stmts = getLineageStatements(db);
+    const hasProjCol = hasMemoryProjectColumn(db);
+    const hasScopeOpt = Boolean(options && typeof options === 'object' && options.project !== undefined);
+    const rawScope = hasScopeOpt ? options.project : seedRow.project;
+    const scopeProject = (typeof rawScope === 'string' && rawScope.trim()) ? rawScope.trim() : null;
+    const stmts = getLineageStatements(db, hasProjCol);
+
+    const isRowProjectAllowed = (row) => {
+        if (!hasProjCol) return true;
+        if (!row || row.project === undefined) return false;
+        if (scopeProject) return row.project === scopeProject || row.project === null;
+        return row.project === null;
+    };
 
     const getRowById = (id) => {
         const numId = Number(id);
         if (!Number.isFinite(numId) || numId <= 0) return null;
-        if (rowCache.has(numId)) return rowCache.get(numId);
-        const row = stmts.byId.get(numId);
-        if (row) rowCache.set(numId, row);
-        return row || null;
+        if (rowCache.has(numId)) {
+            const cached = rowCache.get(numId);
+            if (!hasProjCol) return cached;
+            if (cached && cached.project !== undefined) {
+                return isRowProjectAllowed(cached) ? cached : null;
+            }
+        }
+        const row = hasProjCol
+            ? (scopeProject ? stmts.byIdScoped.get(numId, scopeProject) : stmts.byIdNull.get(numId))
+            : stmts.byId.get(numId);
+        if (row && isRowProjectAllowed(row)) {
+            rowCache.set(numId, row);
+            return row;
+        }
+        return null;
     };
 
     const getChildBySupersedesId = (parentId) => {
         const numId = Number(parentId);
         if (!Number.isFinite(numId) || numId <= 0) return null;
-        const row = stmts.childBySupersedes.get(numId);
-        if (row) rowCache.set(Number(row.id), row);
-        return row || null;
+        const row = hasProjCol
+            ? (scopeProject
+                ? stmts.childBySupersedesScoped.get(numId, scopeProject)
+                : stmts.childBySupersedesNull.get(numId))
+            : stmts.childBySupersedes.get(numId);
+        if (row && isRowProjectAllowed(row)) {
+            rowCache.set(Number(row.id), row);
+            return row;
+        }
+        return null;
     };
 
     const getParentBySupersededBy = (childId) => {
         const numId = Number(childId);
         if (!Number.isFinite(numId) || numId <= 0) return null;
-        const row = stmts.parentBySupersededBy.get(numId);
-        if (row) rowCache.set(Number(row.id), row);
-        return row || null;
+        const row = hasProjCol
+            ? (scopeProject
+                ? stmts.parentBySupersededByScoped.get(numId, scopeProject)
+                : stmts.parentBySupersededByNull.get(numId))
+            : stmts.parentBySupersededBy.get(numId);
+        if (row && isRowProjectAllowed(row)) {
+            rowCache.set(Number(row.id), row);
+            return row;
+        }
+        return null;
     };
 
+    if (hasProjCol && seedRow.project !== undefined && !isRowProjectAllowed(seedRow)) {
+        return { chain: [], terminalActiveRow: null };
+    }
     rowCache.set(Number(seedRow.id), seedRow);
 
     // 1. Walk backwards to root origin
@@ -165,7 +262,9 @@ export function buildMemoryLineageChain(db, seedRow, rowCache = new Map()) {
         created_at: node.created_at || null
     }));
 
-    const terminalActiveRow = [...fullNodes].reverse().find(n => (n.status || 'ACTIVE') === 'ACTIVE') || null;
+    const terminalActiveRow = [...fullNodes]
+        .reverse()
+        .find(n => (n.status || 'ACTIVE') === 'ACTIVE' && (!hasProjCol || n.project === undefined || isRowProjectAllowed(n))) || null;
     return { chain, terminalActiveRow };
 }
 
@@ -250,11 +349,24 @@ function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
         const ctxTokens = [eligiblePrev, eligibleNext].filter(Boolean);
         const context = new Set(ctxTokens);
         if (!unit && context.size === 0) continue;
+        const prevIsExplicit = Boolean(
+            eligiblePrev &&
+            (stemContext ? EXPLICIT_METRIC_LABEL_STEMS.has(eligiblePrev) : EXPLICIT_METRIC_LABELS.has(eligiblePrev))
+        );
+        const nextIsExplicit = Boolean(
+            eligibleNext &&
+            (stemContext ? EXPLICIT_METRIC_LABEL_STEMS.has(eligibleNext) : EXPLICIT_METRIC_LABELS.has(eligibleNext))
+        );
+        const primaryExplicitLabel = prevIsExplicit
+            ? stemToken(eligiblePrev)
+            : (nextIsExplicit ? stemToken(eligibleNext) : '');
         entries.push({
             raw: `${normNum}${unit}`,
             unit,
             prevLabel: eligiblePrev,
             nextLabel: eligibleNext,
+            hasExplicitLabel: prevIsExplicit || nextIsExplicit,
+            primaryExplicitLabel,
             context,
             ctx: context
         });
@@ -435,14 +547,22 @@ export function detectActiveConflicts(activeItems = [], domainTerms = []) {
                 const { onlyInA, onlyInB } = subtractUnchangedMetrics(a.nums, b.nums);
                 if (onlyInA.length > 0 && onlyInB.length > 0) {
                     const comparableMetric = onlyInA.some(na =>
-                        onlyInB.some(nb =>
-                            na.unit === nb.unit &&
-                            (
+                        onlyInB.some(nb => {
+                            if (na.unit !== nb.unit) return false;
+                            if (na.unit === '' && (na.hasExplicitLabel || nb.hasExplicitLabel)) {
+                                return Boolean(
+                                    na.hasExplicitLabel &&
+                                    nb.hasExplicitLabel &&
+                                    na.primaryExplicitLabel &&
+                                    na.primaryExplicitLabel === nb.primaryExplicitLabel
+                                );
+                            }
+                            return (
                                 [...na.context].some(c => nb.context.has(c)) ||
                                 (na.unit !== '' && subjectJaccard >= 0.35) ||
                                 subjectJaccard >= 0.45
-                            )
-                        )
+                            );
+                        })
                     );
                     if (comparableMetric && (subjectJaccard >= 0.35 || sharedSubjects.length >= 3)) {
                         numericConflict = true;
@@ -1029,11 +1149,15 @@ export function evaluateAttributeGrounding(
 
     const packedUserStems = new Set();
     const firstPackedIdxByStem = new Map();
+    const truncatedPackedById = new Map();
     if (Array.isArray(packedItems)) {
         let memRank = 0;
         for (const it of packedItems) {
             if (!it || (it.type !== undefined && it.type !== 'memory')) continue;
             const itStems = getUserStemsForRow(it);
+            if (it._wasTruncated === true && it.id !== undefined && it.id !== null) {
+                truncatedPackedById.set(normalizeEpistemicIdKey(it.id), it);
+            }
             for (const s of queryStemSet) {
                 if (itStems.has(s)) {
                     packedUserStems.add(s);
@@ -1043,6 +1167,28 @@ export function evaluateAttributeGrounding(
                 }
             }
             memRank++;
+        }
+    }
+
+    // Track delivered-evidence query stems separately from corpus-wide dfUser so truncated excerpts
+    // cannot borrow joint-coverage or anchor-linkage credit from truncated-away tail text.
+    const deliveredRowQueryStems = new Array(corpusN);
+    for (let i = 0; i < corpusN; i++) {
+        const entry = annotatedRows[i];
+        const rowIdKey = normalizeEpistemicIdKey(entry.r?.id);
+        const truncItem = truncatedPackedById.get(rowIdKey);
+        if (truncItem) {
+            const dStems = getUserStemsForRow(truncItem);
+            let dMatched = null;
+            for (const s of queryStemSet) {
+                if (dStems.has(s)) {
+                    if (!dMatched) dMatched = new Set();
+                    dMatched.add(s);
+                }
+            }
+            deliveredRowQueryStems[i] = dMatched;
+        } else {
+            deliveredRowQueryStems[i] = rowQueryStems[i];
         }
     }
 
@@ -1068,12 +1214,12 @@ export function evaluateAttributeGrounding(
 
     const windows = new Array(corpusN);
     for (let k = 0; k < corpusN; k++) {
-        const currSet = rowQueryStems[k];
+        const currSet = deliveredRowQueryStems[k];
         const prevSet = areAdjacentSameSessionTurns(k, k - 1)
-            ? rowQueryStems[k - 1]
+            ? deliveredRowQueryStems[k - 1]
             : null;
         const nextSet = areAdjacentSameSessionTurns(k, k + 1)
-            ? rowQueryStems[k + 1]
+            ? deliveredRowQueryStems[k + 1]
             : null;
 
         let wk = null;

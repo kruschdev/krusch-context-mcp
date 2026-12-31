@@ -17,7 +17,8 @@
 import {
     getParsedEmbedding,
     cosineSimilarity,
-    searchMemoryFts
+    searchMemoryFts,
+    buildFtsMatchQuery
 } from './sqlite-engine.js';
 import { calibrateQuerySimilarity } from './embedding-helper.js';
 import {
@@ -890,6 +891,22 @@ export function calibrateMultiArmFusion(candidates = [], options = {}) {
  *   relationalBoostById: Map<number, { bonus: number, probeScore: number, edgeTypes: string[], matchedUncoveredStems: string[] }>
  * }}
  */
+const memoryProjectColCache = new WeakMap();
+
+function hasMemoryProjectColumn(db) {
+    if (!db || typeof db.prepare !== 'function') return false;
+    if (memoryProjectColCache.has(db)) return memoryProjectColCache.get(db);
+    const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
+    if (!Array.isArray(cols)) {
+        throw new Error('PRAGMA table_info(ide_agent_memory) returned non-array result');
+    }
+    const hasCol = cols.some(c => c && c.name === 'project');
+    if (cols.length > 0) {
+        memoryProjectColCache.set(db, hasCol);
+    }
+    return hasCol;
+}
+
 export function probeRelationalMemoryGraph(db, options = {}) {
     const {
         rawQuery = '',
@@ -902,6 +919,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         candidateMap = new Map(),
         allCandidateRows = [],
         normCategory = null,
+        project = null,
         selectCols = DEFAULT_SELECT_COLS
     } = options || {};
 
@@ -923,8 +941,24 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         return emptyResult();
     }
 
+    const scopeProject = (typeof project === 'string' && project.trim()) ? project.trim() : null;
+    let hasProjCol = false;
+    try {
+        hasProjCol = hasMemoryProjectColumn(db);
+    } catch {
+        return emptyResult(false);
+    }
+    const isRowProjectAllowed = (row) => {
+        if (!hasProjCol) return true;
+        if (row?.project === undefined) return false;
+        if (scopeProject) return row.project === scopeProject || row.project === null;
+        return row.project === null;
+    };
     const dbHasProv = hasProvenanceColumn(db);
-    const safeSelectCols = sanitizeSelectCols(selectCols, dbHasProv);
+    const baseSafeSelectCols = sanitizeSelectCols(selectCols, dbHasProv);
+    const safeSelectCols = (hasProjCol && !baseSafeSelectCols.split(',').map(c => c.trim()).includes('project'))
+        ? `project, ${baseSafeSelectCols}`
+        : baseSafeSelectCols;
 
     const sortedHop1 = [...hop1Items]
         .filter(it => it && !it._isEntityOnlyIsotropicNeighbor)
@@ -1072,11 +1106,20 @@ export function probeRelationalMemoryGraph(db, options = {}) {
             const placeholders = boundedIds.map(() => '?').join(',');
             let idSql = `SELECT ${safeSelectCols} FROM ide_agent_memory WHERE id IN (${placeholders}) AND status = 'ACTIVE'`;
             const idParams = [...boundedIds];
+            if (hasProjCol) {
+                if (scopeProject) {
+                    idSql += ` AND (project = ? OR project IS NULL)`;
+                    idParams.push(scopeProject);
+                } else {
+                    idSql += ` AND project IS NULL`;
+                }
+            }
             if (normCategory) {
                 idSql += ` AND category = ?`;
                 idParams.push(normCategory);
             }
             for (const row of db.prepare(idSql).all(...idParams)) {
+                if (!isRowProjectAllowed(row)) continue;
                 const numId = Number(row.id);
                 if (!candidateMap.has(numId) && !seenRescueIds.has(numId)) {
                     seenRescueIds.add(numId);
@@ -1097,12 +1140,21 @@ export function probeRelationalMemoryGraph(db, options = {}) {
                 const likeClauses = fileBasenames.map(() => `LOWER(provenance) LIKE ? ESCAPE '\\'`);
                 const likeParams = fileBasenames.map(fn => `%${fn.replace(/[\\%_]/g, '\\$&')}%`);
                 let provSql = `SELECT ${safeSelectCols} FROM ide_agent_memory WHERE status = 'ACTIVE' AND provenance IS NOT NULL AND (${likeClauses.join(' OR ')})`;
+                if (hasProjCol) {
+                    if (scopeProject) {
+                        provSql += ` AND (project = ? OR project IS NULL)`;
+                        likeParams.push(scopeProject);
+                    } else {
+                        provSql += ` AND project IS NULL`;
+                    }
+                }
                 if (normCategory) {
                     provSql += ` AND category = ?`;
                     likeParams.push(normCategory);
                 }
                 provSql += ` ORDER BY id DESC LIMIT 24`;
                 for (const row of db.prepare(provSql).all(...likeParams)) {
+                    if (!isRowProjectAllowed(row)) continue;
                     const numId = Number(row.id);
                     if (!candidateMap.has(numId) && !seenRescueIds.has(numId)) {
                         seenRescueIds.add(numId);
@@ -1124,15 +1176,40 @@ export function probeRelationalMemoryGraph(db, options = {}) {
 
     if (ftsProbeTerms.length > 0 && allCandidateRows.length >= 25) {
         try {
-            const ftsRows = searchMemoryFts(db, ftsProbeTerms, {
-                includeSuperseded: false,
-                includeAllActive: true,
-                category: normCategory,
-                selectCols: safeSelectCols,
-                limit: 36
-            });
+            let ftsRows = null;
+            if (hasProjCol && !scopeProject) {
+                const matchExpr = buildFtsMatchQuery(ftsProbeTerms);
+                if (matchExpr) {
+                    const qualCols = safeSelectCols.split(',').map(c => c.trim()).filter(Boolean).map(c => `m.${c}`).join(', ');
+                    let nullFtsSql = `
+                        SELECT ${qualCols}, (-bm25(ide_agent_memory_fts, 1.0, 0.5)) AS _fts_score
+                        FROM ide_agent_memory_fts
+                        JOIN ide_agent_memory m ON m.id = ide_agent_memory_fts.rowid
+                        WHERE ide_agent_memory_fts MATCH ?
+                          AND m.status = 'ACTIVE'
+                          AND m.project IS NULL
+                    `;
+                    const nullFtsParams = [matchExpr];
+                    if (normCategory) {
+                        nullFtsSql += ` AND m.category = ?`;
+                        nullFtsParams.push(normCategory);
+                    }
+                    nullFtsSql += ` ORDER BY _fts_score DESC, m.id DESC LIMIT 36`;
+                    ftsRows = db.prepare(nullFtsSql).all(...nullFtsParams);
+                }
+            } else {
+                ftsRows = searchMemoryFts(db, ftsProbeTerms, {
+                    includeSuperseded: false,
+                    includeAllActive: true,
+                    category: normCategory,
+                    project: hasProjCol ? scopeProject : null,
+                    selectCols: safeSelectCols,
+                    limit: 36
+                });
+            }
             if (Array.isArray(ftsRows)) {
                 for (const row of ftsRows) {
+                    if (!isRowProjectAllowed(row)) continue;
                     const numId = Number(row.id);
                     if (!candidateMap.has(numId) && !seenRescueIds.has(numId)) {
                         seenRescueIds.add(numId);
@@ -1172,6 +1249,7 @@ export function probeRelationalMemoryGraph(db, options = {}) {
         if (!Number.isFinite(numId) || seedIdSet.has(numId)) continue;
         if (String(row?.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') continue;
         if (normCategory && row?.category !== normCategory) continue;
+        if (hasProjCol && row?.project !== undefined && !isRowProjectAllowed(row)) continue;
 
         const anchors = extractRelationalGraphAnchors(row);
         const edgeTypes = [];

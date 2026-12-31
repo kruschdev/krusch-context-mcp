@@ -698,6 +698,9 @@ test('Pillar 3: Compositional Attribute-Level Epistemic Grounding Suite (evaluat
         ]);
         const mockDb = {
             prepare(sql) {
+                if (sql.includes('PRAGMA table_info(ide_agent_memory)')) {
+                    return { all: () => [{ name: 'id' }, { name: 'category' }, { name: 'content' }] };
+                }
                 if (sql.includes('WHERE id = ?')) return { get: (id) => fakeRows.get(Number(id)) || null };
                 if (sql.includes('WHERE supersedes_id = ?')) return { get: (id) => [...fakeRows.values()].find(r => r.supersedes_id === Number(id)) || null };
                 if (sql.includes('WHERE superseded_by = ?')) return { get: (id) => [...fakeRows.values()].find(r => r.superseded_by === Number(id)) || null };
@@ -755,6 +758,87 @@ test('Pillar 3: Compositional Attribute-Level Epistemic Grounding Suite (evaluat
         assert.deepEqual(computeUnattestedQueryTerms(['quantum', 'helm'], pureAsstRow), ['quantum', 'helm']);
         const groundingAsst = evaluateAttributeGrounding(['quantum', 'helm'], asstOnlyRow, asstOnlyRow, { maxRawCosine: 0 });
         assert.equal(groundingAsst.status, 'UNSUPPORTED', '2-term assistant-only evidence without semantic support must be UNSUPPORTED');
+    });
+
+    await t.test('17. R02 Lens 3 regressions: scoped lineage traversal, lossless unsafe-int IDs, explicit metric compatibility & truncated grounding', async () => {
+        const { DatabaseSync } = await import('node:sqlite');
+
+        // Item 2: Legacy NULL row superseded by projB ACTIVE row must NOT leak projB into projA lineage
+        const linDb = new DatabaseSync(':memory:');
+        try {
+            linDb.exec(`
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    status TEXT,
+                    supersedes_id INTEGER,
+                    superseded_by INTEGER,
+                    invalidated_reason TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    embedding TEXT,
+                    embedding_blob BLOB
+                );
+            `);
+            linDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, superseded_by, created_at) VALUES (1, NULL, 'decision', 'Legacy shared spec', 'SUPERSEDED', 2, '2026-01-01T00:00:00Z')`).run();
+            linDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, supersedes_id, created_at) VALUES (2, 'projB', 'decision', 'Confidential projB replacement', 'ACTIVE', 1, '2026-02-01T00:00:00Z')`).run();
+            const seed = linDb.prepare(`SELECT * FROM ide_agent_memory WHERE id = 1`).get();
+            const linA = buildMemoryLineageChain(linDb, seed, new Map(), { project: 'projA' });
+            assert.deepEqual(linA.chain.map(c => c.id), [1], 'projA lineage traversal must stop before projB descendant');
+            assert.equal(linA.terminalActiveRow, null, 'projA must not inherit projB ACTIVE replacement as terminalActiveRow');
+            const linB = buildMemoryLineageChain(linDb, seed, new Map(), { project: 'projB' });
+            assert.deepEqual(linB.chain.map(c => c.id), [1, 2], 'projB may traverse legacy NULL -> projB');
+            assert.equal(linB.terminalActiveRow?.id, 2);
+        } finally {
+            linDb.close();
+        }
+
+        // Item 10a: Numeric-looking IDs above MAX_SAFE_INTEGER remain distinct
+        const bigIdConflicts = detectActiveConflicts([
+            { type: 'memory', id: '9007199254740992', status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora ledger sync is enabled for production.' },
+            { type: 'memory', id: '9007199254740993', status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora ledger sync is disabled for production.' }
+        ], ['aurora', 'ledger']);
+        assert.equal(bigIdConflicts.length, 1);
+        assert.deepEqual(bigIdConflicts[0].memory_ids, ['9007199254740992', '9007199254740993']);
+        assert.equal(bigIdConflicts[0].older_id, '9007199254740992');
+        assert.equal(bigIdConflicts[0].newer_id, '9007199254740993');
+
+        const bigIdUpdates = detectTemporalUpdates([
+            { type: 'memory', id: '9007199254740992', status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora cluster uses region east.' },
+            { type: 'memory', id: '9007199254740993', status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora cluster now switched to region west.' }
+        ], ['aurora', 'cluster']);
+        assert.equal(bigIdUpdates.length, 1);
+        assert.deepEqual([bigIdUpdates[0].older_id, bigIdUpdates[0].newer_id], ['9007199254740992', '9007199254740993']);
+
+        // Item 11: Different explicit metric labels for unitless quantities must NOT trigger false contradictions
+        const portVsRetries = detectActiveConflicts([
+            { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+            { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway retries 3' }
+        ], ['aurora', 'gateway']);
+        assert.equal(portVsRetries.length, 0, 'port 8080 vs retries 3 must not conflict');
+
+        const portVsTimeout = detectActiveConflicts([
+            { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+            { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway timeout 30' }
+        ], ['aurora', 'gateway']);
+        assert.equal(portVsTimeout.length, 0, 'port 8080 vs timeout 30 must not conflict');
+
+        const portVsPort = detectActiveConflicts([
+            { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+            { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: 'Aurora gateway ports 9090' }
+        ], ['aurora', 'gateway']);
+        assert.equal(portVsPort.length, 1, 'port 8080 vs ports 9090 must still conflict');
+
+        // Item 9: Truncated packed item cannot receive full coverage or GROUNDED from untruncated corpus row
+        const rawFullRow = { id: 1, status: 'ACTIVE', content: `Orion ${'Background filler prose. '.repeat(35)}quartz deployment` };
+        const truncPacked = { id: 1, type: 'memory', status: 'ACTIVE', content: `Orion ${'Background filler prose. '.repeat(4)}`, _wasTruncated: true };
+        const truncGrounding = evaluateAttributeGrounding(['orion', 'quartz', 'deployment'], [truncPacked], [rawFullRow], { maxRawCosine: 0 });
+        assert.notEqual(truncGrounding.status, 'GROUNDED');
+        assert.ok(truncGrounding.max_joint_user_coverage < 1, `Expected < 1 coverage for truncated evidence, got ${truncGrounding.max_joint_user_coverage}`);
+        assert.deepEqual(truncGrounding.attested_anchors, ['orion']);
     });
 });
 

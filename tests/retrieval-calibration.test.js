@@ -1325,4 +1325,74 @@ test('Pillar 4 (INV-V2-09): Zero-LLM Calibrated Feature Fusion (FERN) & Relation
         assert.ok(cfg.spanWeight >= 0.02 && cfg.spanWeight <= 0.70);
         assert.ok(cfg.concordanceWeight >= 0.0 && cfg.concordanceWeight <= 0.50);
     });
+
+    await t.test('9. R02 Lens 3 regression: probeRelationalMemoryGraph isolates project across explicit ID, provenance, and FTS rescues', async () => {
+        const { DatabaseSync } = await import('node:sqlite');
+        const isoDb = new DatabaseSync(':memory:');
+        try {
+            isoDb.exec(`
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    provenance TEXT,
+                    status TEXT,
+                    supersedes_id INTEGER,
+                    superseded_by INTEGER,
+                    invalidated_reason TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    embedding TEXT,
+                    embedding_blob BLOB
+                );
+                CREATE VIRTUAL TABLE ide_agent_memory_fts USING fts5(content, tags, content='ide_agent_memory', content_rowid='id', tokenize='porter unicode61');
+                CREATE TRIGGER ide_agent_memory_ai AFTER INSERT ON ide_agent_memory BEGIN
+                    INSERT INTO ide_agent_memory_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags);
+                END;
+            `);
+            const ins = isoDb.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, provenance, status) VALUES (?, ?, 'decision', ?, ?, ?, 'ACTIVE')`);
+            ins.run(1, 'projA', 'Aurora ledger rule INV-42 see Memory #2', '["aurora"]', JSON.stringify({ file: 'src/ledger.js' }));
+            ins.run(2, 'projB', 'Aurora ledger confidential beta secrets INV-42', '["aurora"]', JSON.stringify({ file: 'src/ledger.js' }));
+            ins.run(3, 'projB', 'Aurora ledger beta FTS only INV-42 extra', '["aurora"]', JSON.stringify({ file: 'src/ledger.js' }));
+            ins.run(4, 'projA', 'Aurora ledger alpha FTS rescued INV-42 extra', '["aurora"]', JSON.stringify({ file: 'src/ledger.js' }));
+            for (let i = 10; i < 38; i++) {
+                ins.run(i, 'projA', `Routine filler item ${i} about generic work`, '["filler"]', null);
+            }
+            const candidateRows = isoDb.prepare(`SELECT * FROM ide_agent_memory WHERE project = 'projA' AND id != 4 ORDER BY id ASC`).all();
+            const candidateMap = new Map(candidateRows.map(r => [Number(r.id), r]));
+            const hop1Items = candidateRows.map(r => ({
+                id: r.id,
+                type: 'memory',
+                category: r.category,
+                content: r.content,
+                tags: r.tags,
+                provenance: r.provenance,
+                rawScore: r.id === 1 ? 0.80 : 0.25,
+                score: r.id === 1 ? 0.80 : 0.25,
+                _unclampedScore: r.id === 1 ? 0.82 : 0.25
+            }));
+
+            const relRes = probeRelationalMemoryGraph(isoDb, {
+                rawQuery: 'Aurora ledger extra',
+                distinctiveTerms: ['aurora', 'ledger', 'extra'],
+                distinctiveStems: ['aurora', 'ledger', 'extra'],
+                evalStems: ['aurora', 'ledger', 'extra'],
+                hop1Items,
+                candidateMap,
+                allCandidateRows: candidateRows,
+                project: 'projA'
+            });
+            assert.equal(relRes.triggered, true);
+            const rescuedIds = relRes.rescuedRows.map(r => Number(r.id));
+            assert.equal(rescuedIds.includes(2), false, 'projB explicit #2 ref must never be rescued into projA');
+            assert.equal(rescuedIds.includes(3), false, 'projB FTS/provenance row #3 must never be rescued into projA');
+            assert.equal(rescuedIds.includes(4), true, 'projA matching row #4 should still be rescued');
+            assert.equal(relRes.relationalBoostById.has(2), false);
+            assert.equal(relRes.relationalBoostById.has(3), false);
+        } finally {
+            isoDb.close();
+        }
+    });
 });

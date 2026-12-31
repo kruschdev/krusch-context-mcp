@@ -54,14 +54,14 @@ const memoryProjectColCache = new WeakMap();
 function hasMemoryProjectColumn(db) {
     if (!db || typeof db.prepare !== 'function') return false;
     if (memoryProjectColCache.has(db)) return memoryProjectColCache.get(db);
-    let hasCol = false;
-    try {
-        const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
-        hasCol = Array.isArray(cols) && cols.some(c => c && c.name === 'project');
-    } catch {
-        hasCol = false;
+    const cols = db.prepare(`PRAGMA table_info(ide_agent_memory)`).all();
+    if (!Array.isArray(cols)) {
+        throw new Error('PRAGMA table_info(ide_agent_memory) returned non-array result');
     }
-    memoryProjectColCache.set(db, hasCol);
+    const hasCol = cols.some(c => c && c.name === 'project');
+    if (cols.length > 0) {
+        memoryProjectColCache.set(db, hasCol);
+    }
     return hasCol;
 }
 
@@ -639,23 +639,37 @@ function purgeStaleRollupsIfPresent(db, { readOnly = false, project = null } = {
     }
 }
 
-function computeActiveStoreFingerprint(db, project = null) {
+function computeActiveStoreFingerprint(db, project = null, hasProjCol = null) {
     try {
-        const useProjectScope = Boolean(project && hasMemoryProjectColumn(db));
-        const rows = useProjectScope
-            ? db.prepare(`
-                SELECT id,
-                       category,
-                       content,
-                       COALESCE(tags, '') AS tags,
-                       COALESCE(created_at, '') AS created_at,
-                       COALESCE(updated_at, '') AS updated_at,
-                       embedding_blob,
-                       embedding
-                FROM ide_agent_memory
-                WHERE status = 'ACTIVE' AND (project = ? OR project IS NULL)
-                ORDER BY id ASC
-            `).all(project)
+        const dbHasProjCol = hasProjCol === null ? hasMemoryProjectColumn(db) : Boolean(hasProjCol);
+        const rows = dbHasProjCol
+            ? (project
+                ? db.prepare(`
+                    SELECT id,
+                           category,
+                           content,
+                           COALESCE(tags, '') AS tags,
+                           COALESCE(created_at, '') AS created_at,
+                           COALESCE(updated_at, '') AS updated_at,
+                           embedding_blob,
+                           embedding
+                    FROM ide_agent_memory
+                    WHERE status = 'ACTIVE' AND (project = ? OR project IS NULL)
+                    ORDER BY id ASC
+                `).all(project)
+                : db.prepare(`
+                    SELECT id,
+                           category,
+                           content,
+                           COALESCE(tags, '') AS tags,
+                           COALESCE(created_at, '') AS created_at,
+                           COALESCE(updated_at, '') AS updated_at,
+                           embedding_blob,
+                           embedding
+                    FROM ide_agent_memory
+                    WHERE status = 'ACTIVE' AND project IS NULL
+                    ORDER BY id ASC
+                `).all())
             : db.prepare(`
                 SELECT id,
                        category,
@@ -744,7 +758,14 @@ export function ensureEpisodeRollups(db, options = {}) {
     const canCacheWatermark = txState.known && !txState.isTx;
     const project = options.project ?? null;
     const projectKey = project ?? '__null__';
-    const useProjectScope = Boolean(project && hasMemoryProjectColumn(db));
+    let hasProjCol = false;
+    try {
+        hasProjCol = hasMemoryProjectColumn(db);
+    } catch {
+        return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
+    }
+    const useProjectScope = Boolean(hasProjCol && project);
+    const useNullProjectScope = Boolean(hasProjCol && !project);
 
     if (readOnly && forceRebuild) {
         return { ok: false, active: false, rollupCount: 0, directiveCount: 0, rebuilt: false };
@@ -800,6 +821,19 @@ export function ensureEpisodeRollups(db, options = {}) {
             }
             return stmts.activeStatsScoped.get(project);
         }
+        if (useNullProjectScope) {
+            if (!stmts.activeStatsNull) {
+                stmts.activeStatsNull = db.prepare(`
+                    SELECT COUNT(*) AS cnt,
+                           MIN(id) AS min_id,
+                           MAX(id) AS max_id,
+                           MAX(updated_at) AS max_upd
+                    FROM ide_agent_memory
+                    WHERE status = 'ACTIVE' AND project IS NULL
+                `);
+            }
+            return stmts.activeStatsNull.get();
+        }
         if (!stmts.activeStats) {
             stmts.activeStats = db.prepare(`
                 SELECT COUNT(*) AS cnt,
@@ -846,7 +880,7 @@ export function ensureEpisodeRollups(db, options = {}) {
     const minId = Number(stats.min_id || 0);
     const maxId = Number(stats.max_id || 0);
     const maxUpd = String(stats.max_upd || '');
-    const storeFingerprint = computeActiveStoreFingerprint(db, project);
+    const storeFingerprint = computeActiveStoreFingerprint(db, project, hasProjCol);
     const expectedHashSuffix = `:w${resolvedMaxWindow}:${storeFingerprint}`;
     const watermark = `${cnt}:${minId}:${maxId}:${maxUpd}:${resolvedMaxWindow}:${project || ''}:${storeFingerprint}`;
 
@@ -976,12 +1010,19 @@ export function ensureEpisodeRollups(db, options = {}) {
                     WHERE status = 'ACTIVE' AND (project = ? OR project IS NULL)
                     ORDER BY id ASC
                 `).all(project)
-                : db.prepare(`
-                    SELECT id, category, content, tags, embedding, embedding_blob, created_at
-                    FROM ide_agent_memory
-                    WHERE status = 'ACTIVE'
-                    ORDER BY id ASC
-                `).all();
+                : (useNullProjectScope
+                    ? db.prepare(`
+                        SELECT id, category, content, tags, embedding, embedding_blob, created_at
+                        FROM ide_agent_memory
+                        WHERE status = 'ACTIVE' AND project IS NULL
+                        ORDER BY id ASC
+                    `).all()
+                    : db.prepare(`
+                        SELECT id, category, content, tags, embedding, embedding_blob, created_at
+                        FROM ide_agent_memory
+                        WHERE status = 'ACTIVE'
+                        ORDER BY id ASC
+                    `).all());
 
             if (rawRows.length < resolvedMinRows) {
                 const purged = purgeStaleRollupsIfPresent(db, { readOnly: false, project });
@@ -992,7 +1033,7 @@ export function ensureEpisodeRollups(db, options = {}) {
             }
 
             const txStats = readActiveStats();
-            const txFingerprint = computeActiveStoreFingerprint(db, project);
+            const txFingerprint = computeActiveStoreFingerprint(db, project, hasProjCol);
             const txWatermark = `${Number(txStats?.cnt || rawRows.length)}:${Number(txStats?.min_id || 0)}:${Number(txStats?.max_id || 0)}:${String(txStats?.max_upd || '')}:${resolvedMaxWindow}:${project || ''}:${txFingerprint}`;
 
             const parsedRows = new Array(rawRows.length);
