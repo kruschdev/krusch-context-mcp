@@ -291,7 +291,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
             try { reconcilePendingGlobalNuggetAcks(snapDb); } catch {}
         }
         const opGen = pgProject === null ? nextGlobalNuggetOpGen(snapDb) : 0;
-        const opTs = pgProject === null ? nextGlobalNuggetOpTs(key, snapDb) : new Date().toISOString();
+        const opTs = pgProject === null ? nextGlobalNuggetOpTs(key, snapDb, { skipReconcile: true }) : new Date().toISOString();
         const hadInitialLocalSnapshot = Boolean(cacheProject && localDb && isSqliteDbOpen(localDb));
         if (hadInitialLocalSnapshot) {
             try {
@@ -402,15 +402,20 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
         }
 
         if (!pgErr) {
+            let globalAckWarning = null;
             if (pgProject === null) {
                 const ackRes = recordGlobalNuggetAckOpWithStatus(key, 'remember', opGen, opTs, remoteUpdatedAt, snapDb);
                 if (!ackRes?.persisted) {
                     const ackTargetDb = (snapDb && isSqliteDbOpen(snapDb))
                         ? snapDb
                         : await ensureOpenProjectDb(localDb, cacheProject, { hydrate: false });
-                    recordPendingGlobalNuggetAck(key, 'remember', opGen, opTs, remoteUpdatedAt, ackTargetDb);
+                    const pend = recordPendingGlobalNuggetAck(key, 'remember', opGen, opTs, remoteUpdatedAt, ackTargetDb);
+                    if (!pend?.saved) {
+                        globalAckWarning = 'global_ledger_ack_failed';
+                    }
                 }
             }
+            const targetPgSynced = globalAckWarning ? 0 : 1;
             // Refresh local SQLite cache using non-hydrating reopen inside withDbSyncLock
             // to prevent AB-BA deadlocks and self-deadlock on cached closed handles.
             if (cacheProject) {
@@ -427,14 +432,14 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                             if (preSnapshot) {
                                 localDb.prepare(`
                                     INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced, op_gen)
-                                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, 1, ?)
+                                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)
                                     ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
                                     SET project = excluded.project,
                                         value = excluded.value,
                                         kind = excluded.kind,
                                         embedding = excluded.embedding,
                                         updated_at = excluded.updated_at,
-                                        pg_synced = 1,
+                                        pg_synced = excluded.pg_synced,
                                         op_gen = excluded.op_gen
                                     WHERE COALESCE(ide_agent_nuggets.pg_synced, 0) = 1
                                        OR (
@@ -451,6 +456,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                                     kind,
                                     embeddingStr,
                                     opTs,
+                                    targetPgSynced,
                                     opGen,
                                     preSnapshot.value,
                                     preSnapshot.kind,
@@ -461,17 +467,17 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                             } else {
                                 localDb.prepare(`
                                     INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced, op_gen)
-                                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, 1, ?)
+                                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)
                                     ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
                                     SET project = excluded.project,
                                         value = excluded.value,
                                         kind = excluded.kind,
                                         embedding = excluded.embedding,
                                         updated_at = excluded.updated_at,
-                                        pg_synced = 1,
+                                        pg_synced = excluded.pg_synced,
                                         op_gen = excluded.op_gen
                                     WHERE COALESCE(ide_agent_nuggets.pg_synced, 0) = 1
-                                `).run(key, pgProject, resolvedValue, kind, embeddingStr, opTs, opGen);
+                                `).run(key, pgProject, resolvedValue, kind, embeddingStr, opTs, targetPgSynced, opGen);
                             }
                             clearNuggetTombstone(localDb, key, pgProject);
                         }
@@ -479,6 +485,14 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                 } catch (cacheErr) {
                     console.warn(`[nuggets-engine] Local cache refresh skipped for '${pgProject ?? 'global'}/${key}': ${cacheErr?.message || cacheErr}`);
                 }
+            }
+            if (globalAckWarning) {
+                return {
+                    content: [{
+                        type: "text",
+                        text: `[krusch-context] ⚠️ Global Nugget remembered (Postgres), but durable ack could not be persisted (${globalAckWarning}): '${key}'`
+                    }]
+                };
             }
             return {
                 content: [{
@@ -948,7 +962,7 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
             try { reconcilePendingGlobalNuggetAcks(activeDb); } catch {}
         }
         const opGen = targetProject === null ? nextGlobalNuggetOpGen(activeDb) : 0;
-        const opTs = targetProject === null ? nextGlobalNuggetOpTs(key, activeDb) : new Date().toISOString();
+        const opTs = targetProject === null ? nextGlobalNuggetOpTs(key, activeDb, { skipReconcile: true }) : new Date().toISOString();
         bumpNuggetForgetGen(activeDb, targetProject, key);
         if (targetProject !== null && initialDb && activeDb !== initialDb) {
             bumpNuggetForgetGen(initialDb, targetProject, key);

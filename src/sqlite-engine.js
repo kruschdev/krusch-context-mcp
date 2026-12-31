@@ -1009,7 +1009,8 @@ export function ensureCanonicalSqliteSchema(db) {
             op TEXT NOT NULL,
             op_gen INTEGER NOT NULL,
             op_ts TEXT,
-            remote_updated_at TEXT
+            remote_updated_at TEXT,
+            provisional INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_legacy (
             key TEXT PRIMARY KEY,
@@ -1076,6 +1077,7 @@ export function ensureCanonicalSqliteSchema(db) {
         `ALTER TABLE ide_agent_nuggets ADD COLUMN pg_synced BOOLEAN DEFAULT 0;`,
         `ALTER TABLE ide_agent_nuggets ADD COLUMN op_gen INTEGER DEFAULT 0;`,
         `ALTER TABLE ide_agent_nugget_tombstones ADD COLUMN op_gen INTEGER DEFAULT 0;`,
+        `ALTER TABLE ide_agent_global_nugget_ops ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0;`,
         `ALTER TABLE ide_agent_sync_state ADD COLUMN has_more INTEGER DEFAULT 0;`,
         `ALTER TABLE auditor_feedback ADD COLUMN project TEXT;`
     ];
@@ -1574,13 +1576,38 @@ function _ensureGlobalNuggetLedgerSchema(targetDb) {
             op TEXT NOT NULL,
             op_gen INTEGER NOT NULL,
             op_ts TEXT,
-            remote_updated_at TEXT
+            remote_updated_at TEXT,
+            provisional INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_legacy (
             key TEXT PRIMARY KEY,
             remote_updated_at TEXT NOT NULL
         );
     `);
+    try {
+        targetDb.exec(`ALTER TABLE ide_agent_global_nugget_ops ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0;`);
+    } catch (e) {
+        if (!String(e?.message || '').includes('duplicate column name')) {
+            throw e;
+        }
+    }
+}
+
+function _getSqliteMainFilePath(handle) {
+    if (!handle || (typeof handle.isOpen === 'boolean' && !handle.isOpen)) return null;
+    try {
+        const dbList = handle.prepare(`PRAGMA database_list`).all();
+        const mainFile = dbList.find((r) => r.name === 'main')?.file;
+        return mainFile && String(mainFile).trim() ? String(mainFile) : null;
+    } catch {
+        return null;
+    }
+}
+
+function _ackMaxMicros(opTs, remoteUpdatedAt) {
+    const opUs = opTs ? (parsePgTimestampMicros(opTs) ?? 0n) : 0n;
+    const remUs = remoteUpdatedAt ? (parsePgTimestampMicros(remoteUpdatedAt) ?? 0n) : 0n;
+    return opUs > remUs ? opUs : remUs;
 }
 
 function _resolveGlobalNuggetStateDbInfo() {
@@ -1626,54 +1653,85 @@ function _getPendingAcksSidecarDir() {
 }
 
 function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
-    if (!targetDb || !targetPath) return;
     let info;
     try {
         info = _resolveGlobalNuggetStateDbInfo();
     } catch {
-        return;
+        return { ok: false, needed: true, imported: false };
     }
-    if (info.type !== 'shared_db') return;
+    if (info.type !== 'shared_db') {
+        return { ok: true, needed: false, imported: false };
+    }
     const projectsDir = process.env.KRUSCH_PROJECTS_DIR?.trim();
-    if (!projectsDir) return;
+    if (!projectsDir) {
+        return { ok: true, needed: false, imported: false };
+    }
     const resolvedRoot = path.resolve(projectsDir);
     const legacyPath = path.join(resolvedRoot, '.krusch-global-nuggets.db');
-    if (!fs.existsSync(legacyPath)) return;
+    let legacyStat;
+    try {
+        legacyStat = fs.lstatSync(legacyPath);
+    } catch (statErr) {
+        if (statErr?.code === 'ENOENT') {
+            return { ok: true, needed: false, imported: false };
+        }
+        return { ok: false, needed: true, imported: false };
+    }
+    if (!targetDb || !targetPath) {
+        return { ok: false, needed: true, imported: false };
+    }
     let targetCanon;
     let legacyCanon;
-    let legacyStat;
     try {
         targetCanon = _canonicalizeDbCacheKey(targetPath);
         legacyCanon = _canonicalizeDbCacheKey(legacyPath);
-        if (targetCanon === legacyCanon) return;
-        legacyStat = fs.statSync(legacyPath);
-        if (!legacyStat.isFile()) return;
+        if (targetCanon === legacyCanon) {
+            return { ok: true, needed: false, imported: false };
+        }
+        const realStat = fs.statSync(legacyPath);
+        if (!realStat.isFile()) {
+            return { ok: true, needed: false, imported: false };
+        }
+        legacyStat = realStat;
     } catch {
-        return;
+        return { ok: false, needed: true, imported: false };
     }
     const pairKey = `${targetCanon}::${legacyCanon}::${legacyStat.mtimeMs}::${legacyStat.size}`;
-    if (_migratedLegacyLedgerPairs.has(pairKey)) return;
+    if (_migratedLegacyLedgerPairs.has(pairKey)) {
+        return { ok: true, needed: true, imported: false };
+    }
     try {
         _assertSymlinkSafeDbPath(legacyPath, resolvedRoot);
     } catch {
-        return;
+        return { ok: false, needed: true, imported: false };
     }
     let legacyHandle = null;
     try {
         legacyHandle = new NodeSqliteDriver(legacyPath, { readOnly: true });
         _ensureGlobalNuggetLedgerSchema(targetDb);
+        const isMissingTableErr = (err) => String(err?.message || '').includes('no such table');
         let metaRow = null;
         try {
             metaRow = legacyHandle.prepare(`SELECT last_op_gen FROM ide_agent_global_nugget_meta WHERE id = 1`).get();
-        } catch {}
+        } catch (err) {
+            if (!isMissingTableErr(err)) throw err;
+        }
         let opsRows = [];
         try {
-            opsRows = legacyHandle.prepare(`SELECT key, op, op_gen, op_ts, remote_updated_at FROM ide_agent_global_nugget_ops`).all();
-        } catch {}
+            const opCols = legacyHandle.prepare(`PRAGMA table_info(ide_agent_global_nugget_ops)`).all();
+            const hasProv = opCols.some((c) => c.name === 'provisional');
+            opsRows = hasProv
+                ? legacyHandle.prepare(`SELECT key, op, op_gen, op_ts, remote_updated_at, COALESCE(provisional, 0) AS provisional FROM ide_agent_global_nugget_ops`).all()
+                : legacyHandle.prepare(`SELECT key, op, op_gen, op_ts, remote_updated_at, 0 AS provisional FROM ide_agent_global_nugget_ops`).all();
+        } catch (err) {
+            if (!isMissingTableErr(err)) throw err;
+        }
         let legacyRows = [];
         try {
             legacyRows = legacyHandle.prepare(`SELECT key, remote_updated_at FROM ide_agent_global_nugget_legacy`).all();
-        } catch {}
+        } catch (err) {
+            if (!isMissingTableErr(err)) throw err;
+        }
         if (metaRow && Number(metaRow.last_op_gen || 0) > 0) {
             targetDb.prepare(`
                 INSERT INTO ide_agent_global_nugget_meta (id, last_op_gen, last_op_ts_ms)
@@ -1683,23 +1741,28 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
             `).run(Number(metaRow.last_op_gen));
         }
         const upsertOp = targetDb.prepare(`
-            INSERT INTO ide_agent_global_nugget_ops (key, op, op_gen, op_ts, remote_updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO ide_agent_global_nugget_ops (key, op, op_gen, op_ts, remote_updated_at, provisional)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(key) DO UPDATE SET
                 op = excluded.op,
                 op_gen = excluded.op_gen,
                 op_ts = excluded.op_ts,
-                remote_updated_at = excluded.remote_updated_at
+                remote_updated_at = excluded.remote_updated_at,
+                provisional = excluded.provisional
             WHERE excluded.op_gen > ide_agent_global_nugget_ops.op_gen
         `);
         for (const r of opsRows) {
-            if (!r || !r.key || !Number.isFinite(Number(r.op_gen)) || Number(r.op_gen) <= 0) continue;
+            if (!r || !r.key) continue;
+            const genVal = Number(r.op_gen);
+            const provVal = Number(r.provisional || 0) === 1 ? 1 : 0;
+            if (!Number.isFinite(genVal) || (genVal <= 0 && provVal === 0)) continue;
             upsertOp.run(
                 r.key,
                 r.op,
-                Math.floor(Number(r.op_gen)),
+                Math.floor(genVal),
                 r.op_ts ?? null,
-                r.remote_updated_at ?? null
+                r.remote_updated_at ?? null,
+                provVal
             );
         }
         const hasOpStmt = targetDb.prepare(`SELECT 1 FROM ide_agent_global_nugget_ops WHERE key = ? LIMIT 1`);
@@ -1714,8 +1777,10 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
             }
         }
         _migratedLegacyLedgerPairs.add(pairKey);
+        return { ok: true, needed: true, imported: true };
     } catch {
         // Leave pairKey unrecorded so import retries once targetDb/legacyPath is readable & writable
+        return { ok: false, needed: true, imported: false };
     } finally {
         if (legacyHandle) {
             try { legacyHandle.close(); } catch {}
@@ -1734,7 +1799,10 @@ function _getGlobalNuggetLedgerDb(hintDb = null) {
     if (info.type === 'shared_db' && hintDb && (typeof hintDb.isOpen !== 'boolean' || hintDb.isOpen)) {
         try {
             _ensureGlobalNuggetLedgerSchema(hintDb);
-            _importLegacyProjectsLedgerIfNeeded(hintDb, info.path);
+            const hintFile = _getSqliteMainFilePath(hintDb);
+            if (hintFile && _canonicalizeDbCacheKey(hintFile) === _canonicalizeDbCacheKey(info.path)) {
+                _importLegacyProjectsLedgerIfNeeded(hintDb, hintFile);
+            }
         } catch {
             // Always return caller's hintDb so read-only shared_db handles are never bypassed
         }
@@ -1808,14 +1876,14 @@ export function inspectGlobalNuggetLedger(db = null) {
     try {
         info = _resolveGlobalNuggetStateDbInfo();
     } catch {
-        return { mode: 'durable', db: null, readable: false, writable: false };
+        return { mode: 'durable', db: null, readable: false, writable: false, legacyImportOk: false };
     }
     if (info.type === 'memory') {
-        return { mode: 'memory', db: null, readable: true, writable: true };
+        return { mode: 'memory', db: null, readable: true, writable: true, legacyImportOk: true };
     }
     const ledgerDb = _getGlobalNuggetLedgerDb(db);
     if (!ledgerDb) {
-        return { mode: 'durable', db: null, readable: false, writable: false };
+        return { mode: 'durable', db: null, readable: false, writable: false, legacyImportOk: false };
     }
     let readable = false;
     try {
@@ -1835,12 +1903,8 @@ export function inspectGlobalNuggetLedger(db = null) {
                     // For shared_db with a separate hintDb, check the main file path actually backing ledgerDb
                     let probePath = info.path;
                     if (info.type === 'shared_db' && db) {
-                        try {
-                            const dbList = ledgerDb.prepare(`PRAGMA database_list`).all();
-                            const mainEntry = dbList.find((r) => r.name === 'main');
-                            if (mainEntry && mainEntry.file) probePath = mainEntry.file;
-                            else if (mainEntry && !mainEntry.file) probePath = null;
-                        } catch {}
+                        const mainFile = _getSqliteMainFilePath(ledgerDb);
+                        probePath = mainFile || null;
                     }
                     if (probePath && fs.existsSync(probePath)) {
                         try {
@@ -1890,7 +1954,16 @@ export function inspectGlobalNuggetLedger(db = null) {
             writable = false;
         }
     }
-    return { mode: 'durable', db: ledgerDb, readable, writable };
+    let legacyImportOk = true;
+    if (info.type === 'shared_db' && readable && writable) {
+        const ledgerFile = _getSqliteMainFilePath(ledgerDb);
+        if (ledgerFile && _canonicalizeDbCacheKey(ledgerFile) === _canonicalizeDbCacheKey(info.path)) {
+            legacyImportOk = _importLegacyProjectsLedgerIfNeeded(ledgerDb, ledgerFile).ok;
+        } else if (!db) {
+            legacyImportOk = _importLegacyProjectsLedgerIfNeeded(ledgerDb, info.path).ok;
+        }
+    }
+    return { mode: 'durable', db: ledgerDb, readable, writable, legacyImportOk };
 }
 
 /**
@@ -1943,17 +2016,17 @@ export function nextGlobalNuggetOpGen(db = null) {
  * @param {object|null} [db=null]
  * @returns {string}
  */
-export function nextGlobalNuggetOpTs(key = null, db = null) {
-    try {
-        reconcilePendingGlobalNuggetAcks(db);
-    } catch {}
+export function nextGlobalNuggetOpTs(key = null, db = null, { skipReconcile = false } = {}) {
+    if (!skipReconcile) {
+        try {
+            reconcilePendingGlobalNuggetAcks(db);
+        } catch {}
+    }
     const ack = key ? getGlobalNuggetAckOp(key, db) : null;
     const nowUs = BigInt(Date.now()) * 1000n;
-    const ackOpUs = ack?.opTs ? (parsePgTimestampMicros(ack.opTs) ?? 0n) : 0n;
-    const ackRemoteUs = ack?.remoteUpdatedAt ? (parsePgTimestampMicros(ack.remoteUpdatedAt) ?? 0n) : 0n;
-    let nextUs = nowUs;
-    if (ackOpUs > nextUs) nextUs = ackOpUs;
-    if (ackRemoteUs > nextUs) nextUs = ackRemoteUs;
+    const nextUs = _ackMaxMicros(ack?.opTs, ack?.remoteUpdatedAt) > nowUs
+        ? _ackMaxMicros(ack?.opTs, ack?.remoteUpdatedAt)
+        : nowUs;
     return formatMicrosToIso(nextUs);
 }
 
@@ -1974,25 +2047,40 @@ export function recordPendingGlobalNuggetAck(key, op, opGen, opTs = null, remote
     if (db && (typeof db.isOpen !== 'boolean' || db.isOpen)) {
         try {
             _ensurePendingAcksTable(db);
-            db.prepare(`
-                INSERT INTO ide_agent_global_nugget_pending_acks (key, op, op_gen, op_ts, remote_updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    op = excluded.op,
-                    op_gen = excluded.op_gen,
-                    op_ts = COALESCE(excluded.op_ts, ide_agent_global_nugget_pending_acks.op_ts),
-                    remote_updated_at = CASE
-                        WHEN excluded.op_gen = ide_agent_global_nugget_pending_acks.op_gen
-                        THEN COALESCE(excluded.remote_updated_at, ide_agent_global_nugget_pending_acks.remote_updated_at)
-                        ELSE excluded.remote_updated_at
-                    END
-                WHERE excluded.op_gen > ide_agent_global_nugget_pending_acks.op_gen
-                   OR (excluded.op_gen < 0 AND ide_agent_global_nugget_pending_acks.op_gen < 0)
-                   OR (
-                       excluded.op_gen = ide_agent_global_nugget_pending_acks.op_gen
-                       AND excluded.op = 'forget'
-                   )
-            `).run(key, op, gen, opTsIso, remoteIso);
+            const existing = db.prepare(
+                `SELECT op, op_gen, op_ts, remote_updated_at FROM ide_agent_global_nugget_pending_acks WHERE key = ?`
+            ).get(key);
+            let shouldWrite = true;
+            let nextOpTs = opTsIso;
+            let nextRemote = remoteIso;
+            if (existing) {
+                const exGen = Number(existing.op_gen);
+                const incUs = _ackMaxMicros(opTsIso, remoteIso);
+                const exUs = _ackMaxMicros(existing.op_ts, existing.remote_updated_at);
+                if (gen > 0 && exGen > 0) {
+                    shouldWrite = gen > exGen || (gen === exGen && (op === 'forget' || op === existing.op));
+                    if (gen === exGen && op === existing.op) {
+                        nextOpTs = opTsIso ?? existing.op_ts ?? null;
+                        nextRemote = remoteIso ?? existing.remote_updated_at ?? null;
+                    }
+                } else if (gen < 0 && exGen < 0) {
+                    shouldWrite = incUs > exUs || (incUs === exUs && op === 'forget' && existing.op !== 'forget');
+                    if (incUs === exUs && op === existing.op) {
+                        nextOpTs = opTsIso ?? existing.op_ts ?? null;
+                        nextRemote = remoteIso ?? existing.remote_updated_at ?? null;
+                    }
+                } else if (gen > 0 && exGen < 0) {
+                    shouldWrite = incUs >= exUs || exUs === 0n;
+                } else {
+                    shouldWrite = incUs > exUs;
+                }
+            }
+            if (shouldWrite) {
+                db.prepare(`
+                    INSERT OR REPLACE INTO ide_agent_global_nugget_pending_acks (key, op, op_gen, op_ts, remote_updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                `).run(key, op, gen, nextOpTs, nextRemote);
+            }
             savedToDb = true;
         } catch {
             savedToDb = false;
@@ -2233,18 +2321,37 @@ export function reconcilePendingGlobalNuggetAcks(currentDb = null) {
     let remainingCount = 0;
     const siblingDeletes = new Map();
 
+function _deleteReconciledPendingRow(targetHandle, { key, op, rawGen, opTs }) {
+    targetHandle.prepare(
+        `DELETE FROM ide_agent_global_nugget_pending_acks WHERE key = ? AND op = ? AND op_gen = ? AND COALESCE(op_ts, '') = COALESCE(?, '')`
+    ).run(key, op, rawGen, opTs ?? null);
+    if (op === 'forget') {
+        const tRows = targetHandle.prepare(
+            `SELECT rowid AS _rowid, deleted_at, COALESCE(op_gen, 0) AS op_gen FROM ide_agent_nugget_tombstones WHERE key = ? AND project IS NULL`
+        ).all(key);
+        const targetUs = opTs ? parsePgTimestampMicros(opTs) : null;
+        for (const tRow of tRows) {
+            if (Number(tRow.op_gen || 0) !== rawGen) continue;
+            if (rawGen > 0) {
+                targetHandle.prepare(`DELETE FROM ide_agent_nugget_tombstones WHERE rowid = ?`).run(tRow._rowid);
+            } else if (targetUs !== null) {
+                const rowUs = tRow.deleted_at ? parsePgTimestampMicros(tRow.deleted_at) : null;
+                if (rowUs !== null && rowUs === targetUs) {
+                    targetHandle.prepare(`DELETE FROM ide_agent_nugget_tombstones WHERE rowid = ?`).run(tRow._rowid);
+                }
+            }
+        }
+    }
+}
+
     for (const rec of collected) {
         const rawGen = Number(rec.op_gen ?? PROVISIONAL_GLOBAL_OP_GEN);
-        const effectiveGen = rawGen > 0 ? Math.floor(rawGen) : nextGlobalNuggetOpGen(currentDb);
-        if (effectiveGen <= 0) {
-            remainingCount += 1;
-            continue;
-        }
+        const opTsNorm = rec.op_ts ? normalizePgTimestampText(rec.op_ts, null) : null;
         const ackRes = recordGlobalNuggetAckOpWithStatus(
             rec.key,
             rec.op,
-            effectiveGen,
-            rec.op_ts ?? null,
+            rawGen,
+            opTsNorm,
             rec.remote_updated_at ?? null,
             currentDb
         );
@@ -2257,18 +2364,11 @@ export function reconcilePendingGlobalNuggetAcks(currentDb = null) {
             try { fs.unlinkSync(rec.filePath); } catch {}
         } else if (rec.sourceType === 'handle') {
             try {
-                rec.handle.prepare(
-                    `DELETE FROM ide_agent_global_nugget_pending_acks WHERE key = ? AND op = ? AND op_gen = ?`
-                ).run(rec.key, rec.op, rawGen);
-                if (rec.op === 'forget') {
-                    rec.handle.prepare(
-                        `DELETE FROM ide_agent_nugget_tombstones WHERE key = ? AND project IS NULL AND COALESCE(op_gen, 0) = ?`
-                    ).run(rec.key, rawGen);
-                }
+                _deleteReconciledPendingRow(rec.handle, { key: rec.key, op: rec.op, rawGen, opTs: opTsNorm });
             } catch {}
         } else if (rec.sourceType === 'sibling') {
             if (!siblingDeletes.has(rec.dbPath)) siblingDeletes.set(rec.dbPath, []);
-            siblingDeletes.get(rec.dbPath).push({ key: rec.key, op: rec.op, rawGen });
+            siblingDeletes.get(rec.dbPath).push({ key: rec.key, op: rec.op, rawGen, opTs: opTsNorm });
         }
     }
 
@@ -2276,17 +2376,8 @@ export function reconcilePendingGlobalNuggetAcks(currentDb = null) {
         let rwHandle = null;
         try {
             rwHandle = new NodeSqliteDriver(dbPath);
-            const delAck = rwHandle.prepare(
-                `DELETE FROM ide_agent_global_nugget_pending_acks WHERE key = ? AND op = ? AND op_gen = ?`
-            );
-            const delTomb = rwHandle.prepare(
-                `DELETE FROM ide_agent_nugget_tombstones WHERE key = ? AND project IS NULL AND COALESCE(op_gen, 0) = ?`
-            );
             for (const item of rows) {
-                delAck.run(item.key, item.op, item.rawGen);
-                if (item.op === 'forget') {
-                    delTomb.run(item.key, item.rawGen);
-                }
+                _deleteReconciledPendingRow(rwHandle, item);
             }
         } catch {
             // Ledger already durably persisted; cleanup retries on next pass if sibling was temporarily locked
@@ -2368,6 +2459,65 @@ export function recordGlobalNuggetAckOpWithStatus(key, op, opGen, opTs = null, r
         return { gen: 0, persisted: false };
     }
     const ledgerInfo = inspectGlobalNuggetLedger(db);
+    const opTsIso = opTs ? normalizePgTimestampText(opTs, null) : null;
+    const remoteIso = remoteUpdatedAt ? normalizePgTimestampText(remoteUpdatedAt, null) : null;
+    const isProvisional = Number.isFinite(numeric) && numeric < 0;
+
+    if (isProvisional) {
+        if (ledgerInfo.mode === 'durable' && (!ledgerInfo.db || !ledgerInfo.readable || !ledgerInfo.writable)) {
+            return { gen: PROVISIONAL_GLOBAL_OP_GEN, persisted: false };
+        }
+        const { ack: existing, readOk } = _getGlobalNuggetAckOpWithReadStatus(key, db);
+        if (!readOk) {
+            return { gen: PROVISIONAL_GLOBAL_OP_GEN, persisted: false };
+        }
+        const incUs = _ackMaxMicros(opTsIso, remoteIso);
+        const exUs = existing ? _ackMaxMicros(existing.opTs, existing.remoteUpdatedAt) : 0n;
+        if (existing) {
+            const dominated =
+                incUs === 0n ||
+                exUs === 0n ||
+                incUs < exUs ||
+                (incUs === exUs && (!existing.provisional || op === 'remember' || existing.op === 'forget'));
+            if (dominated) {
+                return { gen: existing.gen, persisted: true, superseded: true };
+            }
+        }
+        const storedGen = existing && existing.gen > 0 ? existing.gen : PROVISIONAL_GLOBAL_OP_GEN;
+        let persisted = ledgerInfo.mode === 'memory';
+        if (ledgerInfo.mode === 'durable' && ledgerInfo.db && ledgerInfo.writable) {
+            try {
+                ledgerInfo.db.prepare(`
+                    INSERT INTO ide_agent_global_nugget_ops (key, op, op_gen, op_ts, remote_updated_at, provisional)
+                    VALUES (?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(key) DO UPDATE SET
+                        op = excluded.op,
+                        op_gen = excluded.op_gen,
+                        op_ts = excluded.op_ts,
+                        remote_updated_at = excluded.remote_updated_at,
+                        provisional = 1
+                `).run(key, op, storedGen, opTsIso, remoteIso);
+                try {
+                    ledgerInfo.db.prepare(`DELETE FROM ide_agent_global_nugget_legacy WHERE key = ?`).run(key);
+                } catch {}
+                persisted = true;
+            } catch {
+                persisted = false;
+            }
+        }
+        if (persisted) {
+            _globalNuggetLegacyReplay.delete(key);
+            _globalNuggetAckOp.set(key, {
+                gen: storedGen,
+                op,
+                opTs: opTsIso,
+                remoteUpdatedAt: remoteIso,
+                provisional: true
+            });
+        }
+        return { gen: storedGen, persisted };
+    }
+
     let gen;
     if (Number.isFinite(numeric) && numeric > 0) {
         gen = Math.floor(numeric);
@@ -2381,10 +2531,9 @@ export function recordGlobalNuggetAckOpWithStatus(key, op, opGen, opTs = null, r
         }
     }
     if (gen > _globalNuggetOpSeq) _globalNuggetOpSeq = gen;
-    const opTsIso = opTs ? normalizePgTimestampText(opTs, null) : null;
-    const remoteIso = remoteUpdatedAt ? normalizePgTimestampText(remoteUpdatedAt, null) : null;
 
     let persisted = ledgerInfo.mode === 'memory';
+    let replacedDurable = true;
     if (ledgerInfo.mode === 'durable' && ledgerInfo.db && ledgerInfo.writable) {
         try {
             ledgerInfo.db.prepare(`
@@ -2393,44 +2542,75 @@ export function recordGlobalNuggetAckOpWithStatus(key, op, opGen, opTs = null, r
                 ON CONFLICT(id) DO UPDATE SET
                     last_op_gen = MAX(ide_agent_global_nugget_meta.last_op_gen, excluded.last_op_gen)
             `).run(gen);
-            ledgerInfo.db.prepare(`
-                INSERT INTO ide_agent_global_nugget_ops (key, op, op_gen, op_ts, remote_updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    op = excluded.op,
-                    op_gen = excluded.op_gen,
-                    op_ts = CASE
-                        WHEN excluded.op_gen = ide_agent_global_nugget_ops.op_gen
-                        THEN COALESCE(excluded.op_ts, ide_agent_global_nugget_ops.op_ts)
-                        ELSE excluded.op_ts
-                    END,
-                    remote_updated_at = CASE
-                        WHEN excluded.op_gen = ide_agent_global_nugget_ops.op_gen
-                        THEN COALESCE(excluded.remote_updated_at, ide_agent_global_nugget_ops.remote_updated_at)
-                        ELSE excluded.remote_updated_at
-                    END
-                WHERE excluded.op_gen >= ide_agent_global_nugget_ops.op_gen
-            `).run(key, op, gen, opTsIso, remoteIso);
+            let existingRow = null;
             try {
-                ledgerInfo.db.prepare(`DELETE FROM ide_agent_global_nugget_legacy WHERE key = ?`).run(key);
+                existingRow = ledgerInfo.db.prepare(
+                    `SELECT op, op_gen, op_ts, remote_updated_at, COALESCE(provisional, 0) AS provisional FROM ide_agent_global_nugget_ops WHERE key = ?`
+                ).get(key);
             } catch {}
+            if (existingRow && Number(existingRow.provisional || 0) === 1) {
+                const incUs = _ackMaxMicros(opTsIso, remoteIso);
+                const exUs = _ackMaxMicros(existingRow.op_ts, existingRow.remote_updated_at);
+                const existingBaselineGen = Number(existingRow.op_gen || 0);
+                if ((existingBaselineGen > 0 && gen < existingBaselineGen) || (exUs > 0n && (incUs < exUs || (incUs === exUs && op === 'remember')))) {
+                    replacedDurable = false;
+                } else {
+                    ledgerInfo.db.prepare(`
+                        INSERT INTO ide_agent_global_nugget_ops (key, op, op_gen, op_ts, remote_updated_at, provisional)
+                        VALUES (?, ?, ?, ?, ?, 0)
+                        ON CONFLICT(key) DO UPDATE SET
+                            op = excluded.op,
+                            op_gen = excluded.op_gen,
+                            op_ts = excluded.op_ts,
+                            remote_updated_at = excluded.remote_updated_at,
+                            provisional = 0
+                    `).run(key, op, gen, opTsIso, remoteIso);
+                }
+            } else {
+                ledgerInfo.db.prepare(`
+                    INSERT INTO ide_agent_global_nugget_ops (key, op, op_gen, op_ts, remote_updated_at, provisional)
+                    VALUES (?, ?, ?, ?, ?, 0)
+                    ON CONFLICT(key) DO UPDATE SET
+                        op = excluded.op,
+                        op_gen = excluded.op_gen,
+                        op_ts = CASE
+                            WHEN excluded.op_gen = ide_agent_global_nugget_ops.op_gen
+                            THEN COALESCE(excluded.op_ts, ide_agent_global_nugget_ops.op_ts)
+                            ELSE excluded.op_ts
+                        END,
+                        remote_updated_at = CASE
+                            WHEN excluded.op_gen = ide_agent_global_nugget_ops.op_gen
+                            THEN COALESCE(excluded.remote_updated_at, ide_agent_global_nugget_ops.remote_updated_at)
+                            ELSE excluded.remote_updated_at
+                        END,
+                        provisional = 0
+                    WHERE excluded.op_gen >= ide_agent_global_nugget_ops.op_gen
+                `).run(key, op, gen, opTsIso, remoteIso);
+            }
+            if (replacedDurable) {
+                try {
+                    ledgerInfo.db.prepare(`DELETE FROM ide_agent_global_nugget_legacy WHERE key = ?`).run(key);
+                } catch {}
+            }
             persisted = true;
         } catch {
             persisted = false;
         }
     }
-    _globalNuggetLegacyReplay.delete(key);
-
-    const prev = _globalNuggetAckOp.get(key);
-    if (!prev || gen >= prev.gen) {
-        _globalNuggetAckOp.set(key, {
-            gen,
-            op,
-            opTs: opTsIso || (prev && gen === prev.gen ? prev.opTs : null),
-            remoteUpdatedAt: remoteIso || (prev && gen === prev.gen ? prev.remoteUpdatedAt : null)
-        });
+    if (replacedDurable) {
+        _globalNuggetLegacyReplay.delete(key);
+        const prev = _globalNuggetAckOp.get(key);
+        if (!prev || prev.provisional || gen >= prev.gen) {
+            _globalNuggetAckOp.set(key, {
+                gen,
+                op,
+                opTs: opTsIso || (prev && !prev.provisional && gen === prev.gen ? prev.opTs : null),
+                remoteUpdatedAt: remoteIso || (prev && !prev.provisional && gen === prev.gen ? prev.remoteUpdatedAt : null),
+                provisional: false
+            });
+        }
     }
-    return { gen, persisted };
+    return { gen, persisted, ...(replacedDurable ? {} : { superseded: true }) };
 }
 
 /**
@@ -2439,6 +2619,20 @@ export function recordGlobalNuggetAckOpWithStatus(key, op, opGen, opTs = null, r
  */
 export function recordGlobalNuggetAckOp(key, op, opGen, opTs = null, remoteUpdatedAt = null, db = null) {
     return recordGlobalNuggetAckOpWithStatus(key, op, opGen, opTs, remoteUpdatedAt, db).gen;
+}
+
+function _pickNewerAck(mem, persisted) {
+    if (!persisted) return mem;
+    if (!mem) return persisted;
+    if (!mem.provisional && !persisted.provisional) {
+        return persisted.gen >= mem.gen ? persisted : mem;
+    }
+    const pUs = _ackMaxMicros(persisted.opTs, persisted.remoteUpdatedAt);
+    const mUs = _ackMaxMicros(mem.opTs, mem.remoteUpdatedAt);
+    if (pUs !== mUs) return pUs > mUs ? persisted : mem;
+    if (persisted.provisional !== mem.provisional) return persisted.provisional ? mem : persisted;
+    if (persisted.op !== mem.op) return persisted.op === 'forget' ? persisted : mem;
+    return persisted;
 }
 
 function _getGlobalNuggetAckOpWithReadStatus(key, db = null) {
@@ -2458,23 +2652,31 @@ function _getGlobalNuggetAckOpWithReadStatus(key, db = null) {
     }
     let persisted = null;
     try {
-        const row = ledgerDb.prepare(
-            `SELECT op, op_gen, op_ts, remote_updated_at FROM ide_agent_global_nugget_ops WHERE key = ?`
-        ).get(key);
-        if (row && Number(row.op_gen) > 0) {
+        let row;
+        try {
+            row = ledgerDb.prepare(
+                `SELECT op, op_gen, op_ts, remote_updated_at, COALESCE(provisional, 0) AS provisional FROM ide_agent_global_nugget_ops WHERE key = ?`
+            ).get(key);
+        } catch (colErr) {
+            if (!String(colErr?.message || '').includes('no such column')) throw colErr;
+            row = ledgerDb.prepare(
+                `SELECT op, op_gen, op_ts, remote_updated_at, 0 AS provisional FROM ide_agent_global_nugget_ops WHERE key = ?`
+            ).get(key);
+        }
+        const isProv = Number(row?.provisional || 0) === 1;
+        if (row && (Number(row.op_gen) > 0 || isProv)) {
             persisted = {
                 gen: Number(row.op_gen),
                 op: row.op,
                 opTs: row.op_ts ?? null,
-                remoteUpdatedAt: row.remote_updated_at ?? null
+                remoteUpdatedAt: row.remote_updated_at ?? null,
+                provisional: isProv
             };
         }
     } catch {
         return { ack: mem, readOk: false };
     }
-    if (!persisted) return { ack: mem, readOk: true };
-    if (!mem) return { ack: persisted, readOk: true };
-    return { ack: persisted.gen >= mem.gen ? persisted : mem, readOk: true };
+    return { ack: _pickNewerAck(mem, persisted), readOk: true };
 }
 
 /**
@@ -4422,6 +4624,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
         const globalLedgerHealth = inspectGlobalNuggetLedger(db);
         const globalLedgerUsable =
             (globalLedgerHealth.mode === 'memory' || (globalLedgerHealth.readable && globalLedgerHealth.writable)) &&
+            globalLedgerHealth.legacyImportOk !== false &&
             pendingReconcile.ok;
         const tombstonedScopeKeys = new Set();
         for (const tomb of pendingTombstones) {
@@ -4451,10 +4654,8 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                 }
                 if (tombOpGen < 0) {
                     if (ack) {
-                        const ackOpUs = ack.opTs ? (parsePgTimestampMicros(ack.opTs) ?? 0n) : 0n;
-                        const ackRemUs = ack.remoteUpdatedAt ? (parsePgTimestampMicros(ack.remoteUpdatedAt) ?? 0n) : 0n;
-                        const ackMaxUs = ackOpUs > ackRemUs ? ackOpUs : ackRemUs;
-                        if (tombUs === null || ackMaxUs === 0n || tombUs <= ackMaxUs) {
+                        const ackMaxUs = _ackMaxMicros(ack.opTs, ack.remoteUpdatedAt);
+                        if (tombUs === null || ackMaxUs === 0n || tombUs < ackMaxUs || (tombUs === ackMaxUs && ack.op === 'forget')) {
                             clearedTombstones.push({
                                 key: tomb.key,
                                 project: null,
@@ -4464,6 +4665,36 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                             });
                             continue;
                         }
+                        if (tombUs === ackMaxUs && ack.op === 'remember') {
+                            tombstonedScopeKeys.add(`${tombProj ?? ''}::${tomb.key}`);
+                            conflicts.push({
+                                table: 'ide_agent_nugget_tombstones',
+                                key: tomb.key,
+                                reason: 'provisional_order_ambiguous'
+                            });
+                            continue;
+                        }
+                    }
+                } else if (ack && ack.provisional) {
+                    if (ack.gen > 0 && tombOpGen < ack.gen) {
+                        clearedTombstones.push({
+                            key: tomb.key,
+                            project: null,
+                            staleOnly: true,
+                            deletedAt: tomb.deleted_at ?? null,
+                            opGen: tombOpGen
+                        });
+                        continue;
+                    }
+                    const ackMaxUs = _ackMaxMicros(ack.opTs, ack.remoteUpdatedAt);
+                    if (tombUs === null || ackMaxUs === 0n || tombUs <= ackMaxUs) {
+                        tombstonedScopeKeys.add(`${tombProj ?? ''}::${tomb.key}`);
+                        conflicts.push({
+                            table: 'ide_agent_nugget_tombstones',
+                            key: tomb.key,
+                            reason: 'provisional_order_ambiguous'
+                        });
+                        continue;
                     }
                 } else if (ack && tombOpGen < ack.gen) {
                     clearedTombstones.push({
@@ -4516,10 +4747,13 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                             const pgUpdatedUs = pgUpdatedAt ? parsePgTimestampMicros(pgUpdatedAt) : null;
                             const legacyRev = getGlobalNuggetLegacyReplay(tomb.key, db);
                             const legacyUs = legacyRev ? parsePgTimestampMicros(legacyRev) : null;
+                            const ackMaxUs = ack ? _ackMaxMicros(ack.opTs, ack.remoteUpdatedAt) : 0n;
                             const matchesAckedRemember = Boolean(
                                 ack &&
                                 ack.op === 'remember' &&
-                                tombOpGen > ack.gen &&
+                                (ack.provisional
+                                    ? (tombUs !== null && ackMaxUs > 0n && tombUs > ackMaxUs)
+                                    : tombOpGen > ack.gen) &&
                                 ackRemoteUs !== null &&
                                 pgUpdatedUs !== null &&
                                 pgUpdatedUs === ackRemoteUs
@@ -4606,9 +4840,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                 }
                 if (nugOpGen < 0) {
                     if (ack) {
-                        const ackOpUs = ack.opTs ? (parsePgTimestampMicros(ack.opTs) ?? 0n) : 0n;
-                        const ackRemUs = ack.remoteUpdatedAt ? (parsePgTimestampMicros(ack.remoteUpdatedAt) ?? 0n) : 0n;
-                        const ackMaxUs = ackOpUs > ackRemUs ? ackOpUs : ackRemUs;
+                        const ackMaxUs = _ackMaxMicros(ack.opTs, ack.remoteUpdatedAt);
                         if (nugUs === null || ackMaxUs === 0n || nugUs <= ackMaxUs) {
                             staleGlobalNuggetDeletes.push({
                                 key: nug.key,
@@ -4620,6 +4852,27 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                             });
                             continue;
                         }
+                    }
+                } else if (ack && ack.provisional) {
+                    if (ack.gen > 0 && nugOpGen < ack.gen) {
+                        staleGlobalNuggetDeletes.push({
+                            key: nug.key,
+                            value: nug.value,
+                            kind: nug.kind,
+                            embedding: nug.embedding ?? null,
+                            updatedAt: nug.updated_at ?? null,
+                            opGen: nugOpGen
+                        });
+                        continue;
+                    }
+                    const ackMaxUs = _ackMaxMicros(ack.opTs, ack.remoteUpdatedAt);
+                    if (nugUs === null || ackMaxUs === 0n || nugUs <= ackMaxUs) {
+                        conflicts.push({
+                            table: 'ide_agent_nuggets',
+                            key: nug.key,
+                            reason: 'provisional_order_ambiguous'
+                        });
+                        continue;
                     }
                 } else if (ack && nugOpGen < ack.gen) {
                     staleGlobalNuggetDeletes.push({
@@ -4729,11 +4982,14 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                 const legacyRev = getGlobalNuggetLegacyReplay(nug.key, db);
                 const legacyUs = legacyRev ? parsePgTimestampMicros(legacyRev) : null;
                 const ackRemoteUs = nugAck?.remoteUpdatedAt ? parsePgTimestampMicros(nugAck.remoteUpdatedAt) : null;
+                const ackMaxUs = nugAck ? _ackMaxMicros(nugAck.opTs, nugAck.remoteUpdatedAt) : 0n;
                 const canTargetAckedRemember = Boolean(
                     nugAckReadOk &&
                     nugAck &&
                     nugAck.op === 'remember' &&
-                    nugOpGen > nugAck.gen &&
+                    (nugAck.provisional
+                        ? (nugUs !== null && ackMaxUs > 0n && nugUs > ackMaxUs)
+                        : nugOpGen > nugAck.gen) &&
                     ackRemoteUs !== null
                 );
                 let replacedTarget = false;
