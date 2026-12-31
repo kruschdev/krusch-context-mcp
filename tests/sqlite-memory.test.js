@@ -5393,6 +5393,119 @@ test('Dual-Audit R05 Lens 2 regressions: all 7 SQLite/nugget P1 invariants', asy
                         assert.strictEqual(okAck?.gen, 30);
                     }
                 }
+
+                // R15-L2 Regressions (Astra P1-1, P1-2, P1-3)
+                {
+                    const { recordGlobalNuggetAckOpWithStatus, recordGlobalNuggetLegacyReplay, getGlobalNuggetLegacyReplay } = await import('../src/sqlite-engine.js');
+
+                    for (const mode of ['with_tx', 'external_tx']) {
+                        // 1. [Astra P1-1] Committed durable acks inside outer tx must NOT be defeated by prior provisional forget
+                        const r15aRoot = path.join(tmpDir, `r15_p1_${mode}`);
+                        fs.mkdirSync(path.join(r15aRoot, 'proj_r15_a'), { recursive: true });
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        process.env.SQLITE_PATH = path.join(tmpDir, `r15_p1_${mode}_shared.db`);
+                        process.env.KRUSCH_PROJECTS_DIR = r15aRoot;
+                        closeAllDatabases();
+                        const db15a = await getProjectDb('proj_r15_a', { hydrate: false });
+                        recordGlobalNuggetAckOpWithStatus('g_r15_p1', 'forget', PROVISIONAL_GLOBAL_OP_GEN, '2038-01-01T00:00:05.000000Z', null, db15a);
+                        const runTx = (fn) => {
+                            if (mode === 'with_tx') {
+                                withTransaction(db15a, fn);
+                            } else {
+                                db15a.exec('BEGIN');
+                                try {
+                                    fn();
+                                    db15a.exec('COMMIT');
+                                } catch (e) {
+                                    try { db15a.exec('ROLLBACK'); } catch {}
+                                    throw e;
+                                }
+                            }
+                        };
+                        runTx(() => {
+                            recordGlobalNuggetAckOpWithStatus('g_r15_p1', 'remember', 11, '2038-01-01T00:00:06.000000Z', '2038-01-01T00:00:06.000000Z', db15a);
+                            recordGlobalNuggetAckOpWithStatus('g_r15_p1', 'remember', 12, '2038-01-01T00:00:02.000000Z', '2038-01-01T00:00:02.000000Z', db15a);
+                        });
+                        const ack15 = getGlobalNuggetAckOp('g_r15_p1', db15a);
+                        assert.strictEqual(ack15?.provisional, false, `${mode}: committed durable remember must win over stale provisional`);
+                        assert.strictEqual(ack15?.op, 'remember');
+                        assert.strictEqual(ack15?.gen, 12);
+                        db15a.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                            VALUES ('g_r15_p1', NULL, 'prov-val', 'user', '[1,0,0,0]', '2038-01-01T00:00:03.000000Z', 0, -1)
+                        `).run();
+                        const st15a = new Map();
+                        const push15a = await pushProjectMemory('proj_r15_a', db15a, makeStorePool(st15a));
+                        assert.strictEqual(push15a.pushedCount, 1, `${mode}: dirty provisional remember at T3 must be pushed`);
+                        assert.strictEqual(st15a.get('g_r15_p1')?.value, 'prov-val');
+
+                        // 2. [Astra P1-2] Committed durable forget inside outer tx clears legacy replay authorization; rollback preserves it
+                        const legTs = '2038-02-01T00:00:01.000Z';
+                        assert.strictEqual(recordGlobalNuggetLegacyReplay('g_r15_p2', legTs, db15a), true);
+                        assert.throws(() => {
+                            runTx(() => {
+                                recordGlobalNuggetAckOpWithStatus('g_r15_p2', 'forget', 20, '2038-02-01T00:00:02.000000Z', null, db15a);
+                                throw new Error('abort forget');
+                            });
+                        }, /abort forget/);
+                        assert.strictEqual(getGlobalNuggetLegacyReplay('g_r15_p2', db15a), legTs, `${mode}: rolled-back forget must preserve legacy replay`);
+                        runTx(() => {
+                            recordGlobalNuggetAckOpWithStatus('g_r15_p2', 'forget', 20, '2038-02-01T00:00:02.000000Z', null, db15a);
+                        });
+                        assert.strictEqual(getGlobalNuggetLegacyReplay('g_r15_p2', db15a), null, `${mode}: committed forget must clear legacy replay`);
+                        db15a.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nugget_tombstones (key, project, deleted_at, op_gen)
+                            VALUES ('g_r15_p2', NULL, '2038-02-01T00:00:01.000000Z', 25)
+                        `).run();
+                        const st15b = new Map([['g_r15_p2', { value: 'live-remote', updatedAt: legTs }]]);
+                        const push15b = await pushProjectMemory('proj_r15_a', db15a, makeStorePool(st15b));
+                        assert.ok(push15b.conflicts?.some((c) => c.key === 'g_r15_p2' && c.reason === 'tombstone_delete_unmatched_remote_present'), `${mode}: stale tombstone must not delete live remote`);
+                        assert.strictEqual(st15b.get('g_r15_p2')?.value, 'live-remote');
+                        db15a.prepare(`DELETE FROM ide_agent_nugget_tombstones WHERE key = 'g_r15_p2'`).run();
+
+                        // 3. [Astra P1-3] Legacy import committed inside outer tx must NOT reimport on subsequent calls
+                        const r15cRoot = path.join(tmpDir, `r15_p3_${mode}`);
+                        fs.mkdirSync(path.join(r15cRoot, 'proj_r15_c'), { recursive: true });
+                        const leg15c = new DatabaseSync(path.join(r15cRoot, '.krusch-global-nuggets.db'));
+                        leg15c.exec(`
+                            CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_legacy (key TEXT PRIMARY KEY, remote_updated_at TEXT NOT NULL);
+                        `);
+                        leg15c.prepare(`INSERT INTO ide_agent_global_nugget_meta VALUES (1, 10, 0)`).run();
+                        leg15c.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r15_p3', 'remember', 10, '2038-03-01T00:00:01.000000Z', '2038-03-01T00:00:01.000000Z', 0)`).run();
+                        leg15c.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r15_p3_prov', 'forget', -1, '2038-03-01T00:00:01.000000Z', NULL, 1)`).run();
+                        leg15c.close();
+
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        process.env.KRUSCH_PROJECTS_DIR = r15cRoot;
+                        process.env.SQLITE_PATH = path.join(tmpDir, `r15_p3_${mode}_shared.db`);
+                        closeAllDatabases();
+                        const db15c = await getProjectDb('proj_r15_c', { hydrate: false });
+                        const runTxC = (fn) => {
+                            if (mode === 'with_tx') {
+                                withTransaction(db15c, fn);
+                            } else {
+                                db15c.exec('BEGIN');
+                                fn();
+                                db15c.exec('COMMIT');
+                            }
+                        };
+                        runTxC(() => {
+                            assert.strictEqual(inspectGlobalNuggetLedger(db15c).legacyImportOk, true);
+                        });
+                        // Advance same-gen timestamp from T1 to T8 and supersede provisional op
+                        recordGlobalNuggetAckOpWithStatus('g_r15_p3', 'remember', 10, '2038-03-01T00:00:08.000000Z', '2038-03-01T00:00:08.000000Z', db15c);
+                        const ambSameTs = recordGlobalNuggetAckOpWithStatus('g_r15_p3_prov', 'remember', 15, '2038-03-01T00:00:01.000000Z', '2038-03-01T00:00:01.000000Z', db15c);
+                        assert.strictEqual(ambSameTs.ambiguous, true);
+                        const supRes = recordGlobalNuggetAckOpWithStatus('g_r15_p3_prov', 'remember', 15, '2038-03-01T00:00:05.000000Z', '2038-03-01T00:00:05.000000Z', db15c);
+                        assert.strictEqual(supRes.persisted, true);
+                        // Subsequent call MUST NOT reimport or overwrite T8 back to T1 or fail unrelated key writes
+                        assert.strictEqual(inspectGlobalNuggetLedger(db15c).legacyImportOk, true);
+                        assert.strictEqual(getGlobalNuggetAckOp('g_r15_p3', db15c)?.remoteUpdatedAt, '2038-03-01T00:00:08.000Z', `${mode}: must not overwrite committed T8 back to T1`);
+                        assert.strictEqual(recordGlobalNuggetAckOpWithStatus('g_r15_other', 'remember', 20, '2038-03-01T00:00:09.000000Z', '2038-03-01T00:00:09.000000Z', db15c).persisted, true);
+                    }
+                }
             } finally {
                 setStorageMode(prevMode);
                 if (prevGlobalState === undefined) delete process.env.KRUSCH_GLOBAL_STATE_PATH;
