@@ -950,12 +950,25 @@ function findTopLevelColon(maskedEntry) {
 }
 
 function findBalancedTsGenericClose(masked, openIdx) {
-    if (openIdx <= 0 || !/[\w$]/.test(masked[openIdx - 1])) return -1;
+    if (openIdx <= 0) return -1;
+    const isAdjacentIdent = /[\w$]/.test(masked[openIdx - 1]);
+    const preSlice = masked.slice(Math.max(0, openIdx - 96), openIdx);
+    const preTrimmed = preSlice.trimEnd();
+    const isOptionalGenericCall = !isAdjacentIdent && preTrimmed.endsWith('?.');
+    const isSpacedTsTypeAssert = !isAdjacentIdent && !isOptionalGenericCall && /\s/.test(masked[openIdx - 1]) &&
+        /\b(?:as|satisfies)\s+(?:(?:readonly|keyof|typeof|infer|unique|new|abstract)\s+)*[A-Za-z_$][\w$.]*\s+$/.test(preSlice);
+    if (!isAdjacentIdent && !isOptionalGenericCall && !isSpacedTsTypeAssert) return -1;
+
     let aDepth = 1;
     let pDepth = 0;
     let bDepth = 0;
     let cDepth = 0;
     let prevNonWs = '<';
+    let hasExtendsAtTop = false;
+    let hasCondQuestionAtTop = false;
+    let topArgStart = openIdx + 1;
+    const topArgs = [];
+
     for (let i = openIdx + 1; i < masked.length; i++) {
         const ch = masked[i];
         if (/\s/.test(ch)) continue;
@@ -965,6 +978,25 @@ function findBalancedTsGenericClose(masked, openIdx) {
             if (ch === '?' && masked[i + 1] === '?') return -1;
             if (ch === '=' && masked[i + 1] === '=') return -1;
             if (ch === '!' && masked[i + 1] === '=') return -1;
+            if (
+                ch === 'e' &&
+                masked.startsWith('extends', i) &&
+                (i === openIdx + 1 || !/[\w$]/.test(masked[i - 1])) &&
+                !/[\w$]/.test(masked[i + 7] || '')
+            ) {
+                hasExtendsAtTop = true;
+            }
+            if (ch === '?') {
+                if (!hasExtendsAtTop) return -1;
+                hasCondQuestionAtTop = true;
+            } else if (ch === ':') {
+                if (!hasCondQuestionAtTop) return -1;
+            } else if (ch === ',') {
+                topArgs.push(masked.slice(topArgStart, i).trim());
+                topArgStart = i + 1;
+                hasExtendsAtTop = false;
+                hasCondQuestionAtTop = false;
+            }
         }
         if (ch === '(') pDepth += 1;
         else if (ch === ')') {
@@ -986,14 +1018,35 @@ function findBalancedTsGenericClose(masked, openIdx) {
             } else {
                 aDepth -= 1;
                 if (aDepth === 0) {
+                    topArgs.push(masked.slice(topArgStart, i).trim());
                     if (i === openIdx + 1) return -1; // Reject empty `<>`
                     if (pDepth !== 0 || bDepth !== 0 || cDepth !== 0) return -1;
                     let nextIdx = i + 1;
                     while (nextIdx < masked.length && /\s/.test(masked[nextIdx])) nextIdx += 1;
-                    if (nextIdx >= masked.length) return i;
+                    if (nextIdx >= masked.length) return isOptionalGenericCall ? -1 : i;
                     const nextCh = masked[nextIdx];
-                    if (',)]}>([|&?:;`'.includes(nextCh)) return i;
                     const tail = masked.slice(nextIdx);
+                    const isValidCallSuffix = () => {
+                        if (masked[i + 1] !== '(') return false;
+                        const isQuotedArg = (arg) => /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/.test(arg);
+                        const quotedArgCount = topArgs.filter(isQuotedArg).length;
+                        const firstIsQuoted = topArgs.length > 0 && isQuotedArg(topArgs[0]);
+                        const lastIsQuoted = topArgs.length > 0 && isQuotedArg(topArgs[topArgs.length - 1]);
+                        const hasQuotedKvObjectArg = topArgs.some((arg) => /^\{\s*["'][^"']*["']\s*:\s*["']/.test(arg));
+                        if (topArgs.length >= 3 && quotedArgCount >= 2 && !firstIsQuoted && !lastIsQuoted) return false;
+                        if (hasQuotedKvObjectArg) return false;
+                        return true;
+                    };
+                    if (isOptionalGenericCall) {
+                        return (nextCh === '(' && isValidCallSuffix()) ? i : -1;
+                    }
+                    if (nextCh === '(') {
+                        return isValidCallSuffix() ? i : -1;
+                    }
+                    if (nextCh === '[') {
+                        return masked[nextIdx + 1] === ']' ? i : -1;
+                    }
+                    if (',)]}|&?:;'.includes(nextCh)) return i;
                     if (tail.startsWith('=>') || /^(?:as|satisfies)\b/.test(tail)) return i;
                     return -1;
                 }
@@ -1004,7 +1057,7 @@ function findBalancedTsGenericClose(masked, openIdx) {
     return -1;
 }
 
-function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList) {
+function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList, allowTsGenerics = true) {
     const args = [];
     let start = 0;
     let pDepth = 0;
@@ -1018,7 +1071,7 @@ function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList) {
         else if (ch === ']' && bDepth > 0) bDepth -= 1;
         else if (ch === '{') cDepth += 1;
         else if (ch === '}' && cDepth > 0) cDepth -= 1;
-        else if (ch === '<' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+        else if (allowTsGenerics && ch === '<' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
             const closeGeneric = findBalancedTsGenericClose(maskedArgList, i);
             if (closeGeneric > i) {
                 i = closeGeneric;
@@ -1161,7 +1214,7 @@ function isBalancedTsTypeSuffix(trailingMasked) {
     return pDepth === 0 && bDepth === 0 && cDepth === 0 && aDepth === 0 && sawTypeToken && !awaitingTypeAfterKw;
 }
 
-function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, out) {
+function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, out, allowTsGenerics = true) {
     const trimmedStart = maskedText.length - maskedText.trimStart().length;
     if (trimmedStart >= maskedText.length) return;
     const opener = maskedText[trimmedStart];
@@ -1171,7 +1224,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
         const bodyMasked = maskedText.slice(trimmedStart + 1, bodyEnd);
         const bodyClean = cleanText.slice(trimmedStart + 1, bodyEnd);
         const bodyAbsOffset = baseOffset + trimmedStart + 1;
-        const entries = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean);
+        const entries = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean, allowTsGenerics);
         for (const entry of entries) {
             const colonIdx = findTopLevelColon(entry.masked);
             if (colonIdx === -1) continue;
@@ -1184,7 +1237,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
             const absEnd = Math.max(absStart, bodyAbsOffset + entry.offset + entryTrimEnd - 1);
             const keyLower = unquoteHeaderToken(keyClean).trim().toLowerCase();
             if (keyLower === 'headers') {
-                extractHeaderEntriesFromContainer(valMasked, valClean, bodyAbsOffset + entry.offset + colonIdx + 1, out);
+                extractHeaderEntriesFromContainer(valMasked, valClean, bodyAbsOffset + entry.offset + colonIdx + 1, out, allowTsGenerics);
             } else {
                 recordHeaderPairEntry(out, keyClean, valClean, absStart, absEnd);
             }
@@ -1195,7 +1248,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
         const bodyMasked = maskedText.slice(trimmedStart + 1, bodyEnd);
         const bodyClean = cleanText.slice(trimmedStart + 1, bodyEnd);
         const bodyAbsOffset = baseOffset + trimmedStart + 1;
-        const items = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean);
+        const items = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean, allowTsGenerics);
         const nonEmptyItems = items.filter((item) => item.masked.trim() || item.clean.trim());
         const nonSpreadItems = nonEmptyItems.filter((item) => !item.masked.trimStart().startsWith('...'));
         const parseNestedHeaderPair = (item) => {
@@ -1208,7 +1261,8 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
             if (!isBalancedTsTypeSuffix(item.masked.slice(pairCloseRel + 1))) return null;
             const pairArgs = splitTopLevelArgsWithOffsets(
                 item.masked.slice(lead + 1, pairCloseRel),
-                item.clean.slice(lead + 1, pairCloseRel)
+                item.clean.slice(lead + 1, pairCloseRel),
+                allowTsGenerics
             ).filter((arg) => arg.masked.trim() || arg.clean.trim());
             if (pairArgs.length !== 2) return null;
             const absStart = bodyAbsOffset + item.offset + lead;
@@ -1247,7 +1301,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
     }
 }
 
-function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, addedLineSet) {
+function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, addedLineSet, allowTsGenerics = true) {
     if (!maskedSurviving || !cleanSurviving) return false;
     const lineStarts = addedLineSet ? buildLineStarts(maskedSurviving) : null;
     const slices = [];
@@ -1401,7 +1455,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
     const entries = [];
     for (const slice of slices) {
         if (slice.kind === 'container') {
-            extractHeaderEntriesFromContainer(slice.maskedText, slice.cleanText, slice.payloadStartOffset, entries);
+            extractHeaderEntriesFromContainer(slice.maskedText, slice.cleanText, slice.payloadStartOffset, entries, allowTsGenerics);
             continue;
         }
         if (slice.kind === 'indexed') {
@@ -1419,7 +1473,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
             const maskedBody = slice.maskedText.slice(1, slice.maskedText.endsWith(')') ? -1 : slice.maskedText.length);
             const cleanBody = slice.cleanText.slice(1, slice.maskedText.endsWith(')') ? -1 : slice.cleanText.length);
             const bodyAbsOffset = slice.payloadStartOffset + 1;
-            const callArgs = splitTopLevelArgsWithOffsets(maskedBody, cleanBody);
+            const callArgs = splitTopLevelArgsWithOffsets(maskedBody, cleanBody, allowTsGenerics);
             if (slice.kind === 'setter' && callArgs.length >= 2) {
                 const absStart = bodyAbsOffset + callArgs[0].offset;
                 const valEnd = callArgs[1].offset + Math.max(0, callArgs[1].clean.trimEnd().length - 1);
@@ -1430,7 +1484,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
             for (const arg of callArgs) {
                 const argMaskedTrim = arg.masked.trimStart();
                 if (argMaskedTrim.startsWith('{') || argMaskedTrim.startsWith('[')) {
-                    extractHeaderEntriesFromContainer(arg.masked, arg.clean, bodyAbsOffset + arg.offset, entries);
+                    extractHeaderEntriesFromContainer(arg.masked, arg.clean, bodyAbsOffset + arg.offset, entries, allowTsGenerics);
                     continue;
                 }
                 const kwMatch = /^\s*(media_type|headers)\s*=(?![=>])\s*([\s\S]*)$/i.exec(arg.clean);
@@ -1444,7 +1498,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                         const absEnd = Math.max(absStart, absStart + arg.clean.trimEnd().length - 1);
                         entries.push({ kind: 'mime', startOffset: absStart, endOffset: absEnd });
                     } else if (kwName === 'headers') {
-                        extractHeaderEntriesFromContainer(kwValMasked, kwValClean, bodyAbsOffset + arg.offset + kwValStartInArg, entries);
+                        extractHeaderEntriesFromContainer(kwValMasked, kwValClean, bodyAbsOffset + arg.offset + kwValStartInArg, entries, allowTsGenerics);
                     }
                 }
             }
@@ -1598,8 +1652,8 @@ const BOILERPLATE_RULES = [
         toolkitAnchor: 'lib/spec.md#INV-LEGO-03 (@krusch/toolkit/streaming | @krusch/toolkit/edge)',
         content:
             'Avoid manual SSE header blocks (`text/event-stream` + `Cache-Control` / `X-Accel-Buffering`). Use `sseResponse` / `streamChat` (`@krusch/toolkit/streaming`), `edgeSseResponse` (`@krusch/toolkit/edge`), or `sse_event_response` (`krusch_toolkit.fastapi_app`).',
-        matches(_addedCode, survivingCode, _maskedAdded = _addedCode, maskedSurviving = survivingCode, _docMaskedAdded = _addedCode, docMaskedSurviving = survivingCode, addedLineSet = null) {
-            if (!hasExecutableSseHeaderBoilerplate(maskedSurviving, survivingCode, addedLineSet)) {
+        matches(_addedCode, survivingCode, _maskedAdded = _addedCode, maskedSurviving = survivingCode, _docMaskedAdded = _addedCode, docMaskedSurviving = survivingCode, addedLineSet = null, _deletedSignalLineSet = null, allowTsGenerics = true) {
+            if (!hasExecutableSseHeaderBoilerplate(maskedSurviving, survivingCode, addedLineSet, allowTsGenerics)) {
                 return false;
             }
 
@@ -1936,6 +1990,7 @@ export function detectHandRolledBoilerplate(code = '', filePath = '', options = 
         .map((hunk) => {
             const effectivePath = hunk.filePath || callerPath;
             const isPython = inferIsPythonSource(hunk.survivingCode, effectivePath);
+            const allowTsGenerics = !/\.(?:[cm]?js|jsx|py)$/i.test(effectivePath || '');
             const cleanAdded = stripCodeComments(hunk.addedCode, { isPython });
             const cleanSurviving = hunk.survivingCode === hunk.addedCode
                 ? cleanAdded
@@ -1954,6 +2009,7 @@ export function detectHandRolledBoilerplate(code = '', filePath = '', options = 
                     : maskedSurviving);
             return {
                 ...hunk,
+                allowTsGenerics,
                 cleanAdded,
                 cleanSurviving,
                 maskedAdded,
@@ -1991,7 +2047,8 @@ export function detectHandRolledBoilerplate(code = '', filePath = '', options = 
                 segment.docMaskedAdded,
                 segment.docMaskedSurviving,
                 segment.addedLineNumbers,
-                segment.deletedSignalLineNumbers
+                segment.deletedSignalLineNumbers,
+                segment.allowTsGenerics
             )) {
                 const targetFile = segment.filePath || normalizeFilePath(callerPath) || rule.toolkitFile;
                 const citation = segment.filePath || callerPath

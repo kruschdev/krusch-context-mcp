@@ -1064,6 +1064,67 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         const jsCompareInFlat = 'res.writeHead(200, ["X-Check", a < b, "Content-Type", c > d ? "text/plain" : "text/event-stream", "Cache-Control", "no-cache"]);';
         assert.equal(detectHandRolledBoilerplate(jsCompareInFlat, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
     });
+
+    await t.test('15. R08-L1 regressions: JS/TS comparison & bitshift safety, optional generic calls, and spaced TS assertions', () => {
+        // Astra #1: unspaced ternary comparison in flat array (raw, .js, .ts, and unified diff)
+        const ternaryCompareFlat = 'res.writeHead(200,["X-Low",n<min?"1":"0","Content-Type","text/event-stream","X-High",n>(max*0.9)?"1":"0","Cache-Control","no-cache"]);';
+        assert.equal(detectHandRolledBoilerplate(ternaryCompareFlat, '')[0]?.id, 'INV-LEGO-SSE');
+        assert.equal(detectHandRolledBoilerplate(ternaryCompareFlat, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+        assert.equal(detectHandRolledBoilerplate(ternaryCompareFlat, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+        const ternaryDiff = [
+            'diff --git a/src/sse.js b/src/sse.js',
+            '--- a/src/sse.js',
+            '+++ b/src/sse.js',
+            '@@ -1,1 +1,1 @@',
+            `+${ternaryCompareFlat}`
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(ternaryDiff)[0]?.id, 'INV-LEGO-SSE');
+
+        // Carbon #1: unspaced comparisons paired with bitshifts, paren, bracket, or template expressions
+        const bitshiftFlat2 = 'res.writeHead(200, ["X-Shift", a<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "X-Val", x>>1]);';
+        const bitshiftFlat3 = 'res.writeHead(200, ["X-Shift", a<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "X-Val", x>>>1]);';
+        const parenCompareFlat = 'res.writeHead(200, ["X-A", a<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "X-B", c>(0)]);';
+        const spacedParenFlat = 'res.writeHead(200, ["X-A", a<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "X-B", c> (0)]);';
+        const bracketCompareFlat = 'res.writeHead(200, ["X-A", a<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "X-B", c>[0]]);';
+        const templateCompareFlat = 'res.writeHead(200, ["X-A", a<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "X-B", c>`0`]);';
+        for (const snippet of [bitshiftFlat2, bitshiftFlat3, parenCompareFlat, spacedParenFlat, bracketCompareFlat, templateCompareFlat]) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE', `.js failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts failed: ${snippet}`);
+        }
+
+        const objLiteralCompare = 'res.writeHead(200, { "X-A": a<b, "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-B": c>(0) });';
+        const callSiteParen = 'res.writeHead(a<b, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" }, c>(0));';
+        const callSiteShift = 'res.writeHead(a<b, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" }, x>>1);';
+        for (const snippet of [objLiteralCompare, callSiteParen, callSiteShift]) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE', `.js failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts failed: ${snippet}`);
+        }
+
+        // Astra #2: optional TS generic calls & spaced type assertions & array-type suffixes
+        const optionalGenericCall = [
+            'new Headers([',
+            '  ["Content-Type", "text/event-stream"],',
+            '  ["Cache-Control", read?.<Config, "cache">(cfg, "cache") ?? "no-cache"]',
+            ']);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(optionalGenericCall, '')[0]?.id, 'INV-LEGO-SSE');
+        assert.equal(detectHandRolledBoilerplate(optionalGenericCall, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        const spacedAsGeneric = 'new Headers([["Content-Type", "text/event-stream"] as Pair <string, string>, ["Cache-Control", "no-cache"]]);';
+        assert.equal(detectHandRolledBoilerplate(spacedAsGeneric, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        const arraySuffixGeneric = 'new Headers([["Content-Type", "text/event-stream"] as Pair<string, string>[], ["Cache-Control", "no-cache"]]);';
+        assert.equal(detectHandRolledBoilerplate(arraySuffixGeneric, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        // Valid TS generic call with two quoted literal type args and conditional extends type
+        const quotedLiteralGenericCall = 'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<"cache", "default">(cfg)]]);';
+        assert.equal(detectHandRolledBoilerplate(quotedLiteralGenericCall, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        const conditionalGenericAs = 'new Headers([["Content-Type", "text/event-stream"] as Cond<T extends U ? Pair<string, string> : never>, ["Cache-Control", "no-cache"]]);';
+        assert.equal(detectHandRolledBoilerplate(conditionalGenericAs, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+    });
 });
 
 
