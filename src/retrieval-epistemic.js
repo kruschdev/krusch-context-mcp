@@ -298,14 +298,19 @@ const METRIC_QUALIFIER_WORDS = new Set([
     'threshold', 'setting', 'settings', 'config', 'configuration',
     'option', 'param', 'parameter', 'flag'
 ]);
+const METRIC_QUALIFIER_TRANSPARENT_WORDS = new Set([
+    'of', 'the', 'a', 'an', 'is', 'was', 'are', 'were', 'be', 'been',
+    'to', 'at', 'for', 'in', 'on', 'by', 'as', 'per', 'with', 'now', 'equals', 'equal'
+]);
 const YEAR_METRIC_QUALIFIER_PATTERN = [...METRIC_QUALIFIER_WORDS].sort((a, b) => b.length - a.length).join('|');
 const YEAR_METRIC_LABEL_PATTERN = [...new Set([
     ...EXPLICIT_METRIC_LABELS,
     'limit', 'max', 'min', 'port', 'cap', 'budget', 'quota', 'size', 'count',
     'cost', 'price', 'token', 'tokens', 'byte', 'bytes', 'timeout', 'offset', 'target', 'threshold', 'window'
 ])].sort((a, b) => b.length - a.length).join('|');
+const YEAR_METRIC_CONNECTOR_PATTERN = '(?:(?:\\s*[:=]\\s*)|\\s+(?:(?:set\\s+to|of|is|was|are|were|be|been|to|at|for|as|now|equals|equal)\\s+)+|\\s+)';
 const STANDALONE_YEAR_REGEX = new RegExp(
-    `(?:([$€£])\\s*|(\\b(?:${YEAR_METRIC_LABEL_PATTERN})(?:\\s+(?:(?:of|is|to|at|=)\\s+)?(?:${YEAR_METRIC_QUALIFIER_PATTERN})){0,2}\\s+(?:(?:of|is|to|at|=)\\s+)?))?((?<![\\w.])(?:19|20)\\d{2}\\b)`,
+    `(?:([$€£])\\s*|(\\b(?:${YEAR_METRIC_LABEL_PATTERN})(?:${YEAR_METRIC_CONNECTOR_PATTERN}(?:${YEAR_METRIC_QUALIFIER_PATTERN})){0,2}${YEAR_METRIC_CONNECTOR_PATTERN}))?((?<![\\w.])(?:19|20)\\d{2}\\b)`,
     'gi'
 );
 const METRIC_CONTEXT_SCAN_WINDOW = 48;
@@ -365,13 +370,7 @@ function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
         if (effectivePrevWord && METRIC_QUALIFIER_WORDS.has(effectivePrevWord) && effectivePrevIdx > 0) {
             for (let back = effectivePrevIdx - 1; back >= Math.max(0, effectivePrevIdx - 2); back--) {
                 const candidate = prevTokens[back];
-                if (
-                    candidate.length < 3 ||
-                    METRIC_LABEL_LINK_WORDS.has(candidate) ||
-                    STOP_WORDS.has(candidate) ||
-                    ordinalWords.has(candidate) ||
-                    /^\d+$/.test(candidate)
-                ) {
+                if (METRIC_QUALIFIER_TRANSPARENT_WORDS.has(candidate)) {
                     continue;
                 }
                 if (EXPLICIT_METRIC_LABEL_STEMS.has(stemToken(candidate))) {
@@ -1070,12 +1069,16 @@ export function evaluateAttributeGrounding(
                 ? r.lineage
                 : ((Array.isArray(r._lineageChain) && r._lineageChain.length > 1) ? r._lineageChain : null))
             : null;
+        const renderedSteps = (Array.isArray(r._renderedLineageSteps) && r._renderedLineageSteps.length > 0)
+            ? r._renderedLineageSteps
+            : null;
         const hasExplicitRenderedLineage = typeof r._renderedLineageText === 'string';
         const lineageSourceText = isTruncated
             ? (hasExplicitRenderedLineage ? r._renderedLineageText : '')
             : (hasExplicitRenderedLineage ? r._renderedLineageText : (r._lineageText || r.lineageText || ''));
-        const lineageUserLower = structuredChain
-            ? structuredChain
+        const activeLineageChain = structuredChain || renderedSteps;
+        const lineageUserLower = activeLineageChain
+            ? activeLineageChain
                 .filter(s => String(s?.status || 'ACTIVE').toUpperCase() !== 'INVALIDATED')
                 .map(s => extractUserSegmentOnly(s?.content || ''))
                 .join(' ')

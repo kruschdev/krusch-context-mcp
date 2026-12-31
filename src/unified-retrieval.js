@@ -356,18 +356,12 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
         const rawBodyBeforeLineage = bodyText;
         const allowItemLineage = Boolean(item._temporalMode && item.lineage && item.lineage.length > 1);
         let renderedLineageText = '';
+        let clippedLineageSteps = null;
         if (allowItemLineage) {
-            const chainSummary = item.lineage
-                .map(step => {
-                    const stepBody = prunePreSynthesis(String(step.content || ''), { maxChars: 240 }).trim();
-                    return `Step ${step.step} [#${step.id} ${step.status}${step.created_at ? ` @ ${step.created_at}` : ''}]: ${stepBody}`;
-                })
-                .join(' → ');
-            renderedLineageText = item.lineage
-                .filter(step => String(step?.status || 'ACTIVE').toUpperCase() !== 'INVALIDATED')
-                .map(step => prunePreSynthesis(String(step.content || ''), { maxChars: 240 }).trim())
-                .join(' ');
-            bodyText += `\n> **Lineage History (${item.lineage.length} versions)**: ${chainSummary}`;
+            const linPayload = buildClippedLineagePayload(item.lineage);
+            clippedLineageSteps = linPayload.clippedSteps;
+            renderedLineageText = linPayload.renderedLineageText;
+            bodyText += `\n> **Lineage History (${item.lineage.length} versions)**: ${linPayload.chainSummary}`;
         }
         let entryText = `### [${item.type.toUpperCase()}] ${item.title} (Score: ${(item.score * 100).toFixed(1)}%)\n${bodyText}\n\n---\n`;
         let itemTokens = estimateTokens(entryText);
@@ -386,15 +380,18 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
                 entryText = `${entryPrefix}${bodyText}${entrySuffix}`;
                 retainedBodyForGrounding = bodyText;
                 renderedLineageText = '';
+                clippedLineageSteps = null;
             } else {
                 entryText = clampTextToTokenBudget(entryText, effectiveLimitTokens);
                 retainedBodyForGrounding = extractBodyFromPackedEntry(entryText);
                 renderedLineageText = '';
+                clippedLineageSteps = null;
             }
             if (estimateTokens(entryText) > effectiveLimitTokens) {
                 entryText = clampTextToTokenBudget(entryText, effectiveLimitTokens);
                 retainedBodyForGrounding = extractBodyFromPackedEntry(entryText);
                 renderedLineageText = '';
+                clippedLineageSteps = null;
             }
             itemTokens = estimateTokens(entryText);
             if (!entryText || itemTokens > effectiveLimitTokens) {
@@ -412,7 +409,8 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
         const packedItem = item.type === 'memory'
             ? buildRetainedEvidenceItem(item, retainedBodyForGrounding, {
                 stripLineage: !allowItemLineage,
-                renderedLineageText
+                renderedLineageText,
+                renderedLineageSteps: clippedLineageSteps
             })
             : item;
         packed.push(entryText);
@@ -514,11 +512,34 @@ function hasMemoryProjectColumn(db) {
     return hasCol;
 }
 
-function buildRetainedEvidenceItem(item, retainedBody, { stripTags = false, stripLineage = false, renderedLineageText = null } = {}) {
+function buildClippedLineagePayload(lineage) {
+    const clippedSteps = (Array.isArray(lineage) ? lineage : []).map(step => ({
+        step: step.step,
+        id: step.id,
+        status: step.status,
+        category: step.category,
+        created_at: step.created_at,
+        content: prunePreSynthesis(String(step.content || ''), { maxChars: 240 }).trim()
+    }));
+    const chainSummary = clippedSteps
+        .map(step => `Step ${step.step} [#${step.id} ${step.status}${step.created_at ? ` @ ${step.created_at}` : ''}]: ${step.content}`)
+        .join(' → ');
+    const renderedLineageText = clippedSteps
+        .filter(step => String(step?.status || 'ACTIVE').toUpperCase() !== 'INVALIDATED')
+        .map(step => {
+            const parsed = extractDialogueTurns(step.content);
+            return parsed.hasDialogue ? parsed.userText.trim() : step.content;
+        })
+        .filter(Boolean)
+        .join(' | ');
+    return { clippedSteps, chainSummary, renderedLineageText };
+}
+
+function buildRetainedEvidenceItem(item, retainedBody, { stripTags = false, stripLineage = false, renderedLineageText = null, renderedLineageSteps = null } = {}) {
     const cleanBody = String(retainedBody ?? '');
     const origContent = String(item?.content ?? '').trim();
     const bodyTruncated = cleanBody !== origContent;
-    if (!bodyTruncated && !stripTags && !stripLineage && renderedLineageText === null) {
+    if (!bodyTruncated && !stripTags && !stripLineage && renderedLineageText === null && renderedLineageSteps === null) {
         return item;
     }
     const parsed = extractDialogueTurns(cleanBody);
@@ -526,10 +547,13 @@ function buildRetainedEvidenceItem(item, retainedBody, { stripTags = false, stri
         ? item._lineageIds
         : (Array.isArray(item?.lineage) ? item.lineage.map(l => l.id) : undefined);
     const shouldStripTags = bodyTruncated || stripTags;
-    const shouldStripLineage = bodyTruncated || stripLineage || renderedLineageText !== null;
+    const shouldStripLineage = bodyTruncated || stripLineage || renderedLineageText !== null || renderedLineageSteps !== null;
     const safeLineageText = (!stripLineage && renderedLineageText && String(renderedLineageText).trim())
         ? String(renderedLineageText).trim()
         : '';
+    const safeRenderedSteps = (!stripLineage && Array.isArray(renderedLineageSteps) && renderedLineageSteps.length > 1)
+        ? renderedLineageSteps
+        : undefined;
     return {
         ...item,
         content: cleanBody,
@@ -537,6 +561,7 @@ function buildRetainedEvidenceItem(item, retainedBody, { stripTags = false, stri
         ...(shouldStripLineage ? {
             lineage: undefined,
             _lineageChain: undefined,
+            _renderedLineageSteps: safeRenderedSteps,
             _lineageText: safeLineageText,
             lineageText: safeLineageText,
             _renderedLineageText: safeLineageText
@@ -673,17 +698,24 @@ function formatCluePackedEntry(item, isLargeEpisodic, rankIdx) {
         : 4000;
     let bodyText = prunePreSynthesis(item.content || '', { maxChars: maxBodyChars }).trim();
     const rawBodyBeforeLineage = bodyText;
-    if (item._temporalMode && item.lineage && item.lineage.length > 1) {
-        const chainSummary = item.lineage
-            .map(step => {
-                const stepBody = prunePreSynthesis(String(step.content || ''), { maxChars: 240 }).trim();
-                return `Step ${step.step} [#${step.id} ${step.status}${step.created_at ? ` @ ${step.created_at}` : ''}]: ${stepBody}`;
-            })
-            .join(' → ');
-        bodyText += `\n> **Lineage History (${item.lineage.length} versions)**: ${chainSummary}`;
+    const allowItemLineage = Boolean(item._temporalMode && item.lineage && item.lineage.length > 1);
+    let renderedLineageText = '';
+    let renderedLineageSteps = null;
+    if (allowItemLineage) {
+        const linPayload = buildClippedLineagePayload(item.lineage);
+        renderedLineageSteps = linPayload.clippedSteps;
+        renderedLineageText = linPayload.renderedLineageText;
+        bodyText += `\n> **Lineage History (${item.lineage.length} versions)**: ${linPayload.chainSummary}`;
     }
     const entryText = `### [${item.type.toUpperCase()}] ${item.title} (Score: ${(item.score * 100).toFixed(1)}%)\n${bodyText}\n\n---\n`;
-    return { entryText, tokens: estimateTokens(entryText), retainedBody: rawBodyBeforeLineage };
+    return {
+        entryText,
+        tokens: estimateTokens(entryText),
+        retainedBody: rawBodyBeforeLineage,
+        allowItemLineage,
+        renderedLineageText,
+        renderedLineageSteps
+    };
 }
 
 /**
@@ -1344,7 +1376,11 @@ export function executeBathysConditionalClueRetry({
 
         // Append at tail so pinned top-ranked precision (Hit@1 on small packs, top-5 on >=6 items) never degrades
         const safeInsertIdx = packed.packedItems.length;
-        const retainedBoostedItem = buildRetainedEvidenceItem(boostedItem, finalFormatted.retainedBody);
+        const retainedBoostedItem = buildRetainedEvidenceItem(boostedItem, finalFormatted.retainedBody, {
+            stripLineage: !finalFormatted.allowItemLineage,
+            renderedLineageText: finalFormatted.renderedLineageText,
+            renderedLineageSteps: finalFormatted.renderedLineageSteps
+        });
         packed.packedItems.splice(safeInsertIdx, 0, retainedBoostedItem);
         packed.packedEntries.splice(safeInsertIdx, 0, finalFormatted.entryText);
         packed.citations.splice(safeInsertIdx, 0, {
@@ -4752,8 +4788,11 @@ export async function unifiedRetrieve({
     if (packed.packedItems.length > 0) {
         const seenIds = new Set();
         for (const it of packed.packedItems) {
-            if (it.lineage && it.lineage.length > 1) {
-                for (const step of it.lineage) {
+            const chronLineage = (Array.isArray(it.lineage) && it.lineage.length > 1)
+                ? it.lineage
+                : ((Array.isArray(it._renderedLineageSteps) && it._renderedLineageSteps.length > 1) ? it._renderedLineageSteps : null);
+            if (chronLineage) {
+                for (const step of chronLineage) {
                     const stepKey = normalizeMemoryItemIdKey(step.id);
                     if (!seenIds.has(stepKey)) {
                         seenIds.add(stepKey);
@@ -4975,7 +5014,11 @@ export async function unifiedRetrieve({
             packed.packedEntries[0] = clampedEntry;
             if (packed.packedItems[0] && packed.packedItems[0].type === 'memory') {
                 const retainedBody = extractBodyFromPackedEntry(clampedEntry);
-                packed.packedItems[0] = buildRetainedEvidenceItem(packed.packedItems[0], retainedBody);
+                packed.packedItems[0] = buildRetainedEvidenceItem(packed.packedItems[0], retainedBody, {
+                    stripLineage: true,
+                    renderedLineageText: '',
+                    renderedLineageSteps: null
+                });
                 syncPoppedCollections({ itemsChanged: true });
             } else {
                 syncPoppedCollections({ itemsChanged: false });

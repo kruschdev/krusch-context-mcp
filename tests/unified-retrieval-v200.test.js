@@ -1654,6 +1654,144 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
             try { fs.rmSync(r4DbPath, { force: true }); } catch {}
         }
     });
+
+    await t.test('12. R05 Lens 3 regressions: lineage speaker boundary isolation, chronological lineage preservation, clue retry & single-item clamp stripping', async () => {
+        const { DatabaseSync } = await import('node:sqlite');
+        const prevSqlitePath = process.env.SQLITE_PATH;
+        const prevHydraUrl = process.env.HYDRADB_BASE_URL;
+        const prevHydraKey = process.env.HYDRADB_API_KEY;
+        const prevMockEmb = process.env.MOCK_EMBEDDINGS;
+        const prevOllamaUrl = process.env.OLLAMA_URL;
+        const prevEmbedUrl = process.env.EMBEDDING_URL;
+        const prevOpenRouter = process.env.OPENROUTER_API_KEY;
+
+        const r5DbPath = path.join(os.tmpdir(), `krusch_r5_l3_${Date.now()}_${process.pid}.db`);
+        try {
+            process.env.MOCK_EMBEDDINGS = '1';
+            delete process.env.HYDRADB_BASE_URL;
+            delete process.env.HYDRADB_API_KEY;
+            delete process.env.OLLAMA_URL;
+            delete process.env.EMBEDDING_URL;
+            delete process.env.OPENROUTER_API_KEY;
+
+            const r5Db = new DatabaseSync(r5DbPath);
+            r5Db.exec(`
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    status TEXT,
+                    sync_uuid TEXT,
+                    supersedes_id INTEGER,
+                    superseded_by INTEGER,
+                    invalidated_reason TEXT,
+                    provenance TEXT,
+                    embedding TEXT,
+                    embedding_blob BLOB,
+                    created_at TEXT,
+                    updated_at TEXT
+                );
+                CREATE VIRTUAL TABLE ide_agent_memory_fts USING fts5(content, tags, content='ide_agent_memory', content_rowid='id');
+                CREATE TRIGGER ide_mem_ai AFTER INSERT ON ide_agent_memory BEGIN
+                    INSERT INTO ide_agent_memory_fts(rowid, content, tags) VALUES (new.id, new.content, COALESCE(new.tags, ''));
+                END;
+                CREATE TABLE ide_agent_nuggets (
+                    key TEXT,
+                    project TEXT,
+                    value TEXT,
+                    kind TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    PRIMARY KEY (key, project)
+                );
+            `);
+
+            // Astra #1: Superseded USER: Orion + active ASSISTANT: quartz deployment must NOT merge speaker boundaries
+            r5Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, created_at, updated_at) VALUES (1, 'projR5Speaker', 'decision', 'USER: Orion', '[]', 'SUPERSEDED', NULL, 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+            r5Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, created_at, updated_at) VALUES (2, 'projR5Speaker', 'decision', 'ASSISTANT: quartz deployment', '[]', 'ACTIVE', 1, NULL, '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')`).run();
+
+            // Astra #2: Short 2-revision lineage (100 -> 101) preserves chronological_order & sequence section
+            r5Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, created_at, updated_at) VALUES (100, 'projR5Chron', 'decision', 'Orion quartz deployment', '[]', 'SUPERSEDED', NULL, 101, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+            r5Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, created_at, updated_at) VALUES (101, 'projR5Chron', 'decision', 'Orion quartz deployment revised', '[]', 'ACTIVE', 100, NULL, '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')`).run();
+
+            // Astra #3 & Carbon #1: Clue retry rescues item with clipped (>240 char) or unrendered predecessor lineage
+            const filler280 = 'Background narrative filler sentence. '.repeat(9);
+            const embVec = [1, 0, 0, 0];
+            r5Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, embedding_blob, created_at, updated_at) VALUES (201, 'projR5Clue', 'decision', 'Orion baseline anchor note', '[]', 'ACTIVE', NULL, NULL, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run(encodeEmbeddingBlob(embVec));
+            r5Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, embedding_blob, created_at, updated_at) VALUES (202, 'projR5Clue', 'decision', ?, '[]', 'ACTIVE', NULL, NULL, ?, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')`).run('Padding note to fill Round-1 budget completely. '.repeat(12), encodeEmbeddingBlob([0.9, 0.4, 0, 0]));
+            r5Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, created_at, updated_at) VALUES (203, 'projR5Clue', 'decision', ?, '[]', 'SUPERSEDED', NULL, 204, '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z')`).run(`${filler280} quartz deployment`);
+            r5Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, created_at, updated_at) VALUES (204, 'projR5Clue', 'decision', 'Orion quartz active', '[]', 'ACTIVE', 203, NULL, '2026-02-03T00:00:00Z', '2026-02-03T00:00:00Z')`).run();
+
+            r5Db.close();
+            process.env.SQLITE_PATH = r5DbPath;
+
+            // 1. Speaker boundary isolation
+            const speakerRes = await unifiedRetrieve({
+                query: 'Orion quartz deployment',
+                project: 'projR5Speaker',
+                include_lineage: true,
+                limit_tokens: 2000
+            });
+            assert.notEqual(speakerRes.attribute_grounding.status, 'GROUNDED', `Assistant-only lineage attributes must not be credited across speaker boundaries: ${JSON.stringify(speakerRes.attribute_grounding)}`);
+            assert.equal(speakerRes.attribute_grounding.max_joint_user_coverage, 0.3333);
+
+            // 2. Short 2-revision chronological order & sequence section
+            const chronRes = await unifiedRetrieve({
+                query: 'Orion quartz deployment',
+                project: 'projR5Chron',
+                include_lineage: true,
+                limit_tokens: 4000
+            });
+            assert.deepEqual(chronRes.chronological_order, [100, 101], `Both revisions must survive in chronological_order: ${JSON.stringify(chronRes.chronological_order)}`);
+            assert.ok(chronRes.content[0].text.includes('Chronological'), `Expected chronological sequence section in output`);
+
+            // 3. Clue retry clipped lineage (include_lineage: true & false)
+            for (const incLin of [true, false]) {
+                const clueRes = await unifiedRetrieve({
+                    query: 'Orion quartz deployment',
+                    project: 'projR5Clue',
+                    include_lineage: incLin,
+                    enable_conditional_clue_retry: true,
+                    limit_tokens: 220,
+                    _embedding: embVec
+                });
+                const text = clueRes.content[0].text;
+                if (!text.toLowerCase().includes('deployment')) {
+                    assert.notEqual(clueRes.attribute_grounding.status, 'GROUNDED', `Clue retry (include_lineage=${incLin}) must not credit clipped/unrendered deployment: ${JSON.stringify(clueRes.attribute_grounding)}`);
+                    assert.ok(clueRes.attribute_grounding.max_joint_user_coverage < 1);
+                }
+            }
+
+            // 4. Static unit verification of buildClippedLineagePayload, formatCluePackedEntry, and :4978 clamp options
+            const srcFile = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'src', 'unified-retrieval.js'), 'utf8');
+            assert.ok(
+                srcFile.includes('stripLineage: true,\n                    renderedLineageText: \'\',\n                    renderedLineageSteps: null'),
+                'Post-assembly single-item ceiling clamp must explicitly clear lineage and _renderedLineageSteps'
+            );
+            assert.ok(
+                srcFile.includes('stripLineage: !finalFormatted.allowItemLineage,\n            renderedLineageText: finalFormatted.renderedLineageText,\n            renderedLineageSteps: finalFormatted.renderedLineageSteps'),
+                'executeBathysConditionalClueRetry must pass rendered lineage retention options to buildRetainedEvidenceItem'
+            );
+        } finally {
+            if (prevSqlitePath === undefined) delete process.env.SQLITE_PATH;
+            else process.env.SQLITE_PATH = prevSqlitePath;
+            if (prevHydraUrl === undefined) delete process.env.HYDRADB_BASE_URL;
+            else process.env.HYDRADB_BASE_URL = prevHydraUrl;
+            if (prevHydraKey === undefined) delete process.env.HYDRADB_API_KEY;
+            else process.env.HYDRADB_API_KEY = prevHydraKey;
+            if (prevMockEmb === undefined) delete process.env.MOCK_EMBEDDINGS;
+            else process.env.MOCK_EMBEDDINGS = prevMockEmb;
+            if (prevOllamaUrl === undefined) delete process.env.OLLAMA_URL;
+            else process.env.OLLAMA_URL = prevOllamaUrl;
+            if (prevEmbedUrl === undefined) delete process.env.EMBEDDING_URL;
+            else process.env.EMBEDDING_URL = prevEmbedUrl;
+            if (prevOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+            else process.env.OPENROUTER_API_KEY = prevOpenRouter;
+            try { fs.rmSync(r5DbPath, { force: true }); } catch {}
+        }
+    });
 });
 
 

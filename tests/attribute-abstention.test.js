@@ -1091,6 +1091,39 @@ test('Pillar 3: Compositional Attribute-Level Epistemic Grounding Suite (evaluat
             'Standalone year 2024 must still be suppressed'
         );
     });
+
+    await t.test('20. R05 Lens 3 regressions: qualifier lookback stops on user/log/ip nouns & compound year connectors', () => {
+        // Astra #4: Substantive nouns classified as ordinal or short tokens must stop qualifier lookback
+        for (const phrase of [
+            'Aurora gateway port user count 5',
+            'Aurora gateway port log count 5',
+            'Aurora gateway port IP count 5'
+        ]) {
+            assert.equal(
+                detectActiveConflicts([
+                    { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                    { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: phrase }
+                ], ['aurora', 'gateway']).length,
+                0,
+                `port 8080 vs "${phrase}" must remain independent`
+            );
+        }
+
+        // Astra #5: Compound year preservation must match metric connector/separator syntax
+        for (const phrase of [
+            'Aurora gateway port number: 2024',
+            'Aurora gateway port number=2024',
+            'Aurora gateway port number equals 2024',
+            'Aurora gateway port number was 2024'
+        ]) {
+            const conflicts = detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: phrase }
+            ], ['aurora', 'gateway']);
+            assert.equal(conflicts.length, 1, `port 8080 vs "${phrase}" must detect value_contradiction`);
+            assert.equal(conflicts[0].conflict_type, 'value_contradiction');
+        }
+    });
 });
 
 
