@@ -11,12 +11,12 @@ import { sliceUtf16Safe } from './text-utils.js';
 const stripTypeScriptTypesFn = typeof nodeModule.stripTypeScriptTypes === 'function'
     ? nodeModule.stripTypeScriptTypes
     : null;
-const MAX_TS_TYPE_PROBE_CHARS = 16_384;
+const MAX_INSPECT_CHARS = 262_144;
+const MAX_TS_TYPE_PROBE_CHARS = MAX_INSPECT_CHARS;
+const MAX_CACHED_PROBE_CHARS = 2048;
 const MAX_SYNTAX_CACHE_ENTRIES = 512;
 const tsTypeSyntaxCache = new Map();
 const jsExprSyntaxCache = new Map();
-
-const MAX_INSPECT_CHARS = 262_144;
 
 /**
  * Exempts root toolkit implementation directories (`lib/`, `lib-py/`), stack engines,
@@ -966,6 +966,7 @@ const TS_DEFINITE_TYPE_PREFIX_RE = /^(?:keyof|readonly|infer|unique|abstract|imp
 const TS_UTILITY_GENERIC_RE = /^(?:Record|Partial|Required|Readonly|Pick|Omit|Exclude|Extract|ReturnType|Parameters|Awaited|NonNullable|Promise|Array|Map|Set)\s*</;
 const TS_INDEXED_TYPE_RE = /^[A-Z][\w$]*\s*\[\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[A-Z](?:[0-9]+|[a-z][\w$]*)?|number|string|symbol|keyof\s+[A-Za-z_$][\w$.]*)\s*\]$/;
 const TS_PRIMITIVE_ARROW_RE = /^\(\s*\)\s*=>\s*(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)$/;
+const TS_ARRAY_TYPE_RE = /^(?:[A-Za-z_$][\w$.]*(?:<[^<>]*>)?|\([^()]+\))(?:\s*\[\s*\])+$/;
 const TS_UNION_INTERSECT_TYPE_RE = /(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])\s*[|&](?![|&])|(?<![|&])[|&]\s*(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])|(?<![.$\w])[A-Z](?:[0-9]+|[a-z][\w$]*)?\s*[|&](?![|&])\s*[A-Z](?:[0-9]+|[a-z][\w$]*)?(?![\w$.])/;
 const QUOTED_LITERAL_RE = /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/;
 const PAREN_QUOTED_LITERAL_RE = /^\(\s*(?:"[^"]*"|'[^']*'|`[^`]*`)\s*\)$/;
@@ -978,7 +979,8 @@ function isValidTsTypeSyntax(src) {
     if (!stripTypeScriptTypesFn) return true;
     const s = normalizeLineEndings(src).trim();
     if (!s || s.length > MAX_TS_TYPE_PROBE_CHARS) return false;
-    if (tsTypeSyntaxCache.has(s)) return tsTypeSyntaxCache.get(s);
+    const cacheable = s.length <= MAX_CACHED_PROBE_CHARS;
+    if (cacheable && tsTypeSyntaxCache.has(s)) return tsTypeSyntaxCache.get(s);
     let ok = false;
     try {
         const parenOut = stripTypeScriptTypesFn(`type __K = (\n${s}\n);`);
@@ -989,8 +991,10 @@ function isValidTsTypeSyntax(src) {
     } catch {
         ok = false;
     }
-    if (tsTypeSyntaxCache.size >= MAX_SYNTAX_CACHE_ENTRIES) tsTypeSyntaxCache.clear();
-    tsTypeSyntaxCache.set(s, ok);
+    if (cacheable) {
+        if (tsTypeSyntaxCache.size >= MAX_SYNTAX_CACHE_ENTRIES) tsTypeSyntaxCache.clear();
+        tsTypeSyntaxCache.set(s, ok);
+    }
     return ok;
 }
 
@@ -998,7 +1002,8 @@ function isPureJsExpressionSyntax(src) {
     if (!stripTypeScriptTypesFn) return false;
     const s = normalizeLineEndings(src).trim();
     if (!s || s.length > MAX_TS_TYPE_PROBE_CHARS) return false;
-    if (jsExprSyntaxCache.has(s)) return jsExprSyntaxCache.get(s);
+    const cacheable = s.length <= MAX_CACHED_PROBE_CHARS;
+    if (cacheable && jsExprSyntaxCache.has(s)) return jsExprSyntaxCache.get(s);
     const checkPair = (e1, e2) => {
         try {
             // Compile-only syntax check (vm.Script never executes code)
@@ -1015,8 +1020,10 @@ function isPureJsExpressionSyntax(src) {
             `({ __m() { return (\n${s}\n); } });`,
             `({ __m() { return [\n${s}\n]; } });`
         );
-    if (jsExprSyntaxCache.size >= MAX_SYNTAX_CACHE_ENTRIES) jsExprSyntaxCache.clear();
-    jsExprSyntaxCache.set(s, ok);
+    if (cacheable) {
+        if (jsExprSyntaxCache.size >= MAX_SYNTAX_CACHE_ENTRIES) jsExprSyntaxCache.clear();
+        jsExprSyntaxCache.set(s, ok);
+    }
     return ok;
 }
 
@@ -1024,6 +1031,27 @@ function areAllValidTsTypeArgs(topArgs) {
     if (!stripTypeScriptTypesFn) return true;
     if (!Array.isArray(topArgs) || topArgs.length === 0) return false;
     return topArgs.every((arg) => isValidTsTypeSyntax(arg.clean));
+}
+
+function isPureJsComparisonList(topArgs) {
+    if (!stripTypeScriptTypesFn) return true;
+    if (!Array.isArray(topArgs) || topArgs.length === 0) return false;
+    if (!topArgs.every((arg) => isPureJsExpressionSyntax(arg.clean))) return false;
+    const joined = topArgs.map((arg) => normalizeLineEndings(arg.clean).trim()).join('\n,\n');
+    if (!joined || joined.length > MAX_TS_TYPE_PROBE_CHARS) return false;
+    // V8 compile-only check (never executes code; never runs TS stripper on joined `<...>`)
+    const checkVm = (code) => {
+        try {
+            new vm.Script(code);
+            return true;
+        } catch {
+            return false;
+        }
+    };
+    return (
+        checkVm(`[\n__a < ${joined}\n> (0)\n];`) ||
+        checkVm(`({ __m() { return [\n__a < ${joined}\n> (0)\n]; } });`)
+    );
 }
 
 function isDefinitelyTsTypeArg(arg) {
@@ -1047,6 +1075,7 @@ function isDefinitelyTsTypeArg(arg) {
         TS_DEFINITE_TYPE_PREFIX_RE.test(m) ||
         TS_UTILITY_GENERIC_RE.test(m) ||
         TS_INDEXED_TYPE_RE.test(m) ||
+        (!stripTypeScriptTypesFn && TS_ARRAY_TYPE_RE.test(m)) ||
         TS_PRIMITIVE_ARROW_RE.test(c) ||
         TS_UNION_INTERSECT_TYPE_RE.test(m)
     );
@@ -1090,7 +1119,7 @@ function isPrecededByQuotedFlatArrayKey(masked, openIdx) {
     return ch === '"' || ch === "'" || ch === '`';
 }
 
-function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, openIdx, nextIdx) {
+function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, openIdx, nextIdx, hasDefiniteTsEvidence = false) {
     if (contextKind === 'nestedPair' || contextKind === 'object' || contextKind === 'setter') {
         return false;
     }
@@ -1135,7 +1164,7 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
             }
         }
 
-        if (topArgs.some(isDefinitelyTsTypeArg)) {
+        if (hasDefiniteTsEvidence || topArgs.some(isDefinitelyTsTypeArg)) {
             return false;
         }
 
@@ -1363,7 +1392,17 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                     });
                     if (i === openIdx + 1) return -1; // Reject empty `<>`
                     if (pDepth !== 0 || bDepth !== 0 || cDepth !== 0) return -1;
+                    let hasTrailingComma = false;
+                    const lastArg = topArgs[topArgs.length - 1];
+                    if (topArgs.length >= 2 && lastArg && !lastArg.clean && !lastArg.masked) {
+                        topArgs.pop();
+                        hasTrailingComma = true;
+                    }
                     if (!areAllValidTsTypeArgs(topArgs)) return -1;
+                    const hasDefiniteTsEvidence =
+                        hasTrailingComma ||
+                        (stripTypeScriptTypesFn !== null && !isPureJsComparisonList(topArgs)) ||
+                        topArgs.some(isDefinitelyTsTypeArg);
                     let nextIdx = i + 1;
                     while (nextIdx < masked.length && /\s/.test(masked[nextIdx])) nextIdx += 1;
                     if (isOptionalGenericCall) {
@@ -1373,11 +1412,11 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                         if (nextIdx >= masked.length || masked[nextIdx] !== '(') return -1;
                         const closeP = findMatchingDelim(masked, nextIdx, '(', ')');
                         const isZeroArgCall = closeP > nextIdx && masked[closeP] === ')' && !masked.slice(nextIdx + 1, closeP).trim();
-                        if (contextKind !== 'nestedPair' && !isZeroArgCall && !topArgs.some(isDefinitelyTsTypeArg)) {
+                        if (contextKind !== 'nestedPair' && !isZeroArgCall && !hasDefiniteTsEvidence) {
                             return -1;
                         }
                     }
-                    if (!isInTsTypeContext && hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, openIdx, nextIdx)) {
+                    if (!isInTsTypeContext && hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, openIdx, nextIdx, hasDefiniteTsEvidence)) {
                         return -1;
                     }
                     if (nextIdx >= masked.length) return i;

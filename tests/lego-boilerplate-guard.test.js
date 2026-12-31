@@ -1715,6 +1715,54 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.cjs')[0]?.id, 'INV-LEGO-SSE', `.cjs R18 control failed: ${snippet}`);
         }
     });
+
+    await t.test('26. R19-L1 regressions: trailing type-argument commas, position-aware arrow generic types, and oversized type probes', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        const mustFlag = [
+            // Astra P1-1: valid trailing comma preserves header alignment
+            'res.writeHead(200, ["X", read<string,>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", readers["policy"]<Config, Policy,>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            // Invalid comma forms must NOT be treated as valid TS generics
+            'res.writeHead(200, ["X", a<, "Cache-Control", "no-cache", "Content-Type", "text/event-stream", b>(0)]);',
+            'res.writeHead(200, ["X", a<b, , "Cache-Control", "no-cache", "Content-Type", "text/event-stream", c>(0)]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", "no-cache", "Content-Type", "text/event-stream", c,,>(0)]);',
+            // Astra P1-2: nonprimitive arrow function types preserve header alignment
+            'res.writeHead(200, ["X", readers["policy"]<() => Policy, Config>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", readers["policy"]<Config, () => {}>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            // Runtime JS arrow controls STILL must flag
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (() => {})>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (() => ({ a: 1 }))>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", () => Policy>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Astra P2-1: oversized (> 16,384 chars) valid string literal tuple type preserves SSE detection
+            `res.writeHead(200, ["X", read?.<Config, ["${'a'.repeat(17000)}"]>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);`
+        ];
+        for (const snippet of mustFlag) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R19 FN failed: ${snippet.slice(0, 120)}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R19 FN failed: ${snippet.slice(0, 120)}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R19 FN failed: ${snippet.slice(0, 120)}`);
+        }
+
+        const mustPass = [
+            // Astra P1-1 inverse controls
+            'res.writeHead(200, ["Content-Type", "text/event-stream", "X", read<Config, "Cache-Control", string,>(cfg)]);',
+            'res.writeHead(200, ["Content-Type", "text/event-stream", "X", read<Config, "Cache-Control", Policy,>(cfg)]);',
+            // Astra P1-2 inverse controls
+            'res.writeHead(200, ["Content-Type", "text/event-stream", "X", read<() => Policy, "Cache-Control", Config>(cfg) ? "yes" : "no"]);',
+            'res.writeHead(200, ["Content-Type", "text/event-stream", "X", read<Config, "Cache-Control", () => {}>(cfg) ? "yes" : "no"]);'
+        ];
+        for (const snippet of mustPass) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R19 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R19 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R19 FP failed: ${snippet}`);
+        }
+    });
 });
 
 
