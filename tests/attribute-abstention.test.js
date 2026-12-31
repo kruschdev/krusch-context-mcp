@@ -1189,6 +1189,49 @@ test('Pillar 3: Compositional Attribute-Level Epistemic Grounding Suite (evaluat
             assert.equal(conflicts.length, 0, `Substantive intervening noun in "${phrase}" must stop label walkback`);
         }
     });
+
+    await t.test('23. R08 Lens 3 regressions: single-space temporal calendar stripping, as-connector metrics, and 4-word year connectors', () => {
+        // Astra #1 / Carbon #1: single-space `in YYYY` / `for YYYY` / `for the YYYY` / `in the YYYY` + Astra #2 `as` + Astra #3 4-word connectors
+        const positivePairs = [
+            ['Orion connection limit in 2024 was 2000.', 'Orion connection limit in 2024 was 2050.', ['orion', 'connection', 'limit']],
+            ['Orion connection limit for 2024: 2000.', 'Orion connection limit for 2024: 2050.', ['orion', 'connection', 'limit']],
+            ['Orion connection limit for the year 2024: 2000.', 'Orion connection limit for the year 2024: 2050.', ['orion', 'connection', 'limit']],
+            ['Orion connection limit for the 2024: 2000.', 'Orion connection limit for the 2024: 2050.', ['orion', 'connection', 'limit']],
+            ['Orion connection limit for fy 2024: 2000.', 'Orion connection limit for fy 2024: 2050.', ['orion', 'connection', 'limit']],
+            ['Orion connection limit in the year 2024: 2000.', 'Orion connection limit in the year 2024: 2050.', ['orion', 'connection', 'limit']],
+            ['Configure the Orion gateway port as 2000.', 'Configure the Orion gateway port as 2050.', ['orion', 'gateway', 'port']],
+            ['Orion gateway port is now equal to: 2000.', 'Orion gateway port is now equal to: 2050.', ['orion', 'gateway', 'port']],
+            ['Orion gateway port is now equal to 2000.', 'Orion gateway port is now equal to 2050.', ['orion', 'gateway', 'port']],
+            ['Orion gateway port = is now equal to 2000.', 'Orion gateway port = is now equal to 2050.', ['orion', 'gateway', 'port']],
+            ['Orion gateway port is now equal to for 2024: 8080.', 'Orion gateway port is now equal to for 2024: 9090.', ['orion', 'gateway', 'port']]
+        ];
+        for (const [a, b, terms] of positivePairs) {
+            const rows = [
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: a },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: b }
+            ];
+            const conflicts = detectActiveConflicts(rows, terms);
+            assert.equal(conflicts.length, 1, `Expected 1 value_contradiction for "${a}" vs "${b}"`);
+            assert.equal(conflicts[0].conflict_type, 'value_contradiction');
+            const updates = detectTemporalUpdates(rows, terms);
+            assert.equal(updates.length, 1, `Expected 1 temporal update for "${a}" vs "${b}"`);
+        }
+
+        // Negative controls: ordinary calendar years remain suppressed
+        const negativePairs = [
+            ['Orion annual budget: as of 2024, $5000.', 'Orion annual budget: as of 2025, $5000.'],
+            ['Orion annual budget: for 2024, $5000.', 'Orion annual budget: for 2025, $5000.'],
+            ['Orion annual budget: in 2024, $5000.', 'Orion annual budget: in 2025, $5000.']
+        ];
+        for (const [a, b] of negativePairs) {
+            const rows = [
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: a },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: b }
+            ];
+            assert.equal(detectActiveConflicts(rows, ['orion', 'budget']).length, 0, `Calendar pair must not conflict: "${a}" vs "${b}"`);
+            assert.equal(detectTemporalUpdates(rows, ['orion', 'budget']).length, 0, `Calendar pair must not emit temporal update: "${a}" vs "${b}"`);
+        }
+    });
 });
 
 
