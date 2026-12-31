@@ -3296,6 +3296,105 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.tsx'), [], `.tsx R33 jsx-attr FP: ${snippet}`);
         }
     });
+
+    await t.test('41. R34-L1 regressions: raw JSX child delimiter masking (complete calls, sinks, fragments, nested exprs, truncated hunks) and truncated multi-boolean JSX attribute hunks', () => {
+        const makeDiff = (snippet, file = 'src/a.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        // 1. Astra R34 P1-1: complete calls and sinks with raw JSX child delimiters
+        const rawDelimExprs = [
+            '<span>)</span>',
+            '<span>]</span>',
+            '<span>}</span>',
+            '<span>(</span>',
+            '<span>[</span>',
+            '<>)</>',
+            '<span onClick={() => 1}>)</span>',
+            '<Box<string>>)</Box>',
+            '<Box icon={<span>)</span>}>ok</Box>',
+            '<span>{a[0]}]</span>',
+            '<span>{choose(<b>)</b>, 1)})</span>'
+        ];
+        for (const expr of rawDelimExprs) {
+            const snippet = `headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = choose(${expr}, "text/event-stream");`;
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', `.tsx R34 raw-delim FN: ${expr}`);
+            if (!expr.includes('<string>')) {
+                assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.jsx')[0]?.id, 'INV-LEGO-SSE', `.jsx R34 raw-delim FN: ${expr}`);
+            }
+            assert.equal(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx'))[0]?.id, 'INV-LEGO-SSE', `diff R34 raw-delim FN: ${expr}`);
+        }
+        assert.equal(
+            detectHandRolledBoilerplate('res.setHeader("Cache-Control", "no-cache");\nres.setHeader("Content-Type", choose(<span>)</span>, "text/event-stream"));', 'src/a.tsx')[0]?.id,
+            'INV-LEGO-SSE'
+        );
+        assert.equal(
+            detectHandRolledBoilerplate('res.writeHead(200, { "Content-Type": choose(<span>)</span>, "text/event-stream"), "Cache-Control": "no-cache" });', 'src/a.tsx')[0]?.id,
+            'INV-LEGO-SSE'
+        );
+
+        // 2. Astra R34 P1-1: truncated unified diff hunks without closing paren
+        for (const child of ['<span>]</span>', '<span>)</span>', '<span>}</span>', '<>)</>']) {
+            const truncDiff = (file) => [
+                `--- a/${file}`,
+                `+++ b/${file}`,
+                '@@ -10,3 +10,4 @@',
+                '+headers["Cache-Control"]="no-cache";',
+                ' headers["Content-Type"] = choose(',
+                `   ${child},`,
+                '   "text/event-stream",'
+            ].join('\n');
+            assert.equal(detectHandRolledBoilerplate(truncDiff('src/a.jsx'))[0]?.id, 'INV-LEGO-SSE', `.jsx R34 trunc-hunk FN: ${child}`);
+            assert.equal(detectHandRolledBoilerplate(truncDiff('src/a.tsx'))[0]?.id, 'INV-LEGO-SSE', `.tsx R34 trunc-hunk FN: ${child}`);
+        }
+
+        // 3. Raw JSX text controls and O(N) perf
+        assert.deepEqual(
+            detectHandRolledBoilerplate('headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = (<span>[</span>);\nconst s = "text/event-stream";', 'src/a.tsx'),
+            []
+        );
+        assert.equal(
+            detectHandRolledBoilerplate('headers["Cache-Control"]="no-cache";\nconst f = <T extends object>(x: T) => x;\nheaders["Content-Type"] = choose(a > b ? [1] : [2], "text/event-stream");', 'src/a.tsx')[0]?.id,
+            'INV-LEGO-SSE'
+        );
+        const perfCases = [
+            ['nested mismatch 4000', `headers["Cache-Control"]="no-cache";\n${'<div>'.repeat(4000)}${'</span>'.repeat(4000)}${'</div>'.repeat(4000)}\nconst s="text/event-stream";`],
+            ['repeated (<span>)</span>) 4000', `headers["Cache-Control"]="no-cache";\n${'headers["X"] = (<span>)</span>);\n'.repeat(4000)}const s="text/event-stream";`]
+        ];
+        for (const [label, snippet] of perfCases) {
+            const t0 = Date.now();
+            detectHandRolledBoilerplate(snippet, 'src/a.tsx');
+            assert.ok(Date.now() - t0 < 300, `R34 perf ${label} exceeded 300ms (${Date.now() - t0}ms)`);
+        }
+
+        // 4. Astra R34 P1-2: truncated multi-boolean JSX attribute hunks + strict comparison controls
+        const truncAttrDiff = (opener, file = 'src/a.tsx') => [
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -10,3 +10,4 @@',
+            '+headers["Cache-Control"]="no-cache";',
+            ' headers["Content-Type"]="text/plain"',
+            ` ${opener}`,
+            '   {"text/event-stream"}'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(truncAttrDiff('<Box disabled autoFocus>', 'src/a.jsx')), []);
+        assert.deepEqual(detectHandRolledBoilerplate(truncAttrDiff('<Box disabled autoFocus>', 'src/a.tsx')), []);
+        assert.deepEqual(detectHandRolledBoilerplate(truncAttrDiff('<Box<string> disabled autoFocus>', 'src/a.tsx')), []);
+        assert.deepEqual(detectHandRolledBoilerplate(truncAttrDiff('<Box disabled autoFocus readOnly>', 'src/a.tsx')), []);
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = a\n<b<c> d > f ? "text/event-stream" : "text/plain";',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = a\n<b<c> d-e > f ? "text/event-stream" : "text/plain";',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = a\n<b<c> d-e satisfies Box<string> ? "text/event-stream" : "text/plain";',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = size\n<limit satisfies boolean ? "text/event-stream" : "text/plain";',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = size\n<limit as boolean ? "text/event-stream" : "text/plain";'
+        ]) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', `.tsx R34 attr-cmp control FN: ${snippet}`);
+        }
+    });
 });
 
 
