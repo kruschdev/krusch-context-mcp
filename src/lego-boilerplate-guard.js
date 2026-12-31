@@ -29,8 +29,17 @@ const UNIFIED_DIFF_RE = /^(?:@@\s+-\d+|diff --git\s|\+\+\+\s+(?:[ab]\/|"?[ab]\/|
 
 const JS_REGEX_PREFIX_KEYWORDS = new Set([
     'return', 'throw', 'case', 'typeof', 'void', 'delete',
-    'in', 'of', 'instanceof', 'yield', 'await', 'else', 'do'
+    'in', 'instanceof', 'yield', 'await', 'else', 'do'
 ]);
+
+function isRegexPrefixWord(word, inForParen, wordPrevWasIdent, wordPrevSig) {
+    if (JS_REGEX_PREFIX_KEYWORDS.has(word)) return true;
+    return (
+        word === 'of' &&
+        inForParen &&
+        (wordPrevWasIdent || wordPrevSig === ']' || wordPrevSig === '}' || wordPrevSig === ')')
+    );
+}
 
 const UNICODE_IDENT_CONT_RE = /[\p{ID_Continue}$]/u;
 const UNICODE_IDENT_START_RE = /[\p{ID_Start}$_]/u;
@@ -107,6 +116,103 @@ function isEscapedAt(str, idx) {
 
 function createJsRegexScanCache() {
     return { charClassStart: -1, charClassEnd: -1, charClassResult: -1 };
+}
+
+function endsWithJsxCloseTag(str, startIdx, endIdx) {
+    if (endIdx < startIdx + 2 || str[endIdx] !== '>') return false;
+    let k = endIdx - 1;
+    while (k >= startIdx && /\s/.test(str[k])) k -= 1;
+    const nameEnd = k;
+    while (k >= startIdx && (str[k] === '.' || str[k] === '-' || isIdentContinueAt(str, k))) k -= 1;
+    if (k < startIdx + 1 || str[k] !== '/' || str[k - 1] !== '<') return false;
+    if (nameEnd === k) return true; // `</>`
+    return isIdentStartAt(str, k + 1);
+}
+
+function createCloseTagRegexSuffixCache() {
+    return {
+        regexEnd: -1,
+        closeSlash: -1,
+        afterCh: '',
+        regexContinuesExpr: false,
+        isCloseSlashJsxCloseTag: false,
+        selfClosePrevLt: -1,
+        selfClosePreLt: -1,
+        selfCloseValidTag: false
+    };
+}
+
+function isClosingTagActuallyJsRegex(src, openLtIdx, cEnd, allowTsGenerics, scanCache, suffixCache) {
+    const regexEnd = tryScanJsRegex(src, openLtIdx + 1, scanCache);
+    if (regexEnd <= cEnd) return false;
+    if (suffixCache.regexEnd !== regexEnd) {
+        let closeSlash = regexEnd - 1;
+        while (closeSlash >= 0 && src[closeSlash] !== '/') closeSlash -= 1;
+        let afterRegex = regexEnd;
+        while (afterRegex < src.length && /[^\S\r\n\u2028\u2029]/.test(src[afterRegex])) {
+            afterRegex += 1;
+        }
+        const afterCh = afterRegex < src.length ? src[afterRegex] : '';
+        let slashContinuesExpr = false;
+        if (afterCh === '/' && src[afterRegex + 1] !== '/' && src[afterRegex + 1] !== '*') {
+            let divOp = afterRegex + 1;
+            while (divOp < src.length && /\s/.test(src[divOp])) divOp += 1;
+            const divOpCh = divOp < src.length ? src[divOp] : '';
+            slashContinuesExpr =
+                divOpCh !== '' &&
+                !',;)]}:'.includes(divOpCh) &&
+                (divOpCh !== '.' || /[0-9]/.test(src[divOp + 1] || ''));
+        }
+        const kwContinuesExpr =
+            (afterCh === 'i' && /^(?:in|instanceof)(?![\p{ID_Continue}$])/u.test(src.slice(afterRegex, afterRegex + 12))) ||
+            (allowTsGenerics && afterCh === 'a' && /^as(?![\p{ID_Continue}$])/u.test(src.slice(afterRegex, afterRegex + 4))) ||
+            (allowTsGenerics && afterCh === 's' && /^satisfies(?![\p{ID_Continue}$])/u.test(src.slice(afterRegex, afterRegex + 11)));
+        const regexContinuesExpr =
+            afterCh === '' ||
+            isLineTerminatorCh(afterCh) ||
+            '.,;)]}[?:&|+-*%=!<>^'.includes(afterCh) ||
+            slashContinuesExpr ||
+            kwContinuesExpr;
+        let isCloseSlashJsxCloseTag = false;
+        if (closeSlash > 0 && src[closeSlash - 1] === '<' && !isEscapedAt(src, closeSlash - 1) && isIdentStartAt(src, closeSlash + 1)) {
+            const tEnd = scanJsxNameEnd(src, closeSlash + 1, src.length, true);
+            let gtPos = tEnd;
+            while (gtPos < src.length && /\s/.test(src[gtPos])) gtPos += 1;
+            isCloseSlashJsxCloseTag = gtPos < src.length && src[gtPos] === '>';
+        }
+        let selfClosePrevLt = -1;
+        let selfClosePreLt = -1;
+        let selfCloseValidTag = false;
+        if (src[closeSlash + 1] === '>') {
+            selfClosePrevLt = src.lastIndexOf('<', closeSlash - 1);
+            selfCloseValidTag = selfClosePrevLt >= 0 && isIdentStartAt(src, selfClosePrevLt + 1);
+            let preLt = selfClosePrevLt - 1;
+            while (preLt >= 0 && /\s/.test(src[preLt])) preLt -= 1;
+            selfClosePreLt = preLt;
+        }
+        suffixCache.regexEnd = regexEnd;
+        suffixCache.closeSlash = closeSlash;
+        suffixCache.afterCh = afterCh;
+        suffixCache.regexContinuesExpr = regexContinuesExpr;
+        suffixCache.isCloseSlashJsxCloseTag = isCloseSlashJsxCloseTag;
+        suffixCache.selfClosePrevLt = selfClosePrevLt;
+        suffixCache.selfClosePreLt = selfClosePreLt;
+        suffixCache.selfCloseValidTag = selfCloseValidTag;
+    }
+    if (suffixCache.closeSlash <= cEnd || !suffixCache.regexContinuesExpr || suffixCache.isCloseSlashJsxCloseTag) {
+        return false;
+    }
+    let afterGt = cEnd + 1;
+    while (afterGt < suffixCache.closeSlash && /\s/.test(src[afterGt])) afterGt += 1;
+    const afterGtCh = afterGt < suffixCache.closeSlash ? src[afterGt] : '';
+    if (afterGtCh === ';' && suffixCache.afterCh === '/') return false;
+    if (suffixCache.selfCloseValidTag && suffixCache.selfClosePrevLt > cEnd) {
+        if (suffixCache.selfClosePreLt <= cEnd) return false;
+        if (')]}>?,:&|+-;='.includes(afterGtCh) && '([{:?,=&|+-*!~^;'.includes(src[suffixCache.selfClosePreLt])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function isDecimalLiteralDot(masked, floor, dotIdx) {
@@ -236,6 +342,10 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
     let lastWord = '';
     let prevNonWsWord = '';
     let wordBuf = '';
+    let wordPrevSig = '';
+    let wordPrevWasIdent = false;
+    let lastWordPrevSig = '';
+    let lastWordPrevWasIdent = false;
     const regexScanCache = createJsRegexScanCache();
 
     const templateBraceStack = [];
@@ -244,7 +354,11 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
         if (wordBuf) {
             prevNonWsWord = lastWord;
             lastWord = wordBuf;
+            lastWordPrevSig = wordPrevSig;
+            lastWordPrevWasIdent = wordPrevWasIdent;
             wordBuf = '';
+            wordPrevSig = '';
+            wordPrevWasIdent = false;
         }
     };
 
@@ -364,11 +478,12 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
 
         if (!isPython && ch === '/' && next !== '/' && next !== '*' && (i === 0 || text[i - 1] !== '<')) {
             flushWord();
+            const inForParen = parenStack.length > 0 && parenStack[parenStack.length - 1] === 'for';
             const canStartRegex =
                 lastSigChar === '' ||
                 '(,[=:{;!&|?+-*~^%>/'.includes(lastSigChar) ||
                 (lastSigChar === ')' && lastCloseParenWasControl) ||
-                (lastSigWasIdent && JS_REGEX_PREFIX_KEYWORDS.has(lastWord));
+                (lastSigWasIdent && isRegexPrefixWord(lastWord, inForParen, lastWordPrevWasIdent, lastWordPrevSig));
             if (canStartRegex) {
                 const regexEnd = tryScanJsRegex(text, i, regexScanCache);
                 if (regexEnd > i) {
@@ -473,6 +588,9 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
 
         if (!isPython && ch === '!' && next !== '=') {
             const prevWordNow = wordBuf || lastWord;
+            const prevWordWasIdentNow = wordBuf ? wordPrevWasIdent : lastWordPrevWasIdent;
+            const prevWordSigNow = wordBuf ? wordPrevSig : lastWordPrevSig;
+            const inForParen = parenStack.length > 0 && parenStack[parenStack.length - 1] === 'for';
             const isPostfixBang =
                 allowTsPostfixBang &&
                 !sawNewlineSinceSig &&
@@ -480,7 +598,7 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
                 (
                     (lastSigChar === ')' && !lastCloseParenWasControl) ||
                     ']\'"`'.includes(lastSigChar) ||
-                    (lastSigWasIdent && !JS_REGEX_PREFIX_KEYWORDS.has(prevWordNow))
+                    (lastSigWasIdent && !isRegexPrefixWord(prevWordNow, inForParen, prevWordWasIdentNow, prevWordSigNow))
                 );
             flushWord();
             out += '!';
@@ -524,7 +642,11 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
             const code = text.charCodeAt(i);
             const isPair = code >= 0xD800 && code <= 0xDBFF && i + 1 < len && text.charCodeAt(i + 1) >= 0xDC00 && text.charCodeAt(i + 1) <= 0xDFFF;
             const unit = isPair ? text.slice(i, i + 2) : ch;
-            wordBuf = !wordBuf && lastSigChar === '.' ? `.${unit}` : `${wordBuf}${unit}`;
+            if (!wordBuf) {
+                wordPrevSig = lastSigChar;
+                wordPrevWasIdent = lastSigWasIdent;
+            }
+            wordBuf = !wordBuf && (lastSigChar === '.' || lastSigChar === '#') ? `${lastSigChar}${unit}` : `${wordBuf}${unit}`;
             lastSigChar = ch;
             lastSigWasIdent = true;
             sawNewlineSinceSig = false;
@@ -537,10 +659,10 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
         if (!isPython && ch === '(') {
             const kw = wordBuf || lastWord;
             const beforeKw = wordBuf ? lastWord : prevNonWsWord;
-            parenStack.push(
-                kw === 'if' || kw === 'while' || kw === 'for' || kw === 'with' ||
-                (kw === 'await' && beforeKw === 'for')
-            );
+            const pTag = (kw === 'for' || (kw === 'await' && beforeKw === 'for'))
+                ? 'for'
+                : (kw === 'if' || kw === 'while' || kw === 'with') ? 'ctrl' : '';
+            parenStack.push(pTag);
             flushWord();
             lastSigChar = '(';
             lastSigWasIdent = false;
@@ -548,6 +670,8 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
             lastCloseParenWasControl = false;
             lastWord = '';
             prevNonWsWord = '';
+            lastWordPrevSig = '';
+            lastWordPrevWasIdent = false;
             out += '(';
             i += 1;
             continue;
@@ -557,9 +681,11 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
             lastSigChar = ')';
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
-            lastCloseParenWasControl = parenStack.length > 0 ? parenStack.pop() : false;
+            lastCloseParenWasControl = parenStack.length > 0 ? Boolean(parenStack.pop()) : false;
             lastWord = '';
             prevNonWsWord = '';
+            lastWordPrevSig = '';
+            lastWordPrevWasIdent = false;
             out += ')';
             i += 1;
             continue;
@@ -598,6 +724,10 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
     let lastWord = '';
     let prevNonWsWord = '';
     let wordBuf = '';
+    let wordPrevSig = '';
+    let wordPrevWasIdent = false;
+    let lastWordPrevSig = '';
+    let lastWordPrevWasIdent = false;
     const templateBraceStack = [];
     const regexScanCache = createJsRegexScanCache();
 
@@ -605,7 +735,11 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
         if (wordBuf) {
             prevNonWsWord = lastWord;
             lastWord = wordBuf;
+            lastWordPrevSig = wordPrevSig;
+            lastWordPrevWasIdent = wordPrevWasIdent;
             wordBuf = '';
+            wordPrevSig = '';
+            wordPrevWasIdent = false;
         }
     };
 
@@ -684,11 +818,12 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
 
         if (!isPython && ch === '/' && next !== '/' && next !== '*' && (i === 0 || text[i - 1] !== '<')) {
             flushWord();
+            const inForParen = parenStack.length > 0 && parenStack[parenStack.length - 1] === 'for';
             const canStartRegex =
                 lastSigChar === '' ||
                 '(,[=:{;!&|?+-*~^%>/'.includes(lastSigChar) ||
                 (lastSigChar === ')' && lastCloseParenWasControl) ||
-                (lastSigWasIdent && JS_REGEX_PREFIX_KEYWORDS.has(lastWord));
+                (lastSigWasIdent && isRegexPrefixWord(lastWord, inForParen, lastWordPrevWasIdent, lastWordPrevSig));
             if (canStartRegex) {
                 const regexEnd = tryScanJsRegex(text, i, regexScanCache);
                 if (regexEnd > i) {
@@ -835,6 +970,9 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
 
         if (!isPython && ch === '!' && next !== '=') {
             const prevWordNow = wordBuf || lastWord;
+            const prevWordWasIdentNow = wordBuf ? wordPrevWasIdent : lastWordPrevWasIdent;
+            const prevWordSigNow = wordBuf ? wordPrevSig : lastWordPrevSig;
+            const inForParen = parenStack.length > 0 && parenStack[parenStack.length - 1] === 'for';
             const isPostfixBang =
                 allowTsPostfixBang &&
                 !sawNewlineSinceSig &&
@@ -842,7 +980,7 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
                 (
                     (lastSigChar === ')' && !lastCloseParenWasControl) ||
                     ']\'"`'.includes(lastSigChar) ||
-                    (lastSigWasIdent && !JS_REGEX_PREFIX_KEYWORDS.has(prevWordNow))
+                    (lastSigWasIdent && !isRegexPrefixWord(prevWordNow, inForParen, prevWordWasIdentNow, prevWordSigNow))
                 );
             flushWord();
             out += '!';
@@ -886,7 +1024,11 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
             const code = text.charCodeAt(i);
             const isPair = code >= 0xD800 && code <= 0xDBFF && i + 1 < len && text.charCodeAt(i + 1) >= 0xDC00 && text.charCodeAt(i + 1) <= 0xDFFF;
             const unit = isPair ? text.slice(i, i + 2) : ch;
-            wordBuf = !wordBuf && lastSigChar === '.' ? `.${unit}` : `${wordBuf}${unit}`;
+            if (!wordBuf) {
+                wordPrevSig = lastSigChar;
+                wordPrevWasIdent = lastSigWasIdent;
+            }
+            wordBuf = !wordBuf && (lastSigChar === '.' || lastSigChar === '#') ? `${lastSigChar}${unit}` : `${wordBuf}${unit}`;
             lastSigChar = ch;
             lastSigWasIdent = true;
             sawNewlineSinceSig = false;
@@ -899,10 +1041,10 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
         if (!isPython && ch === '(') {
             const kw = wordBuf || lastWord;
             const beforeKw = wordBuf ? lastWord : prevNonWsWord;
-            parenStack.push(
-                kw === 'if' || kw === 'while' || kw === 'for' || kw === 'with' ||
-                (kw === 'await' && beforeKw === 'for')
-            );
+            const pTag = (kw === 'for' || (kw === 'await' && beforeKw === 'for'))
+                ? 'for'
+                : (kw === 'if' || kw === 'while' || kw === 'with') ? 'ctrl' : '';
+            parenStack.push(pTag);
             flushWord();
             lastSigChar = '(';
             lastSigWasIdent = false;
@@ -910,6 +1052,8 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
             lastCloseParenWasControl = false;
             lastWord = '';
             prevNonWsWord = '';
+            lastWordPrevSig = '';
+            lastWordPrevWasIdent = false;
             out += '(';
             i += 1;
             continue;
@@ -919,9 +1063,11 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
             lastSigChar = ')';
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
-            lastCloseParenWasControl = parenStack.length > 0 ? parenStack.pop() : false;
+            lastCloseParenWasControl = parenStack.length > 0 ? Boolean(parenStack.pop()) : false;
             lastWord = '';
             prevNonWsWord = '';
+            lastWordPrevSig = '';
+            lastWordPrevWasIdent = false;
             out += ')';
             i += 1;
             continue;
@@ -1444,14 +1590,16 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
                     let bp = ws - 1;
                     while (bp >= startIdx && /\s/.test(maskedSource[bp])) bp -= 1;
                     const isSpreadDot = bp - 2 >= startIdx && maskedSource[bp] === '.' && maskedSource[bp - 1] === '.' && maskedSource[bp - 2] === '.';
-                    prevWord = bp >= startIdx && maskedSource[bp] === '.' && !isSpreadDot ? `.${word}` : word;
+                    const isMemberOrPrivate = bp >= startIdx && ((maskedSource[bp] === '.' && !isSpreadDot) || maskedSource[bp] === '#');
+                    prevWord = isMemberOrPrivate ? `${maskedSource[bp]}${word}` : word;
                     if (prevWord === 'await' && bp >= startIdx && isIdentContinueAt(maskedSource, bp)) {
                         let pws = bp;
                         while (pws > startIdx && isIdentContinueAt(maskedSource, pws - 1)) pws -= 1;
                         let pbp = pws - 1;
                         while (pbp >= startIdx && /\s/.test(maskedSource[pbp])) pbp -= 1;
                         const pIsSpread = pbp - 2 >= startIdx && maskedSource[pbp] === '.' && maskedSource[pbp - 1] === '.' && maskedSource[pbp - 2] === '.';
-                        if (!(pbp >= startIdx && maskedSource[pbp] === '.' && !pIsSpread)) {
+                        const pIsMemberOrPrivate = pbp >= startIdx && ((maskedSource[pbp] === '.' && !pIsSpread) || maskedSource[pbp] === '#');
+                        if (!pIsMemberOrPrivate) {
                             prevNonWsWord = maskedSource.slice(pws, bp + 1);
                         }
                     }
@@ -1461,11 +1609,19 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
     }
 
     let wordBuf = '';
+    let wordPrevSig = '';
+    let wordPrevWasIdent = false;
+    let prevWordPrevSig = '';
+    let prevWordPrevWasIdent = false;
     const flushWord = () => {
         if (wordBuf) {
             prevNonWsWord = prevWord;
             prevWord = wordBuf;
+            prevWordPrevSig = wordPrevSig;
+            prevWordPrevWasIdent = wordPrevWasIdent;
             wordBuf = '';
+            wordPrevSig = '';
+            wordPrevWasIdent = false;
         }
     };
 
@@ -1476,7 +1632,11 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
             const code = maskedSource.charCodeAt(j);
             const isPair = code >= 0xD800 && code <= 0xDBFF && j + 1 < lastSlashIdx && maskedSource.charCodeAt(j + 1) >= 0xDC00 && maskedSource.charCodeAt(j + 1) <= 0xDFFF;
             const unit = isPair ? maskedSource.slice(j, j + 2) : ch;
-            wordBuf = !wordBuf && prevSig === '.' ? `.${unit}` : `${wordBuf}${unit}`;
+            if (!wordBuf) {
+                wordPrevSig = prevSig;
+                wordPrevWasIdent = lastSigWasIdent;
+            }
+            wordBuf = !wordBuf && (prevSig === '.' || prevSig === '#') ? `${prevSig}${unit}` : `${wordBuf}${unit}`;
             prevSig = ch;
             lastSigWasIdent = true;
             sawNewlineSinceSig = false;
@@ -1495,6 +1655,8 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
             prevSig = '"';
             prevWord = '';
             prevNonWsWord = '';
+            prevWordPrevSig = '';
+            prevWordPrevWasIdent = false;
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
@@ -1503,6 +1665,9 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
         }
         if (ch === '!' && maskedSource[j + 1] !== '=') {
             const prevWordNow = wordBuf || prevWord;
+            const prevWordWasIdentNow = wordBuf ? wordPrevWasIdent : prevWordPrevWasIdent;
+            const prevWordSigNow = wordBuf ? wordPrevSig : prevWordPrevSig;
+            const inForParen = parenStack.length > 0 && parenStack[parenStack.length - 1] === 'for';
             const isPostfixBang =
                 allowTsGenerics &&
                 !sawNewlineSinceSig &&
@@ -1510,12 +1675,14 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
                 (
                     (prevSig === ')' && !lastCloseParenWasControl) ||
                     ']\'"`'.includes(prevSig) ||
-                    (lastSigWasIdent && !JS_REGEX_PREFIX_KEYWORDS.has(prevWordNow))
+                    (lastSigWasIdent && !isRegexPrefixWord(prevWordNow, inForParen, prevWordWasIdentNow, prevWordSigNow))
                 );
             flushWord();
             prevSig = isPostfixBang ? '"' : '!';
             prevWord = '';
             prevNonWsWord = '';
+            prevWordPrevSig = '';
+            prevWordPrevWasIdent = false;
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
@@ -1525,14 +1692,16 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
         if (ch === '(') {
             const kw = wordBuf || prevWord;
             const beforeKw = wordBuf ? prevWord : prevNonWsWord;
-            parenStack.push(
-                kw === 'if' || kw === 'while' || kw === 'for' || kw === 'with' ||
-                (kw === 'await' && beforeKw === 'for')
-            );
+            const pTag = (kw === 'for' || (kw === 'await' && beforeKw === 'for'))
+                ? 'for'
+                : (kw === 'if' || kw === 'while' || kw === 'with') ? 'ctrl' : '';
+            parenStack.push(pTag);
             flushWord();
             prevSig = '(';
             prevWord = '';
             prevNonWsWord = '';
+            prevWordPrevSig = '';
+            prevWordPrevWasIdent = false;
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
@@ -1544,9 +1713,11 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
             prevSig = ')';
             prevWord = '';
             prevNonWsWord = '';
+            prevWordPrevSig = '';
+            prevWordPrevWasIdent = false;
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
-            lastCloseParenWasControl = parenStack.length > 0 ? parenStack.pop() : false;
+            lastCloseParenWasControl = parenStack.length > 0 ? Boolean(parenStack.pop()) : false;
             j += 1;
             continue;
         }
@@ -1555,6 +1726,8 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
             prevSig = ',';
             prevWord = '';
             prevNonWsWord = '';
+            prevWordPrevSig = '';
+            prevWordPrevWasIdent = false;
             lastSigWasIdent = false;
             sawNewlineSinceSig = false;
             lastCloseParenWasControl = false;
@@ -1563,11 +1736,12 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
         }
         flushWord();
         if (ch === '/') {
+            const inForParen = parenStack.length > 0 && parenStack[parenStack.length - 1] === 'for';
             const canStartRegex =
                 prevSig === '' ||
                 '(,[=:{;!&|?+-*~^%>/'.includes(prevSig) ||
                 (prevSig === ')' && lastCloseParenWasControl) ||
-                (lastSigWasIdent && JS_REGEX_PREFIX_KEYWORDS.has(prevWord));
+                (lastSigWasIdent && isRegexPrefixWord(prevWord, inForParen, prevWordPrevWasIdent, prevWordPrevSig));
             if (canStartRegex) {
                 let k = j + 1;
                 while (k <= lastSlashIdx && maskedSource[k] === ' ') k += 1;
@@ -1582,6 +1756,8 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
                     prevSig = '"';
                     prevWord = '';
                     prevNonWsWord = '';
+                    prevWordPrevSig = '';
+                    prevWordPrevWasIdent = false;
                     lastSigWasIdent = false;
                     sawNewlineSinceSig = false;
                     lastCloseParenWasControl = false;
@@ -1593,6 +1769,8 @@ function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx, allowTsGe
         prevSig = ch;
         prevWord = '';
         prevNonWsWord = '';
+        prevWordPrevSig = '';
+        prevWordPrevWasIdent = false;
         lastSigWasIdent = false;
         sawNewlineSinceSig = false;
         lastCloseParenWasControl = false;
@@ -1614,8 +1792,7 @@ function endsWithValueExprAt(maskedSource, startIdx, endIdx, lastClosedGenericEn
     }
     if (last === '>') {
         if (idx === lastClosedGenericEnd) return true;
-        const tail32 = maskedSource.slice(Math.max(startIdx, idx - 31), idx + 1);
-        return tail32.endsWith('/>') || /<\/[\p{ID_Continue}$.-]*\s*>$/u.test(tail32);
+        return (idx > startIdx && maskedSource[idx - 1] === '/') || endsWithJsxCloseTag(maskedSource, startIdx, idx);
     }
     if (last === '.') {
         return isDecimalLiteralDot(maskedSource, startIdx, idx);
@@ -1632,7 +1809,7 @@ function endsWithValueExprAt(maskedSource, startIdx, endIdx, lastClosedGenericEn
         const word = maskedSource.slice(ws, idx + 1);
         let bp = ws - 1;
         while (bp >= startIdx && /\s/.test(maskedSource[bp])) bp -= 1;
-        if (bp >= startIdx && maskedSource[bp] === '.' && !(bp - 2 >= startIdx && maskedSource[bp - 1] === '.' && maskedSource[bp - 2] === '.')) return true;
+        if (bp >= startIdx && ((maskedSource[bp] === '.' && !(bp - 2 >= startIdx && maskedSource[bp - 1] === '.' && maskedSource[bp - 2] === '.')) || maskedSource[bp] === '#')) return true;
         return !NON_CALLEE_KEYWORDS.has(word) && word !== 'super';
     }
     return false;
@@ -1644,6 +1821,8 @@ function isInsideTsTypeAssertion(masked, tokenStartIdx, minIdx = 0, initialExpec
     let expectOp = initialExpectOp;
     let prevOp = '';
     let lastAtomFirstChar = '';
+    let condColonDepth = 0;
+    let condExtendsPending = 0;
 
     const skipTemplateBack = () => {
         let tplBrace = 0;
@@ -1705,6 +1884,25 @@ function isInsideTsTypeAssertion(masked, tokenStartIdx, minIdx = 0, initialExpec
             if (!expectOp) return false;
             expectOp = false;
             prevOp = ch;
+            i -= 1;
+            continue;
+        }
+        if (ch === ':') {
+            if (i > floor && masked[i - 1] === ':') return false;
+            if (!expectOp) return false;
+            condColonDepth += 1;
+            expectOp = false;
+            prevOp = ':';
+            i -= 1;
+            continue;
+        }
+        if (ch === '?') {
+            if (i > floor && masked[i - 1] === '?') return false;
+            if (!expectOp || condColonDepth === 0) return false;
+            condColonDepth -= 1;
+            condExtendsPending += 1;
+            expectOp = false;
+            prevOp = '?';
             i -= 1;
             continue;
         }
@@ -1823,8 +2021,9 @@ function isInsideTsTypeAssertion(masked, tokenStartIdx, minIdx = 0, initialExpec
             const word = masked.slice(ws, i + 1);
             let before = ws - 1;
             while (before >= floor && /\s/.test(masked[before])) before -= 1;
-            const isMember = before >= floor && masked[before] === '.' && !isDecimalLiteralDot(masked, floor, before);
+            const isMember = before >= floor && ((masked[before] === '.' && !isDecimalLiteralDot(masked, floor, before)) || masked[before] === '#');
             if ((word === 'as' || word === 'satisfies') && !isMember) {
+                if (condColonDepth !== 0 || condExtendsPending !== 0) return false;
                 if (!((expectOp || prevOp === '|' || prevOp === '&') && before >= floor)) return false;
                 if (endsWithValueExprAt(masked, floor, before, -1, true)) return true;
                 if (
@@ -1855,6 +2054,15 @@ function isInsideTsTypeAssertion(masked, tokenStartIdx, minIdx = 0, initialExpec
                     }
                 }
                 return false;
+            }
+            if (word === 'extends' && !isMember) {
+                if (!expectOp || condExtendsPending === 0) return false;
+                condExtendsPending -= 1;
+                i = ws - 1;
+                expectOp = false;
+                prevOp = 'extends';
+                lastAtomFirstChar = '';
+                continue;
             }
             if (TS_ASSERTION_TYPE_PREFIX_KWS.has(word) && !isMember) {
                 if (!expectOp) return false;
@@ -1917,8 +2125,10 @@ function isDefinitelyCallArgList(masked, openParenIdx) {
     return lastNonWs === ','; // Trailing comma `(cfg,)`
 }
 
-function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, allowTsGenerics = true, isPython = false, allowJsx = false, explicitJsx = false, precomputedLastGtIdx = undefined, matchedBareJsxOpeners = null) {
+function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, allowTsGenerics = true, isPython = false, allowJsx = false, explicitJsx = false, precomputedLastGtIdx = undefined, matchedBareJsxOpeners = null, closeRegexScanCache = null, closeRegexSuffixCache = null) {
     const len = maskedSource.length;
+    const rxScanCache = closeRegexScanCache || createJsRegexScanCache();
+    const rxSuffixCache = closeRegexSuffixCache || createCloseTagRegexSuffixCache();
     let firstNonWsIdx = startIdx;
     while (firstNonWsIdx < len && /\s/.test(maskedSource[firstNonWsIdx])) firstNonWsIdx += 1;
     const lastGtIdx = precomputedLastGtIdx !== undefined
@@ -2046,7 +2256,7 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                             allowJsx &&
                             beforeTail.endsWith('/>') &&
                             isTrailingDivisionSlash(maskedSource, firstNonWsIdx, lastNonWsIdx - 1, allowTsGenerics);
-                        const isJsxCloseTag = allowJsx && /<\/[\p{ID_Continue}$.-]*\s*>$/u.test(beforeTail);
+                        const isJsxCloseTag = allowJsx && endsWithJsxCloseTag(maskedSource, firstNonWsIdx, lastNonWsIdx);
                         const isJsxEnd = isJsxSelfClose || isJsxCloseTag;
                         prevEndedWithJsx = isJsxEnd;
                         prevContinues =
@@ -2063,7 +2273,7 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                                 preKwEndIdx >= startIdx &&
                                 maskedSource[preKwEndIdx] === '.' &&
                                 isDecimalLiteralDot(maskedSource, firstNonWsIdx, preKwEndIdx);
-                            const isMember = preKwEndIdx >= startIdx && maskedSource[preKwEndIdx] === '.' && !isDecimalDot;
+                            const isMember = preKwEndIdx >= startIdx && ((maskedSource[preKwEndIdx] === '.' && !isDecimalDot) || maskedSource[preKwEndIdx] === '#');
                             if (!isMember) {
                                 if (kw === 'yield') {
                                     endsWithBareYield = true;
@@ -2134,9 +2344,23 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                         } else if (maskedSource[peek + 1] === '>') {
                             ltContinues = false;
                         } else if (maskedSource[peek + 1] === '/') {
-                            let cEnd = scanJsxNameEnd(maskedSource, peek + 2, len, true);
-                            while (cEnd < len && /\s/.test(maskedSource[cEnd])) cEnd += 1;
-                            ltContinues = !(cEnd < len && maskedSource[cEnd] === '>');
+                            if (maskedSource[peek + 2] === '>') {
+                                ltContinues = isClosingTagActuallyJsRegex(maskedSource, peek, peek + 2, allowTsGenerics, rxScanCache, rxSuffixCache);
+                            } else if (isIdentStartAt(maskedSource, peek + 2)) {
+                                const cCode = maskedSource.charCodeAt(peek + 2);
+                                const cStep =
+                                    cCode >= 0xD800 && cCode <= 0xDBFF &&
+                                    peek + 3 < len &&
+                                    maskedSource.charCodeAt(peek + 3) >= 0xDC00 && maskedSource.charCodeAt(peek + 3) <= 0xDFFF
+                                        ? 2
+                                        : 1;
+                                let cEnd = scanJsxNameEnd(maskedSource, peek + 2 + cStep, len, true);
+                                while (cEnd < len && /\s/.test(maskedSource[cEnd])) cEnd += 1;
+                                ltContinues = !(cEnd < len && maskedSource[cEnd] === '>') ||
+                                    isClosingTagActuallyJsRegex(maskedSource, peek, cEnd, allowTsGenerics, rxScanCache, rxSuffixCache);
+                            } else {
+                                ltContinues = true;
+                            }
                         } else if (isIdentStartAt(maskedSource, peek + 1)) {
                             const firstCode = maskedSource.charCodeAt(peek + 1);
                             const firstStep =
@@ -2150,14 +2374,29 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                             if (chAfterTag === '/' && maskedSource[tEnd + 1] === '>') {
                                 ltContinues = false;
                             } else if (chAfterTag === '<' && maskedSource[tEnd + 1] !== '<') {
-                                ltContinues = false;
+                                const closeTypeG = findMatchingDelimStrict(maskedSource, tEnd, '<', '>');
+                                if (closeTypeG <= tEnd) {
+                                    ltContinues = true;
+                                } else {
+                                    let afterG = closeTypeG + 1;
+                                    while (afterG < len && /\s/.test(maskedSource[afterG])) afterG += 1;
+                                    const gNext = afterG < len ? maskedSource[afterG] : '';
+                                    ltContinues = !(
+                                        (gNext === '/' && maskedSource[afterG + 1] === '>') ||
+                                        gNext === '{' ||
+                                        (afterG > closeTypeG + 1 && isIdentStartAt(maskedSource, afterG)) ||
+                                        (gNext === '>' && matchedBareJsxOpeners && matchedBareJsxOpeners.has(peek))
+                                    );
+                                }
                             } else if (chAfterTag === '>') {
                                 ltContinues = !(matchedBareJsxOpeners && matchedBareJsxOpeners.has(peek));
                             } else if (/\s/.test(chAfterTag)) {
                                 let aStart = tEnd;
                                 while (aStart < len && /\s/.test(maskedSource[aStart])) aStart += 1;
                                 const aCh = aStart < len ? maskedSource[aStart] : '';
-                                if (aCh === '{' || (aCh === '/' && maskedSource[aStart + 1] === '>')) {
+                                if (aCh === '>') {
+                                    ltContinues = !(matchedBareJsxOpeners && matchedBareJsxOpeners.has(peek));
+                                } else if (aCh === '{' || (aCh === '/' && maskedSource[aStart + 1] === '>')) {
                                     ltContinues = false;
                                 } else if (isIdentStartAt(maskedSource, aStart)) {
                                     const aCode = maskedSource.charCodeAt(aStart);
@@ -3223,19 +3462,14 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
 
     // 4. Indexed header assignments (supports multiline balanced delimiters & backslash continuations)
     const lastGtIdx = allowTsGenerics ? maskedSurviving.lastIndexOf('>') : -1;
+    const closeRegexScanCache = createJsRegexScanCache();
+    const closeRegexSuffixCache = createCloseTagRegexSuffixCache();
     let matchedBareJsxOpeners = null;
     if (allowJsx && maskedSurviving.includes('</')) {
         matchedBareJsxOpeners = new Set();
         const openStacks = new Map();
         const tagRe = /<(\/)?([\p{ID_Start}$_][\p{ID_Continue}$.-]*)(?=\s|>)/gu;
         let remainingAttrScanBudget = Math.max(65536, maskedSurviving.length * 2);
-        const closeRegexScanCache = createJsRegexScanCache();
-        let cachedEscapedSlash = -1;
-        let cachedEscapedResult = false;
-        let cachedSelfCloseSlash = -1;
-        let cachedSelfClosePrevLt = -1;
-        let cachedAfterRegexEnd = -1;
-        let cachedAfterRegexPos = -1;
         let tm;
         while ((tm = tagRe.exec(maskedSurviving)) !== null) {
             const isClose = tm[1] === '/';
@@ -3244,76 +3478,9 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
             if (isClose) {
                 let cEnd = afterName;
                 while (cEnd < maskedSurviving.length && /\s/.test(maskedSurviving[cEnd])) cEnd += 1;
-                if (cEnd < maskedSurviving.length && maskedSurviving[cEnd] === '>' && maskedSurviving[cEnd + 1] !== '/') {
-                    const regexEnd = tryScanJsRegex(maskedSurviving, tm.index + 1, closeRegexScanCache);
-                    if (regexEnd > cEnd) {
-                        let closeSlash = regexEnd - 1;
-                        while (closeSlash > cEnd && /[dgimsuvy]/.test(maskedSurviving[closeSlash])) closeSlash -= 1;
-                        let afterRegex;
-                        if (regexEnd === cachedAfterRegexEnd) {
-                            afterRegex = cachedAfterRegexPos;
-                        } else {
-                            afterRegex = regexEnd;
-                            while (afterRegex < maskedSurviving.length && /[^\S\r\n\u2028\u2029]/.test(maskedSurviving[afterRegex])) {
-                                afterRegex += 1;
-                            }
-                            cachedAfterRegexEnd = regexEnd;
-                            cachedAfterRegexPos = afterRegex;
-                        }
-                        const afterCh = afterRegex < maskedSurviving.length ? maskedSurviving[afterRegex] : '';
-                        let slashContinuesExpr = false;
-                        if (afterCh === '/' && maskedSurviving[afterRegex + 1] !== '/' && maskedSurviving[afterRegex + 1] !== '*') {
-                            let divOp = afterRegex + 1;
-                            while (divOp < maskedSurviving.length && /[^\S\r\n\u2028\u2029]/.test(maskedSurviving[divOp])) {
-                                divOp += 1;
-                            }
-                            const divOpCh = divOp < maskedSurviving.length ? maskedSurviving[divOp] : '';
-                            slashContinuesExpr = divOpCh !== '' && !isLineTerminatorCh(divOpCh) && !'.;,)]}:'.includes(divOpCh);
-                        }
-                        const regexContinuesExpr =
-                            afterCh === '' ||
-                            isLineTerminatorCh(afterCh) ||
-                            '.,;)]}?:&|+-*%=!<>^'.includes(afterCh) ||
-                            slashContinuesExpr;
-                        let afterGt = cEnd + 1;
-                        while (afterGt < closeSlash && /\s/.test(maskedSurviving[afterGt])) afterGt += 1;
-                        const startsWithSemi = afterGt < closeSlash && maskedSurviving[afterGt] === ';';
-                        let isCloseSlashJsxCloseTag = false;
-                        if (closeSlash > cEnd && maskedSurviving[closeSlash - 1] === '<') {
-                            let ltEscaped;
-                            if (closeSlash - 1 === cachedEscapedSlash) {
-                                ltEscaped = cachedEscapedResult;
-                            } else {
-                                ltEscaped = isEscapedAt(maskedSurviving, closeSlash - 1);
-                                cachedEscapedSlash = closeSlash - 1;
-                                cachedEscapedResult = ltEscaped;
-                            }
-                            if (!ltEscaped) {
-                                isCloseSlashJsxCloseTag = /^[\p{ID_Start}$_][\p{ID_Continue}$.-]*\s*>/u.test(
-                                    maskedSurviving.slice(closeSlash + 1, closeSlash + 65)
-                                );
-                            }
-                        }
-                        let isCloseSlashJsxSelfClose = false;
-                        if (maskedSurviving[closeSlash + 1] === '>') {
-                            let prevLt;
-                            if (closeSlash === cachedSelfCloseSlash) {
-                                prevLt = cachedSelfClosePrevLt;
-                            } else {
-                                prevLt = maskedSurviving.lastIndexOf('<', closeSlash - 1);
-                                cachedSelfCloseSlash = closeSlash;
-                                cachedSelfClosePrevLt = prevLt;
-                            }
-                            isCloseSlashJsxSelfClose = prevLt > cEnd;
-                        }
-                        if (
-                            regexContinuesExpr &&
-                            !startsWithSemi &&
-                            !isCloseSlashJsxCloseTag &&
-                            !isCloseSlashJsxSelfClose
-                        ) {
-                            continue;
-                        }
+                if (cEnd < maskedSurviving.length && maskedSurviving[cEnd] === '>') {
+                    if (isClosingTagActuallyJsRegex(maskedSurviving, tm.index, cEnd, allowTsGenerics, closeRegexScanCache, closeRegexSuffixCache)) {
+                        continue;
                     }
                     const stack = openStacks.get(tagName);
                     if (stack && stack.length > 0) {
@@ -3329,6 +3496,17 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 }
                 stack.push(tm.index);
             } else if (/\s/.test(maskedSurviving[afterName] || '')) {
+                let firstAttr = afterName;
+                while (firstAttr < maskedSurviving.length && /\s/.test(maskedSurviving[firstAttr])) firstAttr += 1;
+                if (maskedSurviving[firstAttr] === '>') {
+                    let stack = openStacks.get(tagName);
+                    if (!stack) {
+                        stack = [];
+                        openStacks.set(tagName, stack);
+                    }
+                    stack.push(tm.index);
+                    continue;
+                }
                 let scan = afterName;
                 let attrBraceDepth = 0;
                 let foundClose = false;
@@ -3362,7 +3540,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
     const indexedRe = /\b[\w$]*headers[\w$]*\s*\[([^\]\n]+)\]\s*=(?!=)/gi;
     while ((m = indexedRe.exec(maskedSurviving)) !== null) {
         const rhsStart = m.index + m[0].length;
-        const closeIdx = findAssignmentEnd(maskedSurviving, rhsStart, cleanSurviving, allowTsGenerics, isPython, allowJsx, explicitJsx, lastGtIdx, matchedBareJsxOpeners);
+        const closeIdx = findAssignmentEnd(maskedSurviving, rhsStart, cleanSurviving, allowTsGenerics, isPython, allowJsx, explicitJsx, lastGtIdx, matchedBareJsxOpeners, closeRegexScanCache, closeRegexSuffixCache);
         addSlice('indexed', m.index, closeIdx, m.index);
     }
 
