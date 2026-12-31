@@ -1872,6 +1872,69 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R21 FP failed: ${snippet}`);
         }
     });
+
+    await t.test('29. R22-L1 regressions: member-access keywords, ASI as/satisfies, sequence commas, enclosing ternaries, and trailing comparison continuations', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        const mustPassAllModes = [
+            // Shared Carbon P1-1 & Astra P1-1a: member-access property names matching keywords
+            ...['new', 'as', 'typeof', 'await', 'yield', 'satisfies'].flatMap((kw) => [
+                `headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = cfg.${kw}\nconst body = "text/event-stream";`,
+                `headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = formats.${kw}\nheaders["Accept"] = "text/event-stream";`
+            ]),
+            // Carbon P1-2: ASI compound assignment to `as`
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = "text/plain"\nas += "text/event-stream";',
+            // Astra P1-1b: sequence comma and enclosing ternary
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = "application/json",\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nupload\n  ? headers["Content-Type"] = "application/json"\n  : headers["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nconst x = upload ? headers["Content-Type"] = "application/json" : headers["Accept"] = "text/event-stream";'
+        ];
+        for (const snippet of mustPassAllModes) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R22 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R22 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.js'), [], `.js R22 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R22 FP failed: ${snippet}`);
+        }
+
+        const mustPassTs = [
+            // Carbon P1-2: newline before `as string` (no LineTerminator here)
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = read<"text/event-stream">()\n  as string;',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = getReader()<"text/event-stream", string>()\n  as string;',
+            // Red-team trap: type assertion ending a line before unrelated assignment
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = getMime() as Box<string>\nheaders["Accept"] = "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = read<Config, "text/event-stream">() ? "application/json" : "text/plain";',
+            // Astra P1-2: trailing `>` comparison continuations with non-SSE runtime branches
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] =\n  countMatches<"text/event-stream">() >\n  0 ? "application/json" : "text/plain";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = countMatches<"text/event-stream">() >\n  0 ? "application/json" : "text/plain";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = read<"text/event-stream">()\n  ?? count >\n  0 ? "application/json" : "text/plain";'
+        ];
+        for (const snippet of mustPassTs) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R22 TS FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R22 TS FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R22 TS FP failed: ${snippet}`);
+        }
+
+        // Genuine runtime SSE controls MUST still flag
+        const mustFlagTs = [
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] =\n  countMatches<"text/event-stream">() >\n  0 ? "text/event-stream" : "text/plain";'
+        ];
+        for (const snippet of mustFlagTs) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R22 TS FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R22 TS FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R22 TS FN failed: ${snippet}`);
+        }
+        const jsRuntimeFlag = 'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = count() >\n  0 ? "text/event-stream" : "text/plain";';
+        assert.equal(detectHandRolledBoilerplate(jsRuntimeFlag, '')[0]?.id, 'INV-LEGO-SSE');
+        assert.equal(detectHandRolledBoilerplate(jsRuntimeFlag, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+        assert.equal(detectHandRolledBoilerplate(jsRuntimeFlag, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+        assert.equal(detectHandRolledBoilerplate(makeTsDiff(jsRuntimeFlag))[0]?.id, 'INV-LEGO-SSE');
+    });
 });
 
 

@@ -889,12 +889,44 @@ function hasExecutableModuleImport(maskedSource, cleanSource, specifierPattern) 
     return false;
 }
 
-function findAssignmentEnd(maskedSource, startIdx) {
+const MAX_ASSIGNMENT_CONTINUATION_LINES = 16;
+const JS_STMT_START_KW_RE = /^(?:const|var|if|for|while|do|switch|try|catch|finally|return|throw|break|continue|export|enum)\b/;
+const FALLBACK_ASSIGN_PREV_CONT_RE = /(?:\?\?|\|\||&&|\?\.|[?:.<>]|(?<!\+)\+|(?<!-)-|(?<![.$\w])(?:as|satisfies|await|yield|typeof|new))$/;
+
+function isCompleteJsOrTsExpr(src) {
+    const s = normalizeLineEndings(src).trim();
+    if (!s) return false;
+    if (!stripTypeScriptTypesFn) {
+        return !FALLBACK_ASSIGN_PREV_CONT_RE.test(s);
+    }
+    if (s.length > MAX_TS_TYPE_PROBE_CHARS) return true;
+    const wrappers = [
+        ['const __v = (\n', '\n);'],
+        ['async function* __f() { return (\n', '\n); }'],
+        ['({ __m() { return (\n', '\n); } });'],
+        ['({ async *__m() { return (\n', '\n); } });']
+    ];
+    for (const [pre, suf] of wrappers) {
+        try {
+            const out = stripTypeScriptTypesFn(`${pre}${s}${suf}`);
+            if (out.startsWith(pre) && out.endsWith(suf)) {
+                return true;
+            }
+        } catch {
+            // Try next context wrapper
+        }
+    }
+    return false;
+}
+
+function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, allowTsGenerics = true, isPython = false) {
     const len = maskedSource.length;
     let i = startIdx;
     let pDepth = 0;
     let bDepth = 0;
     let cDepth = 0;
+    let topQuestionDepth = 0;
+    let continuationChecks = 0;
     while (i < len) {
         const ch = maskedSource[i];
         if (ch === '\\') {
@@ -909,6 +941,13 @@ function findAssignmentEnd(maskedSource, startIdx) {
             i += 1;
             continue;
         }
+        if (allowTsGenerics && ch === '<' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            const closeG = findBalancedTsGenericClose(maskedSource, cleanSource, i, 'setter');
+            if (closeG > i) {
+                i = closeG + 1;
+                continue;
+            }
+        }
         if (ch === '(') pDepth += 1;
         else if (ch === ')') {
             if (pDepth === 0) return Math.max(startIdx, i - 1);
@@ -921,23 +960,42 @@ function findAssignmentEnd(maskedSource, startIdx) {
         else if (ch === '}') {
             if (cDepth === 0) return Math.max(startIdx, i - 1);
             cDepth -= 1;
-        } else if (ch === ';' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
-            return Math.max(startIdx, i - 1);
-        } else if (ch === '\n' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
-            const beforeTrim = maskedSource.slice(startIdx, i).trimEnd();
-            const prevContinues =
-                !beforeTrim ||
-                /(?:\?\?|\|\||&&|\?\.|[?:.,<]|(?<!\+)\+|\b(?:as|satisfies|await|yield|typeof|new))$/.test(beforeTrim);
-            let peek = i + 1;
-            while (peek < len && /[ \t\r\n]/.test(maskedSource[peek])) peek += 1;
-            const afterSlice = maskedSource.slice(peek);
-            const nextContinues =
-                /^(?:\?\?|\?\.|\?|:(?!:)|&&|\|\||\.(?!\.\.)|\+(?!\+)|>|(?:as|satisfies)\s+(?!=))/.test(afterSlice);
-            if (prevContinues || nextContinues) {
-                i += 1;
-                continue;
+        } else if (pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            if (ch === ';' || ch === ',') {
+                return Math.max(startIdx, i - 1);
             }
-            return Math.max(startIdx, i - 1);
+            if (ch === '?') {
+                if (maskedSource[i + 1] === '?' || maskedSource[i + 1] === '.') {
+                    i += 2;
+                    continue;
+                }
+                topQuestionDepth += 1;
+            } else if (ch === ':') {
+                if (topQuestionDepth === 0) {
+                    return Math.max(startIdx, i - 1);
+                }
+                topQuestionDepth -= 1;
+            } else if (ch === '\n') {
+                if (isPython || continuationChecks >= MAX_ASSIGNMENT_CONTINUATION_LINES) {
+                    return Math.max(startIdx, i - 1);
+                }
+                continuationChecks += 1;
+                let peek = i + 1;
+                while (peek < len && /[ \t\r\n]/.test(maskedSource[peek])) peek += 1;
+                if (peek >= len) return Math.max(startIdx, i - 1);
+                const afterSlice = maskedSource.slice(peek);
+                const beforeClean = cleanSource.slice(startIdx, i).trim();
+                const nextStartsStmt = JS_STMT_START_KW_RE.test(afterSlice);
+                const prevIncomplete = !beforeClean || (!nextStartsStmt && !isCompleteJsOrTsExpr(beforeClean));
+                const nextContinues =
+                    /^(?:\?\?|\?\.|\?|&&|\|\||\.(?!\.\.)|\+(?!\+)|-(?!-)|\*|%|===|!==|==|!=|<=|>=|<|>)/.test(afterSlice) ||
+                    (topQuestionDepth > 0 && /^:(?!:)/.test(afterSlice));
+                if (prevIncomplete || nextContinues) {
+                    i += 1;
+                    continue;
+                }
+                return Math.max(startIdx, i - 1);
+            }
         }
         i += 1;
     }
@@ -1770,7 +1828,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
     }
 }
 
-function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, addedLineSet, allowTsGenerics = true) {
+function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, addedLineSet, allowTsGenerics = true, isPython = false) {
     if (!maskedSurviving || !cleanSurviving) return false;
     const lineStarts = addedLineSet ? buildLineStarts(maskedSurviving) : null;
     const slices = [];
@@ -1915,7 +1973,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
     const indexedRe = /\b[\w$]*headers[\w$]*\s*\[([^\]\n]+)\]\s*=(?!=)/gi;
     while ((m = indexedRe.exec(maskedSurviving)) !== null) {
         const rhsStart = m.index + m[0].length;
-        const closeIdx = findAssignmentEnd(maskedSurviving, rhsStart);
+        const closeIdx = findAssignmentEnd(maskedSurviving, rhsStart, cleanSurviving, allowTsGenerics, isPython);
         addSlice('indexed', m.index, closeIdx, m.index);
     }
 
@@ -2121,8 +2179,8 @@ const BOILERPLATE_RULES = [
         toolkitAnchor: 'lib/spec.md#INV-LEGO-03 (@krusch/toolkit/streaming | @krusch/toolkit/edge)',
         content:
             'Avoid manual SSE header blocks (`text/event-stream` + `Cache-Control` / `X-Accel-Buffering`). Use `sseResponse` / `streamChat` (`@krusch/toolkit/streaming`), `edgeSseResponse` (`@krusch/toolkit/edge`), or `sse_event_response` (`krusch_toolkit.fastapi_app`).',
-        matches(_addedCode, survivingCode, _maskedAdded = _addedCode, maskedSurviving = survivingCode, _docMaskedAdded = _addedCode, docMaskedSurviving = survivingCode, addedLineSet = null, _deletedSignalLineSet = null, allowTsGenerics = true) {
-            if (!hasExecutableSseHeaderBoilerplate(maskedSurviving, survivingCode, addedLineSet, allowTsGenerics)) {
+        matches(_addedCode, survivingCode, _maskedAdded = _addedCode, maskedSurviving = survivingCode, _docMaskedAdded = _addedCode, docMaskedSurviving = survivingCode, addedLineSet = null, _deletedSignalLineSet = null, allowTsGenerics = true, isPython = false) {
+            if (!hasExecutableSseHeaderBoilerplate(maskedSurviving, survivingCode, addedLineSet, allowTsGenerics, isPython)) {
                 return false;
             }
 
@@ -2478,6 +2536,7 @@ export function detectHandRolledBoilerplate(code = '', filePath = '', options = 
                     : maskedSurviving);
             return {
                 ...hunk,
+                isPython,
                 allowTsGenerics,
                 cleanAdded,
                 cleanSurviving,
@@ -2517,7 +2576,8 @@ export function detectHandRolledBoilerplate(code = '', filePath = '', options = 
                 segment.docMaskedSurviving,
                 segment.addedLineNumbers,
                 segment.deletedSignalLineNumbers,
-                segment.allowTsGenerics
+                segment.allowTsGenerics,
+                segment.isPython
             )) {
                 const targetFile = segment.filePath || normalizeFilePath(callerPath) || rule.toolkitFile;
                 const citation = segment.filePath || callerPath
