@@ -4,7 +4,17 @@
  * that should use canonical `@krusch/toolkit` or `krusch_toolkit` Lego bricks.
  */
 
+import * as nodeModule from 'node:module';
+import vm from 'node:vm';
 import { sliceUtf16Safe } from './text-utils.js';
+
+const stripTypeScriptTypesFn = typeof nodeModule.stripTypeScriptTypes === 'function'
+    ? nodeModule.stripTypeScriptTypes
+    : null;
+const MAX_TS_TYPE_PROBE_CHARS = 16_384;
+const MAX_SYNTAX_CACHE_ENTRIES = 512;
+const tsTypeSyntaxCache = new Map();
+const jsExprSyntaxCache = new Map();
 
 const MAX_INSPECT_CHARS = 262_144;
 
@@ -949,49 +959,71 @@ function findTopLevelColon(maskedEntry) {
     return -1;
 }
 
-const TS_PAREN_PREFIX_KEYWORDS = new Set(['new', 'readonly', 'keyof', 'typeof', 'extends', 'infer', 'import']);
+const TS_PAREN_PREFIX_KEYWORDS = new Set(['new', 'readonly', 'keyof', 'typeof', 'extends', 'infer', 'import', 'is']);
 const SSE_CACHE_DIRECTIVE_RE = /(?:\b(?:no-cache|no-store|no-transform|must-revalidate|private|public|max-age|s-maxage)\b|['"`]\s*(?:no|yes)\s*['"`])/i;
 const TS_PRIMITIVE_TYPE_RE = /^(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)$/;
 const TS_DEFINITE_TYPE_PREFIX_RE = /^(?:keyof|readonly|infer|unique|abstract|import)\b/;
 const TS_UTILITY_GENERIC_RE = /^(?:Record|Partial|Required|Readonly|Pick|Omit|Exclude|Extract|ReturnType|Parameters|Awaited|NonNullable|Promise|Array|Map|Set)\s*</;
 const TS_INDEXED_TYPE_RE = /^[A-Z][\w$]*\s*\[\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[A-Z](?:[0-9]+|[a-z][\w$]*)?|number|string|symbol|keyof\s+[A-Za-z_$][\w$.]*)\s*\]$/;
-const JS_CLASS_EXPR_RE = /(?<![.$\w])class(?:\s*\{|\s+(?:extends\b|[A-Za-z_$][\w$]*\s*(?:<[^<>]*>\s*)?(?:\{|extends\b|implements\b)))/;
-const JS_RUNTIME_STMT_KW_RE = /(?<![.$\w])(?:return|yield|throw)(?![\w$])/;
-const TS_EXTENDS_EXCLUDED_PREV_KW_RE = /^(?:get|set|async|static|public|private|protected|readonly)$/;
-const TS_ARRAY_EXCLUDED_PREV_KW_RE = /^(?:return|yield|throw|typeof|void|delete|in|of|instanceof|new|await|case|else|do|export|default)$/;
+const TS_PRIMITIVE_ARROW_RE = /^\(\s*\)\s*=>\s*(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)$/;
 const TS_UNION_INTERSECT_TYPE_RE = /(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])\s*[|&](?![|&])|(?<![|&])[|&]\s*(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])|(?<![.$\w])[A-Z](?:[0-9]+|[a-z][\w$]*)?\s*[|&](?![|&])\s*[A-Z](?:[0-9]+|[a-z][\w$]*)?(?![\w$.])/;
 const QUOTED_LITERAL_RE = /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/;
 const PAREN_QUOTED_LITERAL_RE = /^\(\s*(?:"[^"]*"|'[^']*'|`[^`]*`)\s*\)$/;
 
-function hasTsConditionalType(maskedStr) {
-    if (JS_CLASS_EXPR_RE.test(maskedStr) || JS_RUNTIME_STMT_KW_RE.test(maskedStr)) {
-        return false;
-    }
-    const extRe = /(?<![.$\w])extends(?![\w$])/g;
-    let match;
-    while ((match = extRe.exec(maskedStr)) !== null) {
-        const before = maskedStr.slice(0, match.index).trimEnd();
-        if (!before) continue;
-        const prevCh = before[before.length - 1];
-        if (!/[\w$)\]>}"'`]/.test(prevCh)) continue;
-        const prevWordMatch = /([A-Za-z_$][\w$]*)$/.exec(before);
-        if (prevWordMatch && TS_EXTENDS_EXCLUDED_PREV_KW_RE.test(prevWordMatch[1])) continue;
-        const after = maskedStr.slice(match.index + match[0].length);
-        if (/^\s*(?:\??\s*:|\??\s*(?:<[^<>]*>\s*)?\(|[,;})])/.test(after)) continue;
-        if (/\?(?![:.,?)\]])/.test(after)) return true;
-    }
-    return false;
+function normalizeLineEndings(src) {
+    return String(src || '').replace(/\r\n?/g, '\n');
 }
 
-function isTsArrayType(maskedStr) {
-    const stripped = maskedStr.replace(/(?:\s*\[\s*\])+$/, '').trimEnd();
-    if (!stripped || stripped.length === maskedStr.length) return false;
-    if (JS_CLASS_EXPR_RE.test(stripped) || JS_RUNTIME_STMT_KW_RE.test(stripped)) return false;
-    const lastCh = stripped[stripped.length - 1];
-    if (!/[\w$)\]>}]/.test(lastCh)) return false;
-    const prevWordMatch = /([A-Za-z_$][\w$]*)$/.exec(stripped);
-    if (prevWordMatch && TS_ARRAY_EXCLUDED_PREV_KW_RE.test(prevWordMatch[1])) return false;
-    return true;
+function isValidTsTypeSyntax(src) {
+    if (!stripTypeScriptTypesFn) return true;
+    const s = normalizeLineEndings(src).trim();
+    if (!s || s.length > MAX_TS_TYPE_PROBE_CHARS) return false;
+    if (tsTypeSyntaxCache.has(s)) return tsTypeSyntaxCache.get(s);
+    let ok = false;
+    try {
+        const parenOut = stripTypeScriptTypesFn(`type __K = (\n${s}\n);`);
+        if (parenOut.trim() === '') {
+            const tupleOut = stripTypeScriptTypesFn(`type __K = [\n${s}\n];`);
+            ok = tupleOut.trim() === '';
+        }
+    } catch {
+        ok = false;
+    }
+    if (tsTypeSyntaxCache.size >= MAX_SYNTAX_CACHE_ENTRIES) tsTypeSyntaxCache.clear();
+    tsTypeSyntaxCache.set(s, ok);
+    return ok;
+}
+
+function isPureJsExpressionSyntax(src) {
+    if (!stripTypeScriptTypesFn) return false;
+    const s = normalizeLineEndings(src).trim();
+    if (!s || s.length > MAX_TS_TYPE_PROBE_CHARS) return false;
+    if (jsExprSyntaxCache.has(s)) return jsExprSyntaxCache.get(s);
+    const checkPair = (e1, e2) => {
+        try {
+            // Compile-only syntax check (vm.Script never executes code)
+            new vm.Script(e1);
+            new vm.Script(e2);
+            return stripTypeScriptTypesFn(e1) === e1 && stripTypeScriptTypesFn(e2) === e2;
+        } catch {
+            return false;
+        }
+    };
+    const ok =
+        checkPair(`(\n${s}\n);`, `[\n${s}\n];`) ||
+        checkPair(
+            `({ __m() { return (\n${s}\n); } });`,
+            `({ __m() { return [\n${s}\n]; } });`
+        );
+    if (jsExprSyntaxCache.size >= MAX_SYNTAX_CACHE_ENTRIES) jsExprSyntaxCache.clear();
+    jsExprSyntaxCache.set(s, ok);
+    return ok;
+}
+
+function areAllValidTsTypeArgs(topArgs) {
+    if (!stripTypeScriptTypesFn) return true;
+    if (!Array.isArray(topArgs) || topArgs.length === 0) return false;
+    return topArgs.every((arg) => isValidTsTypeSyntax(arg.clean));
 }
 
 function isDefinitelyTsTypeArg(arg) {
@@ -1003,18 +1035,19 @@ function isDefinitelyTsTypeArg(arg) {
             c = c.slice(1, -1).trim();
         }
     }
+    if (!c) return false;
+    if (stripTypeScriptTypesFn) {
+        if (!isValidTsTypeSyntax(c)) return false;
+        if (!isPureJsExpressionSyntax(c)) return true;
+    }
     if (m.includes('?.') || m.includes('~') || m.includes('^')) return false;
-    if (isTsArrayType(m)) return true;
-    const hasTsConditional = hasTsConditionalType(m);
-    if (m.startsWith('{')) return hasTsConditional;
-    if (m.startsWith('[')) return false;
+    if (m.startsWith('{') || m.startsWith('[')) return false;
     return (
         TS_PRIMITIVE_TYPE_RE.test(c) ||
         TS_DEFINITE_TYPE_PREFIX_RE.test(m) ||
         TS_UTILITY_GENERIC_RE.test(m) ||
         TS_INDEXED_TYPE_RE.test(m) ||
-        hasTsConditional ||
-        m.includes('=>') ||
+        TS_PRIMITIVE_ARROW_RE.test(c) ||
         TS_UNION_INTERSECT_TYPE_RE.test(m)
     );
 }
@@ -1216,33 +1249,6 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
             if (ch === '~' || ch === '^' || ch === '!') return -1;
             if (ch === '?' && masked[i + 1] === '.') return -1;
         }
-        if (
-            !isOptionalGenericCall &&
-            cDepth === 0 &&
-            ch === 'c' &&
-            masked.startsWith('class', i) &&
-            !/[\w$.]/.test(masked[i - 1] || '') &&
-            !/[\w$]/.test(masked[i + 5] || '')
-        ) {
-            return -1;
-        }
-        if (
-            !isOptionalGenericCall &&
-            cDepth === 0 &&
-            !/[\w$.]/.test(masked[i - 1] || '') &&
-            (
-                (ch === 'a' && masked.startsWith('as', i) && !/[\w$]/.test(masked[i + 2] || '')) ||
-                (ch === 's' && masked.startsWith('satisfies', i) && !/[\w$]/.test(masked[i + 9] || ''))
-            )
-        ) {
-            const kwLen = ch === 'a' ? 2 : 9;
-            let peek = i + kwLen;
-            while (peek < masked.length && /\s/.test(masked[peek])) peek += 1;
-            const afterKw = peek < masked.length ? masked[peek] : '';
-            if (afterKw && !':,)?]>|&'.includes(afterKw)) {
-                return -1;
-            }
-        }
         if (!isOptionalGenericCall && pDepth === 0 && bDepth === 0 &&
             ch === '.' && masked[i + 1] === '.' && masked[i + 2] === '.') {
             return -1;
@@ -1281,7 +1287,8 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
             }
         }
         if (aDepth === 1 && pDepth === 0 && bDepth === 0 && cDepth === 0) {
-            if (ch === ';' || ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '%') return -1;
+            if (ch === ';' || ch === '+' || ch === '*' || ch === '/' || ch === '%') return -1;
+            if (ch === '-' && /[\w$)\]]/.test(prevNonWs)) return -1;
             if ((ch === '&' && masked[i + 1] === '&') || (ch === '|' && masked[i + 1] === '|')) return -1;
             if (ch === '?' && masked[i + 1] === '?') return -1;
             if (ch === '=' && masked[i + 1] !== '>') return -1;
@@ -1356,6 +1363,7 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                     });
                     if (i === openIdx + 1) return -1; // Reject empty `<>`
                     if (pDepth !== 0 || bDepth !== 0 || cDepth !== 0) return -1;
+                    if (!areAllValidTsTypeArgs(topArgs)) return -1;
                     let nextIdx = i + 1;
                     while (nextIdx < masked.length && /\s/.test(masked[nextIdx])) nextIdx += 1;
                     if (isOptionalGenericCall) {

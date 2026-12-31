@@ -1627,6 +1627,94 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R17 FP failed: ${snippet}`);
         }
     });
+
+    await t.test('25. R18-L1 regressions: exact TS/JS syntax disambiguation for conditional constraints, reserved member names, qualified keywords, Unicode/generic classes, and comparison array suffixes', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        const tsTypeCases = [
+            // Astra R18 P1-1..P1-4
+            'T extends (infer Item)[] ? Item : never',
+            'T extends { return(): void } ? A : B',
+            'typeof api.get extends Handler ? A : B',
+            'ns.default[]',
+            'café.default[]',
+            // Carbon R18 P1-1
+            '{ mode: T extends () => void ? A : B }',
+            '{ mode: T extends (A | B) ? C : D }',
+            '{ mode: T extends (Foo) ? A : B }',
+            '{ mode: T extends <U>(x: U) => U ? A : B }',
+            'T extends (Foo) ? A : B',
+            'T extends (string) ? A : B',
+            '{ mode: keyof T extends ("a" | "b") ? A : B }',
+            '{ mode: T extends ((x: string) => number) ? A : B }',
+            '{ mode: T extends (readonly string[]) ? A : B }',
+            // Carbon R18 P1-3
+            'T extends { return(): string } ? A : B',
+            'T extends { throw: Error } ? A : B',
+            'T extends { yield(): number } ? A : B',
+            '{ mode: T extends { return(): string } ? A : B }',
+            '{ return(): string }[]',
+            '{ return: string }[]',
+            // Extra hardening controls
+            'as[]',
+            'typeof api . class extends Handler ? A : B',
+            '(x: unknown) => x is (string | number)',
+            '{ readonly a: string }'
+        ];
+
+        for (const ty of tsTypeCases) {
+            const mustFlagSse = `res.writeHead(200, ["X", readers["policy"]<Config, ${ty}>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);`;
+            assert.equal(detectHandRolledBoilerplate(mustFlagSse, '')[0]?.id, 'INV-LEGO-SSE', `raw R18 FN failed: ${ty}`);
+            assert.equal(detectHandRolledBoilerplate(mustFlagSse, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R18 FN failed: ${ty}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(mustFlagSse))[0]?.id, 'INV-LEGO-SSE', `ts diff R18 FN failed: ${ty}`);
+
+            const mustPassInv = `res.writeHead(200, ["X", readers["policy"]<Config, "Cache-Control", ${ty}>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);`;
+            assert.deepEqual(detectHandRolledBoilerplate(mustPassInv, ''), [], `raw R18 FP failed: ${ty}`);
+            assert.deepEqual(detectHandRolledBoilerplate(mustPassInv, 'src/sse.ts'), [], `.ts R18 FP failed: ${ty}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(mustPassInv)), [], `ts diff R18 FP failed: ${ty}`);
+        }
+
+        const runtimeMustFlag = [
+            // Astra R18 P1-5: Unicode class expression
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { handler: class CaféPolicy extends Base { static ttl = cond ? 1 : 2 } }.handler.ttl>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Astra R18 P1-6: runtime comparison before empty array literal
+            'res.writeHead(200, ["X", a<b, "Cache-Control", 1<2> [] >(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Carbon R18 P1-2: class expressions with nested generics / arrow types
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { cls: class Foo<T extends Array<string>> { x = cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { cls: class Foo<T extends { f: () => void }> { x = cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { cls: class Foo<T extends Array<string>> extends Base { x = cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { cls: class Foo<T extends Array<string>> { x = 1 } }[]>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Carbon R18 P2-1: generic object-literal method named `extends`
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { extends<T extends string>(x: T) { cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { x: 1, extends<T extends string>(x: T) { cond ? 1 : 2 } }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Contextual JS runtime controls
+            'res.writeHead(200, ["X", a<b, "Cache-Control", typeof super.x>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", typeof new.target>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (() => {})>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (() => ({ a: 1 }))>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of runtimeMustFlag) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R18 runtime FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R18 runtime FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R18 runtime FN failed: ${snippet}`);
+        }
+
+        const jsExtControls = [
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { handler: class CaféPolicy extends Base { static ttl = cond ? 1 : 2 } }.handler.ttl>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", 1<2> [] >(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of jsExtControls) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE', `.js R18 control failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.mjs')[0]?.id, 'INV-LEGO-SSE', `.mjs R18 control failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.cjs')[0]?.id, 'INV-LEGO-SSE', `.cjs R18 control failed: ${snippet}`);
+        }
+    });
 });
 
 
