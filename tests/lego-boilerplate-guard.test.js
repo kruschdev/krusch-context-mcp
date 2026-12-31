@@ -1172,6 +1172,85 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts generic failed: ${snippet}`);
         }
     });
+
+    await t.test('17. R10-L1 regressions: structural SSE header boundary, TS import types, and parenthesized arithmetic', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        // 1. Carbon P1 #1 & Astra P1-1: valid TS generic calls naming SSE header literals inside nested tuples
+        const nestedGenericSnippets = [
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<"Cache-Control", string>(cfg)]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<Config, "a", "b", "Cache-Control">(cfg)]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<Config, "Cache-Control", Other>(cfg)]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<["Cache-Control", "no-cache"], "Cache-Control">(cfg)]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<{"Cache-Control":"no-cache"}, "Cache-Control">(cfg, "Cache-Control")]]);'
+        ];
+        for (const snippet of nestedGenericSnippets) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw nested generic failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts nested generic failed: ${snippet}`);
+        }
+
+        // 2. Astra P1-1 inverse false-positive controls: type args must NOT be split as flat-array runtime headers
+        const inverseFalsePositiveSnippets = [
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", string>(cfg), "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<"Cache-Control", string>(cfg), "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<{"Cache-Control": "no-cache"}, "Cache-Control">(cfg), "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<["Cache-Control", "no-cache"], "Cache-Control">(cfg), "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", string>(cfg) ? "a" : "b", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of inverseFalsePositiveSnippets) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw inverse FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts inverse FP failed: ${snippet}`);
+        }
+
+        // 3. Astra P1-2 & Carbon P1 #2: TypeScript import types inside generic type args and assertions
+        const importTypeSnippets = [
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<import("./config").Config, "cache">(cfg)]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<typeof import("./config"), "cache">(cfg)]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", value] as [string, import("./config").Config]]);'
+        ];
+        for (const snippet of importTypeSnippets) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw import type failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts import type failed: ${snippet}`);
+        }
+
+        // 4. Astra P1-3: parenthesized arithmetic / logical operators with spaced `> (` suffix
+        const parenArithSnippets = [
+            'res.writeHead(200, ["X", a<(b+1), c> (0) ? "Y" : "Z", "1", "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<(b-1), c> (0) ? "Y" : "Z", "1", "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<(b||1), c> (0) ? "Y" : "Z", "1", "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);'
+        ];
+        for (const snippet of parenArithSnippets) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw paren arith failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts paren arith failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff paren arith failed: ${snippet}`);
+        }
+
+        // Valid spaced TS generic call and TS mapped type with +/- modifiers must still be accepted
+        const validTsControls = [
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<Config, "cache"> (cfg)]]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<{ +readonly [K in keyof Config]-?: Config[K] }, string>(cfg)]]);'
+        ];
+        for (const snippet of validTsControls) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts control failed: ${snippet}`);
+        }
+
+        // 5. Swallowed runtime header boundary controls (zero regression from R09)
+        const swallowedRuntimeSnippets = [
+            'res.writeHead(200, ["X", a<b, "Content-Type", c>(0)?"text/event-stream":"text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", c>(0)?"no-cache":"public", "Content-Type", "text/event-stream"]);',
+            'new Headers([a<b, ["Content-Type", "text/event-stream"], ["Cache-Control", "no-cache"], c>(0)]);'
+        ];
+        for (const snippet of swallowedRuntimeSnippets) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw swallowed failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts swallowed failed: ${snippet}`);
+        }
+    });
 });
 
 

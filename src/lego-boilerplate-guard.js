@@ -949,10 +949,104 @@ function findTopLevelColon(maskedEntry) {
     return -1;
 }
 
-const TS_PAREN_PREFIX_KEYWORDS = new Set(['new', 'readonly', 'keyof', 'typeof', 'extends', 'infer']);
-const SSE_SWALLOW_TOKEN_RE = /['"`]\s*(?:content-type|cache-control|x-accel-buffering|text\/event-stream)\b/i;
+const TS_PAREN_PREFIX_KEYWORDS = new Set(['new', 'readonly', 'keyof', 'typeof', 'extends', 'infer', 'import']);
+const TS_PRIMITIVE_TYPE_RE = /^(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)$/;
+const QUOTED_LITERAL_RE = /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/;
 
-function findBalancedTsGenericClose(masked, clean, openIdx) {
+function isPrecededByQuotedFlatArrayKey(masked, openIdx) {
+    let i = openIdx - 1;
+    while (i >= 0 && /\s/.test(masked[i])) i -= 1;
+    while (i >= 0 && /[\w$.]/.test(masked[i])) i -= 1;
+    while (i >= 0 && /\s/.test(masked[i])) i -= 1;
+    if (i < 0 || masked[i] !== ',') return false;
+    i -= 1;
+    while (i >= 0 && /\s/.test(masked[i])) i -= 1;
+    if (i < 0) return false;
+    const ch = masked[i];
+    return ch === '"' || ch === "'" || ch === '`';
+}
+
+function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, openIdx, nextIdx) {
+    if (contextKind === 'nestedPair' || contextKind === 'object' || contextKind === 'setter') {
+        return false;
+    }
+    if (topArgs.length < 3) return false;
+
+    const classifySseKey = (cleanArg) => {
+        if (!QUOTED_LITERAL_RE.test(cleanArg)) return null;
+        const k = unquoteHeaderToken(cleanArg).trim().toLowerCase();
+        if (k === 'content-type') return 'mime';
+        if (SSE_CACHE_HEADER_NAMES.has(k)) return 'cache';
+        return null;
+    };
+
+    const containerHasSseEntry = (arg) => {
+        const lead = arg.masked[0];
+        if (lead !== '{' && lead !== '[') return false;
+        const probe = [];
+        extractHeaderEntriesFromContainer(arg.masked, arg.clean, 0, probe, false);
+        return probe.length > 0;
+    };
+
+    if (contextKind === 'call') {
+        for (let k = 1; k < topArgs.length - 1; k++) {
+            if (containerHasSseEntry(topArgs[k])) return true;
+        }
+        return false;
+    }
+
+    if (contextKind === 'array') {
+        const precededByQuotedFlatKey = isPrecededByQuotedFlatArrayKey(masked, openIdx);
+        if (!precededByQuotedFlatKey) {
+            for (let k = 1; k < topArgs.length - 1; k++) {
+                if (topArgs[k].masked.startsWith('[') && containerHasSseEntry(topArgs[k])) {
+                    return true;
+                }
+            }
+        }
+
+        let postParenOp = '';
+        let postParenCleanTail = '';
+        if (nextIdx < masked.length && masked[nextIdx] === '(') {
+            const closeP = findMatchingDelim(masked, nextIdx, '(', ')');
+            if (closeP > nextIdx && masked[closeP] === ')') {
+                let p = closeP + 1;
+                while (p < masked.length && /\s/.test(masked[p])) p += 1;
+                if (p < masked.length) {
+                    if (masked[p] === '?' && masked[p + 1] !== '?' && masked[p + 1] !== '.') {
+                        postParenOp = '?';
+                    } else if (
+                        (masked[p] === '&' && masked[p + 1] === '&') ||
+                        (masked[p] === '|' && masked[p + 1] === '|') ||
+                        (masked[p] === '?' && masked[p + 1] === '?')
+                    ) {
+                        postParenOp = masked.slice(p, p + 2);
+                    }
+                    if (postParenOp) {
+                        postParenCleanTail = clean.slice(p, Math.min(clean.length, p + 96));
+                    }
+                }
+            }
+        }
+
+        for (let k = 1; k < topArgs.length - 1; k++) {
+            const kind = classifySseKey(topArgs[k].clean);
+            if (!kind) continue;
+            const valArg = topArgs[k + 1];
+            if (k + 1 < topArgs.length - 1) {
+                if (kind === 'mime' && SSE_MIME_RE.test(valArg.clean)) return true;
+                if (kind === 'cache' && QUOTED_LITERAL_RE.test(valArg.clean)) return true;
+            } else if (postParenOp) {
+                if (kind === 'mime' && SSE_MIME_RE.test(postParenCleanTail)) return true;
+                if (kind === 'cache' && !TS_PRIMITIVE_TYPE_RE.test(valArg.clean)) return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call') {
     if (openIdx <= 0) return -1;
     const isAdjacentIdent = /[\w$]/.test(masked[openIdx - 1]);
     const preSlice = masked.slice(Math.max(0, openIdx - 96), openIdx);
@@ -981,6 +1075,13 @@ function findBalancedTsGenericClose(masked, clean, openIdx) {
             ch === '.' && masked[i + 1] === '.' && masked[i + 2] === '.') {
             return -1;
         }
+        if (!isOptionalGenericCall && (pDepth > 0 || bDepth > 0) && cDepth === 0) {
+            if (ch === ';' || ch === '+' || ch === '*' || ch === '/' || ch === '%') return -1;
+            if (ch === '-' && /[\w$)\]]/.test(prevNonWs)) return -1;
+            if ((ch === '&' && masked[i + 1] === '&') || (ch === '|' && masked[i + 1] === '|')) return -1;
+            if (ch === '?' && masked[i + 1] === '?') return -1;
+            if ((ch === '=' || ch === '!') && masked[i + 1] === '=') return -1;
+        }
         if (aDepth === 1 && pDepth === 0 && bDepth === 0 && cDepth === 0) {
             if (ch === ';' || ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '%') return -1;
             if ((ch === '&' && masked[i + 1] === '&') || (ch === '|' && masked[i + 1] === '|')) return -1;
@@ -1001,7 +1102,10 @@ function findBalancedTsGenericClose(masked, clean, openIdx) {
             } else if (ch === ':') {
                 if (!hasCondQuestionAtTop) return -1;
             } else if (ch === ',') {
-                topArgs.push(masked.slice(topArgStart, i).trim());
+                topArgs.push({
+                    masked: masked.slice(topArgStart, i).trim(),
+                    clean: clean.slice(topArgStart, i).trim()
+                });
                 topArgStart = i + 1;
                 hasExtendsAtTop = false;
                 hasCondQuestionAtTop = false;
@@ -1037,7 +1141,10 @@ function findBalancedTsGenericClose(masked, clean, openIdx) {
             } else {
                 aDepth -= 1;
                 if (aDepth === 0) {
-                    topArgs.push(masked.slice(topArgStart, i).trim());
+                    topArgs.push({
+                        masked: masked.slice(topArgStart, i).trim(),
+                        clean: clean.slice(topArgStart, i).trim()
+                    });
                     if (i === openIdx + 1) return -1; // Reject empty `<>`
                     if (pDepth !== 0 || bDepth !== 0 || cDepth !== 0) return -1;
                     let nextIdx = i + 1;
@@ -1045,16 +1152,8 @@ function findBalancedTsGenericClose(masked, clean, openIdx) {
                     if (isOptionalGenericCall) {
                         return (nextIdx < masked.length && masked[nextIdx] === '(') ? i : -1;
                     }
-                    if (!isInTsTypeContext) {
-                        const cleanInner = clean.slice(openIdx + 1, i);
-                        const isQuotedArg = (arg) => /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/.test(arg);
-                        const lastIsQuoted = topArgs.length > 0 && isQuotedArg(topArgs[topArgs.length - 1]);
-                        if (
-                            SSE_SWALLOW_TOKEN_RE.test(cleanInner) &&
-                            (topArgs.length >= 3 || !lastIsQuoted || /[\[{]/.test(cleanInner))
-                        ) {
-                            return -1;
-                        }
+                    if (!isInTsTypeContext && hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, openIdx, nextIdx)) {
+                        return -1;
                     }
                     if (nextIdx >= masked.length) return i;
                     const nextCh = masked[nextIdx];
@@ -1074,7 +1173,7 @@ function findBalancedTsGenericClose(masked, clean, openIdx) {
     return -1;
 }
 
-function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList, allowTsGenerics = true) {
+function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList, allowTsGenerics = true, contextKind = 'call') {
     const args = [];
     let start = 0;
     let pDepth = 0;
@@ -1089,7 +1188,7 @@ function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList, allowTsGeneri
         else if (ch === '{') cDepth += 1;
         else if (ch === '}' && cDepth > 0) cDepth -= 1;
         else if (allowTsGenerics && ch === '<' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
-            const closeGeneric = findBalancedTsGenericClose(maskedArgList, cleanArgList, i);
+            const closeGeneric = findBalancedTsGenericClose(maskedArgList, cleanArgList, i, contextKind);
             if (closeGeneric > i) {
                 i = closeGeneric;
                 continue;
@@ -1123,7 +1222,7 @@ function recordHeaderPairEntry(out, rawKey, valClean, absStart, absEnd) {
     }
 }
 
-const TS_TYPE_PREFIX_KEYWORDS = new Set(['readonly', 'keyof', 'typeof', 'infer', 'unique', 'new', 'abstract']);
+const TS_TYPE_PREFIX_KEYWORDS = new Set(['readonly', 'keyof', 'typeof', 'infer', 'unique', 'new', 'abstract', 'import']);
 
 function isBalancedTsTypeSuffix(trailingMasked) {
     const s = String(trailingMasked || '').trim();
@@ -1241,7 +1340,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
         const bodyMasked = maskedText.slice(trimmedStart + 1, bodyEnd);
         const bodyClean = cleanText.slice(trimmedStart + 1, bodyEnd);
         const bodyAbsOffset = baseOffset + trimmedStart + 1;
-        const entries = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean, allowTsGenerics);
+        const entries = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean, allowTsGenerics, 'object');
         for (const entry of entries) {
             const colonIdx = findTopLevelColon(entry.masked);
             if (colonIdx === -1) continue;
@@ -1265,7 +1364,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
         const bodyMasked = maskedText.slice(trimmedStart + 1, bodyEnd);
         const bodyClean = cleanText.slice(trimmedStart + 1, bodyEnd);
         const bodyAbsOffset = baseOffset + trimmedStart + 1;
-        const items = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean, allowTsGenerics);
+        const items = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean, allowTsGenerics, 'array');
         const nonEmptyItems = items.filter((item) => item.masked.trim() || item.clean.trim());
         const nonSpreadItems = nonEmptyItems.filter((item) => !item.masked.trimStart().startsWith('...'));
         const parseNestedHeaderPair = (item) => {
@@ -1279,7 +1378,8 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
             const pairArgs = splitTopLevelArgsWithOffsets(
                 item.masked.slice(lead + 1, pairCloseRel),
                 item.clean.slice(lead + 1, pairCloseRel),
-                allowTsGenerics
+                allowTsGenerics,
+                'nestedPair'
             ).filter((arg) => arg.masked.trim() || arg.clean.trim());
             if (pairArgs.length !== 2) return null;
             const absStart = bodyAbsOffset + item.offset + lead;
@@ -1490,7 +1590,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
             const maskedBody = slice.maskedText.slice(1, slice.maskedText.endsWith(')') ? -1 : slice.maskedText.length);
             const cleanBody = slice.cleanText.slice(1, slice.maskedText.endsWith(')') ? -1 : slice.cleanText.length);
             const bodyAbsOffset = slice.payloadStartOffset + 1;
-            const callArgs = splitTopLevelArgsWithOffsets(maskedBody, cleanBody, allowTsGenerics);
+            const callArgs = splitTopLevelArgsWithOffsets(maskedBody, cleanBody, allowTsGenerics, slice.kind === 'setter' ? 'setter' : 'call');
             if (slice.kind === 'setter' && callArgs.length >= 2) {
                 const absStart = bodyAbsOffset + callArgs[0].offset;
                 const valEnd = callArgs[1].offset + Math.max(0, callArgs[1].clean.trimEnd().length - 1);
