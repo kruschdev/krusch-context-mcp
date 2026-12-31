@@ -686,6 +686,59 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         assert.equal(dbFindings.length, 1);
         assert.equal(dbFindings[0].id, 'INV-LEGO-DB');
     });
+
+    await t.test('9. R02-L1 regressions: assigned SSE headers, Python indexed headers, unrelated header additions & React signal removal', () => {
+        // Astra #9: Assigned header object and Python indexed header writes
+        const assignedSse = [
+            'const streamHeaders = {"Content-Type":"text/event-stream","Cache-Control":"no-cache"};',
+            'res.writeHead(200, streamHeaders);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(assignedSse, 'src/stream.js')[0]?.id, 'INV-LEGO-SSE');
+
+        const pyIndexedSse = [
+            'def stream(response):',
+            '    response.headers["Content-Type"] = "text/event-stream"',
+            '    response.headers["Cache-Control"] = "no-cache"'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(pyIndexedSse, 'app/stream.py')[0]?.id, 'INV-LEGO-SSE');
+
+        const pyCompareOnly = [
+            'def check(response):',
+            '    return response.headers["Content-Type"] == "text/event-stream" and response.headers["Cache-Control"] == "no-cache"'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(pyCompareOnly, 'app/check.py'), []);
+
+        // Astra #10: Adding only Access-Control-Allow-Origin inside existing SSE writeHead must NOT fire
+        const unrelatedHeaderDiff = [
+            'diff --git a/src/sse.js b/src/sse.js',
+            '--- a/src/sse.js',
+            '+++ b/src/sse.js',
+            '@@ -1,5 +1,6 @@',
+            ' res.writeHead(200, {',
+            '   "Content-Type": "text/event-stream",',
+            '   "Cache-Control": "no-cache",',
+            '+  "Access-Control-Allow-Origin": origin,',
+            ' });'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(unrelatedHeaderDiff), []);
+
+        // Astra #11: Replacing signal: ctrl.signal with method: "GET" inside unchanged multiline useEffect + fetch must fire
+        const removedSignalDiff = [
+            'diff --git a/src/Panel.jsx b/src/Panel.jsx',
+            '--- a/src/Panel.jsx',
+            '+++ b/src/Panel.jsx',
+            '@@ -1,5 +1,5 @@',
+            ' useEffect(() => {',
+            '   fetch("/api/items", {',
+            '-    signal: ctrl.signal,',
+            '+    method: "GET",',
+            '   });',
+            ' }, []);'
+        ].join('\n');
+        const removedSignalFindings = detectHandRolledBoilerplate(removedSignalDiff);
+        assert.equal(removedSignalFindings.length, 1);
+        assert.equal(removedSignalFindings[0].id, 'INV-LEGO-REACT-FETCH');
+    });
 });
 
 

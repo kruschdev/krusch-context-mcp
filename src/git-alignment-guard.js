@@ -481,8 +481,11 @@ export function resolvePreEditSnippetRanges(currentFileText, snippetText) {
         }
         const minLen = Math.min(curLines.length, nextLines.length);
         const isPlausibleFullFile =
-            nextLines.length >= Math.floor(curLines.length * 0.5) &&
-            ((head > 0 && tail > 0) || (head + tail) >= Math.max(2, Math.floor(minLen * 0.25)));
+            (nextLines.length === curLines.length && (head > 0 || tail > 0)) ||
+            (
+                nextLines.length >= Math.floor(curLines.length * 0.5) &&
+                ((head > 0 && tail > 0) || (head + tail) >= Math.max(2, Math.floor(minLen * 0.25)))
+            );
         if (isPlausibleFullFile) {
             const endLine = curLines.length - tail;
             if (endLine >= head + 1) {
@@ -765,10 +768,22 @@ export function extractProjectCoChangeRules({ projectDb, ruleWeights = new Map()
 
     try {
         const nugHasProject = hasTableColumn(projectDb, 'ide_agent_nuggets', 'project');
+        const nugHasUpdatedAt = hasTableColumn(projectDb, 'ide_agent_nuggets', 'updated_at');
         const nugScope = projectScopeClause(targetProject);
-        const nugRows = (nugHasProject && targetProject)
-            ? projectDb.prepare(`SELECT key, value FROM ide_agent_nuggets WHERE LOWER(key) LIKE 'cochange:%' AND ${nugScope.sql}`).all(...nugScope.params)
-            : projectDb.prepare(`SELECT key, value FROM ide_agent_nuggets WHERE LOWER(key) LIKE 'cochange:%'`).all();
+        const nugOrder = nugHasProject
+            ? `CASE WHEN project IS NULL THEN 1 ELSE 0 END ASC, ${nugHasUpdatedAt ? 'updated_at DESC, ' : ''}rowid DESC`
+            : `${nugHasUpdatedAt ? 'updated_at DESC, ' : ''}rowid DESC`;
+        const rawNugRows = nugHasProject
+            ? projectDb.prepare(`SELECT key, value FROM ide_agent_nuggets WHERE LOWER(key) LIKE 'cochange:%' AND ${nugScope.sql} ORDER BY ${nugOrder}`).all(...nugScope.params)
+            : projectDb.prepare(`SELECT key, value FROM ide_agent_nuggets WHERE LOWER(key) LIKE 'cochange:%' ORDER BY ${nugOrder}`).all();
+        const seenNugKeys = new Set();
+        const nugRows = [];
+        for (const row of rawNugRows) {
+            const normKey = String(row.key || '').toLowerCase();
+            if (seenNugKeys.has(normKey)) continue;
+            seenNugKeys.add(normKey);
+            nugRows.push(row);
+        }
         for (const n of nugRows) {
             const weight = lookupWeightedRule(ruleWeights, 'nug', n.key);
             if (weight <= 0.2) continue;
@@ -794,7 +809,7 @@ export function extractProjectCoChangeRules({ projectDb, ruleWeights = new Map()
     try {
         const memHasProject = hasTableColumn(projectDb, 'ide_agent_memory', 'project');
         const memScope = projectScopeClause(targetProject);
-        const memRows = (memHasProject && targetProject)
+        const memRows = memHasProject
             ? projectDb.prepare(`
                 SELECT id, category, content, tags, provenance
                 FROM ide_agent_memory
@@ -911,14 +926,21 @@ function parseCoChangeMemoryRow(row) {
         }
     }
 
+    const hasWhenTag = sawWhenMarker;
+    const hasRequireTag = sawRequireMarker;
+
     const content = String(row.content || '');
     const hasExplicitCoChangeMarker =
         tags.some((t) => /^co-?change$/i.test(t.trim())) ||
         /\bco-?change\b/i.test(content);
     if (whenGlobs.length === 0 || requireGlobs.length === 0) {
         const cliFlags = extractCliCoChangeFlags(content);
+        const completesOppositeTag =
+            (hasWhenTag && cliFlags.sawRequireMarker) ||
+            (hasRequireTag && cliFlags.sawWhenMarker);
         const allowCliFlags =
             (cliFlags.sawWhenMarker && cliFlags.sawRequireMarker) ||
+            completesOppositeTag ||
             hasExplicitCoChangeMarker;
         if (allowCliFlags) {
             if (cliFlags.sawWhenMarker) sawWhenMarker = true;
@@ -1570,7 +1592,7 @@ export function findBlamedDiffMemories(codeOrDiff, {
     try {
         const memHasProject = hasTableColumn(projectDb, 'ide_agent_memory', 'project');
         const memScope = projectScopeClause(targetProject);
-        rows = (memHasProject && targetProject)
+        rows = memHasProject
             ? projectDb.prepare(`
                 SELECT id, category, status, content, tags, provenance, project
                 FROM ide_agent_memory
@@ -1650,11 +1672,16 @@ export function findBlamedDiffMemories(codeOrDiff, {
 
             // 2. Provenance file + overlapping line-span match on blamed old hunk (only when blame succeeded)
             if (entry.commits.size > 0 && prov?.file && Number.isInteger(prov.start_line)) {
+                const isAbsProv = path.isAbsolute(unquoteGitPath(prov.file));
                 const provNorm = normalizeRepoOrAbsPath(prov.file, gitCtx);
                 const fileMatches = provNorm && (
-                    provNorm === entry.gitRelPath ||
-                    entry.gitRelPath.endsWith('/' + provNorm) ||
-                    provNorm.endsWith('/' + entry.gitRelPath)
+                    isAbsProv
+                        ? provNorm === entry.gitRelPath
+                        : (
+                            provNorm === entry.gitRelPath ||
+                            entry.gitRelPath.endsWith('/' + provNorm) ||
+                            provNorm.endsWith('/' + entry.gitRelPath)
+                        )
                 );
                 if (fileMatches) {
                     const pStart = prov.start_line;
@@ -1788,10 +1815,14 @@ function resolveTerminalReplacement(rowId, byIdMap) {
  */
 function isCodeReRatifiedByReplacement(oldProv, replProv, gitCtx = null) {
     if (!oldProv?.file || !replProv?.file) return false;
+    const oldIsAbs = path.isAbsolute(unquoteGitPath(oldProv.file));
+    const replIsAbs = path.isAbsolute(unquoteGitPath(replProv.file));
     const oldFile = normalizeRepoOrAbsPath(oldProv.file, gitCtx);
     const replFile = normalizeRepoOrAbsPath(replProv.file, gitCtx);
     if (!oldFile || !replFile) return false;
-    const sameFile = oldFile === replFile || oldFile.endsWith('/' + replFile) || replFile.endsWith('/' + oldFile);
+    const sameFile = (oldIsAbs || replIsAbs)
+        ? oldFile === replFile
+        : (oldFile === replFile || oldFile.endsWith('/' + replFile) || replFile.endsWith('/' + oldFile));
     if (!sameFile) return false;
 
     if (oldProv.anchor_hash && replProv.anchor_hash && oldProv.anchor_hash === replProv.anchor_hash) {
@@ -1831,7 +1862,7 @@ export function scanSupersededStaleCode({
     try {
         const memHasProject = hasTableColumn(projectDb, 'ide_agent_memory', 'project');
         const memScope = projectScopeClause(targetProject);
-        rows = (memHasProject && targetProject)
+        rows = memHasProject
             ? projectDb.prepare(`
                 SELECT id, category, content, status, superseded_by, provenance, project
                 FROM ide_agent_memory

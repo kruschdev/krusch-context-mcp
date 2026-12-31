@@ -732,4 +732,121 @@ test('Zero-LLM Git & Co-Change Alignment Guards (INV-ALIGN-BLAME-01 / STALE-02 /
         assert.equal(gitErrRes.scanIncomplete, true);
         assert.ok(gitErrRes.scanErrorCount >= 1);
     });
+
+    await t.test('R02-L1 regressions: falsy targetProject isolation, nugget overrides, mixed tag/CLI cochange, exact abs paths & 2-line file ranges', async () => {
+        const {
+            extractProjectCoChangeRules,
+            findBlamedDiffMemories,
+            scanSupersededStaleCode
+        } = await import('../src/git-alignment-guard.js');
+        const { DatabaseSync } = await import('node:sqlite');
+
+        // Carbon #1: Falsy targetProject on shared SQLite DB must scope to project IS NULL only
+        const isoDb = new DatabaseSync(':memory:');
+        try {
+            isoDb.exec(`
+                CREATE TABLE ide_agent_nuggets (
+                    key TEXT,
+                    project TEXT,
+                    value TEXT,
+                    kind TEXT,
+                    updated_at TEXT
+                );
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    status TEXT,
+                    superseded_by INTEGER,
+                    provenance TEXT
+                );
+            `);
+            isoDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, updated_at) VALUES ('cochange:projA', 'projA', 'when: src/** | require: docs/a.md', 'project', '2026-01-01')`).run();
+            isoDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, updated_at) VALUES ('cochange:global', NULL, 'when: src/** | require: docs/g.md', 'global', '2026-01-01')`).run();
+            isoDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status) VALUES ('projA', 'invariant', 'ProjA rule --when src/** --require docs/ma.md', '[]', 'ACTIVE')`).run();
+            isoDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status) VALUES (NULL, 'invariant', 'Global rule --when src/** --require docs/mg.md', '[]', 'ACTIVE')`).run();
+
+            const nullScoped = extractProjectCoChangeRules({ projectDb: isoDb, targetProject: null });
+            assert.deepEqual(nullScoped.rules.map((r) => String(r.id)).sort(), ['2', 'cochange:global']);
+
+            // Astra #2: Project override wins over global cochange nugget with same key
+            isoDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, updated_at) VALUES ('cochange:docs', NULL, 'when: src/** | require: docs/global.md', 'global', '2026-01-01')`).run();
+            isoDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, updated_at) VALUES ('cochange:docs', 'projA', 'when: src/** | require: docs/local.md', 'project', '2026-01-02')`).run();
+            const projScoped = extractProjectCoChangeRules({ projectDb: isoDb, targetProject: 'projA' });
+            const docsRules = projScoped.rules.filter((r) => r.id === 'cochange:docs');
+            assert.equal(docsRules.length, 1);
+            assert.deepEqual(docsRules[0].requireGlobs, ['docs/local.md']);
+
+            // Astra #7: Mixed tag + CLI flag completion works for both directions
+            isoDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status) VALUES ('projA', 'invariant', 'Also update --require docs/mixed1.md', '["when:src/**"]', 'ACTIVE')`).run();
+            isoDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, tags, status) VALUES ('projA', 'invariant', 'Triggered for --when lib/**', '["require:docs/mixed2.md"]', 'ACTIVE')`).run();
+            const mixedRes = extractProjectCoChangeRules({ projectDb: isoDb, targetProject: 'projA' });
+            assert.equal(mixedRes.malformedRules.length, 0, `Unexpected malformed rules: ${JSON.stringify(mixedRes.malformedRules)}`);
+            assert.ok(mixedRes.rules.some((r) => r.requireGlobs.includes('docs/mixed1.md') && r.whenGlobs.includes('src/**')));
+            assert.ok(mixedRes.rules.some((r) => r.requireGlobs.includes('docs/mixed2.md') && r.whenGlobs.includes('lib/**')));
+
+            // Carbon #1: falsy targetProject on stale-code scan excludes named project rows
+            const staleSha = 'e'.repeat(40);
+            const projOld = isoDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES ('projA', 'decision', 'ProjA old', 'SUPERSEDED', ?)`).run(JSON.stringify({ file: 'src/a.js', commit: staleSha })).lastInsertRowid;
+            const projNew = isoDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, status) VALUES ('projA', 'decision', 'ProjA new', 'ACTIVE')`).run().lastInsertRowid;
+            isoDb.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(projNew, projOld);
+            const nullStale = scanSupersededStaleCode({ targetProject: null, projectDb: isoDb });
+            assert.equal(nullStale.scanErrorCount, 0, 'falsy targetProject must not leak named-project superseded rows');
+            assert.equal(nullStale.findings.length, 0);
+        } finally {
+            isoDb.close();
+        }
+
+        // Astra #8: Absolute <repo>/src/index.js must NOT match packages/app/src/index.js
+        const nestedDir = path.join(repoDir, 'packages', 'app', 'src');
+        fs.mkdirSync(nestedDir, { recursive: true });
+        fs.writeFileSync(path.join(repoDir, 'src', 'index.js'), 'export const root = 1;\n');
+        fs.writeFileSync(path.join(nestedDir, 'index.js'), 'export const nested = 1;\n');
+        execFileSync('git', ['add', 'src/index.js', 'packages/app/src/index.js'], { cwd: repoDir });
+        execFileSync('git', ['commit', '-m', 'add root and nested index'], { cwd: repoDir });
+
+        const { getProjectDb } = await import('../src/sqlite-engine.js');
+        const db = await getProjectDb(projName);
+        const absRootIndex = path.join(repoDir, 'src', 'index.js');
+        db.prepare(
+            `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'invariant', 'ROOT_INDEX_ABS_RULE_R02', 'ACTIVE', ?)`
+        ).run(projName, JSON.stringify({ file: absRootIndex, start_line: 1, end_line: 1 }));
+        const nestedDiff = [
+            'diff --git a/packages/app/src/index.js b/packages/app/src/index.js',
+            '--- a/packages/app/src/index.js',
+            '+++ b/packages/app/src/index.js',
+            '@@ -1 +1 @@',
+            '-export const nested = 1;',
+            '+export const nested = 2;'
+        ].join('\n');
+        const blameNested = findBlamedDiffMemories(nestedDiff, { targetProject: projName, projectDb: db });
+        assert.equal(blameNested.some((m) => m.content.includes('ROOT_INDEX_ABS_RULE_R02')), false, 'Absolute root path must not match nested file');
+
+        // Astra #8: Re-ratification also requires exact match when either path is absolute
+        const ratSha = 'f'.repeat(40);
+        const oldId = db.prepare(
+            `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Old root index decision', 'SUPERSEDED', ?)`
+        ).run(projName, JSON.stringify({ file: absRootIndex, start_line: 1, end_line: 1, quoted_sentence: 'export const shared = 1;', commit: ratSha })).lastInsertRowid;
+        const replId = db.prepare(
+            `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'New nested index decision', 'ACTIVE', ?)`
+        ).run(projName, JSON.stringify({ file: 'packages/app/src/index.js', start_line: 1, end_line: 1, quoted_sentence: 'export const shared = 1;' })).lastInsertRowid;
+        db.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(replId, oldId);
+        const ratRes = scanSupersededStaleCode({
+            targetProject: projName,
+            projectDb: db,
+            runGit: (args) => {
+                if (args[0] === 'show') return 'export const shared = 1;\n';
+                if (args[0] === 'blame') return `${ratSha} 1 1 1\nsummary old\n`;
+                return '';
+            }
+        });
+        assert.ok(ratRes.findings.some((f) => f.supersededId === oldId), 'Nested file must not re-ratify absolute root file');
+
+        // Astra #12: 2-line equal-length full-file replacement blames line 2 (not line 1)
+        const twoLineFile = 'export const port = 80;\nexport const limit = 5;';
+        const twoLineNext = 'export const port = 80;\nexport const limit = 10;';
+        assert.deepEqual(resolvePreEditSnippetRanges(twoLineFile, twoLineNext), [[2, 2]]);
+    });
 });

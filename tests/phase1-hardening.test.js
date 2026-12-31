@@ -738,6 +738,109 @@ test('Phase 1 Production Hardening Suite (Zero-GPU Offline, Token Budget, Hybrid
     }
   });
 
+  await t.test('7. R02-L1 regressions: project-over-global nugget winners & external SQLite tx feedback rollback', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r02-l1-phase1-'));
+    const prevSqlite = process.env.SQLITE_PATH;
+    const prevHomelab = process.env.HOMELAB_PATH;
+    const dbPath = path.join(tmpRoot, 'shared.db');
+    try {
+      process.env.SQLITE_PATH = dbPath;
+      process.env.HOMELAB_PATH = tmpRoot;
+      const projA = 'r02_shared_proj_a';
+      const repoA = path.join(tmpRoot, 'projects', projA);
+      fs.mkdirSync(path.join(repoA, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(repoA, 'src', 'app.js'), 'export const v = 1;\n');
+
+      const db = await getProjectDb(projA);
+      // Astra #2: Global cochange:docs requires docs/global.md, project override requires docs/local.md
+      db.prepare(
+        `INSERT INTO ide_agent_nuggets (project, key, value, kind, updated_at) VALUES (NULL, 'cochange:docs', 'when: src/** | require: docs/global.md', 'global', '2026-01-01T00:00:00Z')`
+      ).run();
+      db.prepare(
+        `INSERT INTO ide_agent_nuggets (project, key, value, kind, updated_at) VALUES (?, 'cochange:docs', 'when: src/** | require: docs/local.md', 'project', '2026-01-02T00:00:00Z')`
+      ).run(projA);
+
+      // Ordinary same-key nugget: project value must win without duplicate global finding
+      db.prepare(
+        `INSERT INTO ide_agent_nuggets (project, key, value, kind, updated_at) VALUES (NULL, 'retry-policy', 'GLOBAL_RETRY_VALUE_R02 backoff 5s', 'global', '2026-01-01T00:00:00Z')`
+      ).run();
+      db.prepare(
+        `INSERT INTO ide_agent_nuggets (project, key, value, kind, updated_at) VALUES (?, 'retry-policy', 'PROJECT_RETRY_VALUE_R02 backoff 100ms', 'project', '2026-01-02T00:00:00Z')`
+      ).run(projA);
+
+      const satisfiedDiff = [
+        'diff --git a/src/app.js b/src/app.js',
+        '--- a/src/app.js',
+        '+++ b/src/app.js',
+        '@@ -1 +1 @@',
+        '-export const v = 1;',
+        '+export const v = 2;',
+        'diff --git a/docs/local.md b/docs/local.md',
+        '--- a/docs/local.md',
+        '+++ b/docs/local.md',
+        '@@ -1 +1 @@',
+        '-old',
+        '+new'
+      ].join('\n');
+      const coRes = await handleProactiveNudge({
+        trigger: 'pre_commit',
+        project: projA,
+        code: satisfiedDiff
+      });
+      const coText = coRes?.content?.[0]?.text || '';
+      assert.doesNotMatch(coText, /docs\/global\.md/, 'Project cochange:docs override must supersede global rule');
+
+      const ordRes = await handleProactiveNudge({
+        trigger: 'pre_commit',
+        project: projA,
+        code: 'const retry = "retry-policy backoff";'
+      });
+      const ordText = ordRes?.content?.[0]?.text || '';
+      assert.match(ordText, /PROJECT_RETRY_VALUE_R02/);
+      assert.doesNotMatch(ordText, /GLOBAL_RETRY_VALUE_R02/);
+
+      // Astra #6: Feedback recorded inside an external SQLite tx that rolls back must NOT poison idempotency cache
+      const { recordNudgeFeedback } = await import('../src/proactive-engine.js');
+      const idemKey = 'idem-outer-tx-rollback-r02';
+      db.exec('BEGIN IMMEDIATE');
+      const inTxRes = await recordNudgeFeedback({
+        project: projA,
+        rule_id: 'mem:777',
+        feedback: 'false_positive',
+        idempotency_key: idemKey,
+        getDbFn: async () => db
+      });
+      assert.equal(inTxRes.isError, undefined);
+      db.exec('ROLLBACK');
+
+      const countAfterRollback = db.prepare(
+        `SELECT COUNT(*) AS cnt FROM auditor_feedback WHERE project = ? AND rule_id = 'mem:777'`
+      ).get(projA).cnt;
+      assert.equal(countAfterRollback, 0);
+
+      const retryRes = await recordNudgeFeedback({
+        project: projA,
+        rule_id: 'mem:777',
+        feedback: 'false_positive',
+        idempotency_key: idemKey,
+        getDbFn: async () => db
+      });
+      assert.equal(retryRes.isError, undefined);
+      assert.doesNotMatch(retryRes.content[0].text, /idempotent replay/i);
+      const countAfterRetry = db.prepare(
+        `SELECT COUNT(*) AS cnt FROM auditor_feedback WHERE project = ? AND rule_id = 'mem:777'`
+      ).get(projA).cnt;
+      assert.equal(countAfterRetry, 1, 'Retry after outer transaction rollback must persist feedback');
+    } finally {
+      closeAllDatabases();
+      if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+      else process.env.SQLITE_PATH = prevSqlite;
+      if (prevHomelab === undefined) delete process.env.HOMELAB_PATH;
+      else process.env.HOMELAB_PATH = prevHomelab;
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   t.after(async () => {
     closeAllDatabases();
     for (const proj of createdProjects) {

@@ -896,6 +896,24 @@ test('R01-L1 regressions: fleet cache isolation, OpenRouter BGE chunk bounds, an
         assert.ok(Array.isArray(openRouterRes));
         assert.ok(sentLens.length >= 2, `Expected 1500-char OpenRouter input to chunk for bge-large, got lens=${JSON.stringify(sentLens)}`);
         assert.ok(sentLens.every((len) => len <= 1100), `Expected all OpenRouter bge-large chunks <= 1100 chars, got ${JSON.stringify(sentLens)}`);
+
+        // 4. R02-L1 Astra #13: Query prefix deducted before slicing & explicit options.model cannot bypass OpenRouter BGE bounds
+        clearEmbeddingCache();
+        sentLens.length = 0;
+        const openRouterQueryRes = await getChunkedCentroidEmbedding('Q'.repeat(1500), undefined, { mode: 'query' });
+        assert.ok(Array.isArray(openRouterQueryRes));
+        assert.ok(sentLens.length >= 2, `Expected 1500-char OpenRouter query to chunk, got lens=${JSON.stringify(sentLens)}`);
+        assert.ok(sentLens.every((len) => len <= 1100), `Expected all OpenRouter bge-large query payloads <= 1100 chars, got ${JSON.stringify(sentLens)}`);
+
+        clearEmbeddingCache();
+        sentLens.length = 0;
+        const openRouterOverrideRes = await getChunkedCentroidEmbedding('M'.repeat(1500), undefined, {
+            mode: 'query',
+            model: 'snowflake-arctic-embed2'
+        });
+        assert.ok(Array.isArray(openRouterOverrideRes));
+        assert.ok(sentLens.length >= 2, `Expected explicit model arg not to bypass OpenRouter BGE chunking, got lens=${JSON.stringify(sentLens)}`);
+        assert.ok(sentLens.every((len) => len <= 1100), `Expected all OpenRouter bge-large payloads <= 1100 chars even with explicit model option, got ${JSON.stringify(sentLens)}`);
     } finally {
         ollamaQueue.concurrency = origConcurrency;
         globalThis.fetch = originalFetch;

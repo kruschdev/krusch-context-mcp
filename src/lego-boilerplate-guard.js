@@ -839,27 +839,54 @@ function hasExecutableModuleImport(maskedSource, cleanSource, specifierPattern) 
 
 function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, addedLineSet) {
     if (!maskedSurviving || !cleanSurviving) return false;
-    const siteRe = /(?:\b(?:writeHead|setHeader|new\s+Headers|new\s+Response|StreamingResponse|Response)\s*\(|\.(?:set|append)\s*\(|\bheaders\s*[:=]\s*[\[{])/gi;
+    const siteRe = /(?:\b(?:writeHead|setHeader|new\s+Headers|new\s+Response|StreamingResponse|Response)\s*\(|\.(?:set|append|update)\s*\(|\b[\w$]*headers[\w$]*\s*[:=]\s*[\[{]|\b[\w$]*headers[\w$]*\s*\[[^\]\n]+\]\s*=(?!=))/gi;
     const lineStarts = addedLineSet ? buildLineStarts(maskedSurviving) : null;
     const slices = [];
     let m;
     while ((m = siteRe.exec(maskedSurviving)) !== null) {
-        const opener = m[0][m[0].length - 1];
-        const openIdx = m.index + m[0].length - 1;
-        const closeCh = opener === '(' ? ')' : (opener === '{' ? '}' : ']');
-        const closeIdx = findMatchingDelim(maskedSurviving, openIdx, opener, closeCh);
+        const matched = m[0];
+        const opener = matched[matched.length - 1];
+        let closeIdx;
+        if (opener === '=') {
+            const nlIdx = maskedSurviving.indexOf('\n', m.index + matched.length);
+            const semiIdx = maskedSurviving.indexOf(';', m.index + matched.length);
+            const candidates = [nlIdx, semiIdx].filter((idx) => idx !== -1);
+            closeIdx = candidates.length > 0 ? Math.min(...candidates) - 1 : maskedSurviving.length - 1;
+            if (closeIdx < m.index) closeIdx = m.index + matched.length - 1;
+        } else {
+            const openIdx = m.index + matched.length - 1;
+            const closeCh = opener === '(' ? ')' : (opener === '{' ? '}' : ']');
+            closeIdx = findMatchingDelim(maskedSurviving, openIdx, opener, closeCh);
+        }
         const text = cleanSurviving.slice(m.index, closeIdx + 1);
-        const startLine = lineStarts ? lineNumberForOffset(lineStarts, m.index) : 0;
-        const endLine = lineStarts ? lineNumberForOffset(lineStarts, closeIdx) : 0;
-        const overlapsAdded = !addedLineSet || rangeOverlapsAddedLines(addedLineSet, startLine, endLine);
-        slices.push({ text, overlapsAdded });
+        slices.push({ text, startOffset: m.index });
     }
     if (slices.length === 0) return false;
     const combined = slices.map((s) => s.text).join('\n');
     if (!SSE_MIME_RE.test(combined) || !SSE_BUFFER_OR_CACHE_RE.test(combined)) {
         return false;
     }
-    return slices.some((s) => s.overlapsAdded && (SSE_MIME_RE.test(s.text) || SSE_BUFFER_OR_CACHE_RE.test(s.text)));
+    if (!addedLineSet) return true;
+    const tokenRes = [
+        new RegExp(SSE_MIME_RE.source, 'gi'),
+        new RegExp(SSE_BUFFER_OR_CACHE_RE.source, 'gi')
+    ];
+    for (const slice of slices) {
+        for (const tokenRe of tokenRes) {
+            tokenRe.lastIndex = 0;
+            let tm;
+            while ((tm = tokenRe.exec(slice.text)) !== null) {
+                const absStart = slice.startOffset + tm.index;
+                const absEnd = absStart + Math.max(0, tm[0].length - 1);
+                const startLine = lineNumberForOffset(lineStarts, absStart);
+                const endLine = lineNumberForOffset(lineStarts, absEnd);
+                if (rangeOverlapsAddedLines(addedLineSet, startLine, endLine)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 function hasPythonToolkitImport(docMaskedSource, modulePattern, symbolPattern = null) {
@@ -1086,11 +1113,6 @@ const BOILERPLATE_RULES = [
                 hasExecutableModuleImport(maskedSurviving, survivingCode, REACT_TOOLKIT_SPEC) ||
                 (hasExecutableModuleImport(maskedSurviving, survivingCode, TOOLKIT_JS_ROOT_SPEC) && REACT_TOOLKIT_SYMBOLS_RE.test(maskedSurviving));
             if (hasToolkitReact) return false;
-
-            const addedTrigger =
-                REACT_USE_EFFECT_RE.test(maskedAdded) ||
-                REACT_RAW_FETCH_RE.test(maskedAdded);
-            if (!addedTrigger) return false;
 
             return hasUnabortedFetchInsideUseEffect(maskedSurviving, survivingCode, addedLineSet);
         }

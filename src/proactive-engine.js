@@ -577,6 +577,12 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, idempote
             const db = await getDbFn(targetProject);
             if (db) {
                 const legacyId = legacyRuleIdFromNormalized(normalizedRuleId);
+                let hasExternalTx = false;
+                try {
+                    hasExternalTx = Boolean(db?.isTransaction);
+                } catch {
+                    hasExternalTx = false;
+                }
                 withTransaction(db, () => {
                     if (cleanIdemKey && _seenFeedbackIdempotencyKeys.has(cleanIdemKey)) {
                         isReplay = true;
@@ -597,7 +603,7 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, idempote
                         VALUES (?, ?, ?, ?)
                     `).run(targetProject, normalizedRuleId, cleanFeedback, newWeight);
                 });
-                if (!isReplay && cleanIdemKey) {
+                if (!isReplay && cleanIdemKey && !hasExternalTx) {
                     if (_seenFeedbackIdempotencyKeys.size >= MAX_SEEN_IDEMPOTENCY_KEYS) {
                         const firstKey = _seenFeedbackIdempotencyKeys.values().next().value;
                         _seenFeedbackIdempotencyKeys.delete(firstKey);
@@ -800,12 +806,20 @@ export async function handleProactiveNudge({
 
                 // Add active nuggets (excluding structured cochange:* rules evaluated deterministically in step 3c)
                 const nugHasProject = hasTableColumn(projectDb, 'ide_agent_nuggets', 'project');
+                const nugHasUpdatedAt = hasTableColumn(projectDb, 'ide_agent_nuggets', 'updated_at');
                 const nugScope = projectScopeClause(targetProject);
-                const nugs = nugHasProject
-                    ? projectDb.prepare(`SELECT key, value, embedding FROM ide_agent_nuggets WHERE ${nugScope.sql}`).all(...nugScope.params)
-                    : projectDb.prepare(`SELECT key, value, embedding FROM ide_agent_nuggets`).all();
-                for (const n of nugs) {
-                    if (/^cochange:/i.test(String(n.key || ''))) continue;
+                const nugOrder = nugHasProject
+                    ? `CASE WHEN project IS NULL THEN 1 ELSE 0 END ASC, ${nugHasUpdatedAt ? 'updated_at DESC, ' : ''}rowid DESC`
+                    : `${nugHasUpdatedAt ? 'updated_at DESC, ' : ''}rowid DESC`;
+                const rawNugs = nugHasProject
+                    ? projectDb.prepare(`SELECT key, value, embedding FROM ide_agent_nuggets WHERE ${nugScope.sql} ORDER BY ${nugOrder}`).all(...nugScope.params)
+                    : projectDb.prepare(`SELECT key, value, embedding FROM ide_agent_nuggets ORDER BY ${nugOrder}`).all();
+                const seenNugKeys = new Set();
+                for (const n of rawNugs) {
+                    const keyStr = String(n.key || '');
+                    if (seenNugKeys.has(keyStr)) continue;
+                    seenNugKeys.add(keyStr);
+                    if (/^cochange:/i.test(keyStr)) continue;
                     const ruleKey = `nug:${n.key}`;
                     const weight = lookupRuleWeight(ruleWeights, ruleKey, n.key);
                     if (weight > 0.2) {

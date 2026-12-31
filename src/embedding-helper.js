@@ -484,6 +484,26 @@ export function validateVectorDimension(vector, context = 'Embedding') {
     return vector;
 }
 
+function _resolveEffectiveEmbeddingModel() {
+    const rawCustomUrl = (typeof process.env.EMBEDDING_URL === 'string' && process.env.EMBEDDING_URL.trim())
+        ? process.env.EMBEDDING_URL.trim()
+        : null;
+    const openrouterKey = (typeof process.env.OPENROUTER_API_KEY === 'string' && process.env.OPENROUTER_API_KEY.trim())
+        ? process.env.OPENROUTER_API_KEY.trim()
+        : null;
+    const customUrl = rawCustomUrl || (openrouterKey ? 'https://openrouter.ai/api/v1/embeddings' : null);
+    const targetIsOpenRouter = isOpenRouterUrl(customUrl);
+    const rawModel = (typeof process.env.EMBED_MODEL === 'string' && process.env.EMBED_MODEL.trim())
+        ? process.env.EMBED_MODEL.trim()
+        : ((typeof process.env.EMBEDDING_MODEL === 'string' && process.env.EMBEDDING_MODEL.trim())
+            ? process.env.EMBEDDING_MODEL.trim()
+            : null);
+    const isLocalDefault = _isLocalDefaultModel(rawModel);
+    return (targetIsOpenRouter && isLocalDefault)
+        ? 'baai/bge-large-en-v1.5'
+        : (rawModel || 'snowflake-arctic-embed2');
+}
+
 function _isLocalDefaultModel(rawModel) {
     return !rawModel
         || rawModel === 'bge-large'
@@ -578,15 +598,7 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
     // STRICT: Only fall back to OPENROUTER_API_KEY when target hostname is strictly openrouter.ai / *.openrouter.ai
     const apiKey = explicitApiKey || (targetIsOpenRouter ? openrouterKey : null);
 
-    const rawModel = (typeof process.env.EMBED_MODEL === 'string' && process.env.EMBED_MODEL.trim())
-        ? process.env.EMBED_MODEL.trim()
-        : ((typeof process.env.EMBEDDING_MODEL === 'string' && process.env.EMBEDDING_MODEL.trim())
-            ? process.env.EMBEDDING_MODEL.trim()
-            : null);
-    const isLocalDefault = _isLocalDefaultModel(rawModel);
-    const model = (targetIsOpenRouter && isLocalDefault)
-        ? 'baai/bge-large-en-v1.5'
-        : (rawModel || 'snowflake-arctic-embed2');
+    const model = _resolveEffectiveEmbeddingModel();
 
     const providerConfigured = isEmbeddingProviderConfigured();
     const useDeterministicMock = Boolean(process.env.CI || process.env.NODE_ENV === 'test') && !providerConfigured;
@@ -873,14 +885,14 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
         return null;
     }
     const MAX_CHUNKS = 50;
-    const providerInfo = getEmbeddingProvider();
-    const model = options?.model
-        || (providerInfo && providerInfo.provider !== 'offline' && providerInfo.model && providerInfo.model !== 'none'
-            ? providerInfo.model
-            : (process.env.EMBED_MODEL || process.env.EMBEDDING_MODEL || 'snowflake-arctic-embed2'));
+    const mode = options?.mode === 'query' ? 'query' : 'document';
+    const model = _resolveEffectiveEmbeddingModel();
     const bounds = _resolveOllamaChunkBounds(model);
-    const CHUNK_SIZE = bounds.chunkChars;
-    const OVERLAP = bounds.overlapChars;
+    const queryPrefixLen = mode === 'query'
+        ? formatEmbeddingQuery('x', { ...options, mode: 'query', model }).slice(0, -1).length
+        : 0;
+    const CHUNK_SIZE = Math.max(1, bounds.chunkChars - queryPrefixLen);
+    const OVERLAP = Math.min(bounds.overlapChars, Math.max(0, CHUNK_SIZE - 1));
     const BATCH_SIZE = Math.max(1, ollamaQueue.concurrency || 2);
 
     if (text.length <= CHUNK_SIZE) {

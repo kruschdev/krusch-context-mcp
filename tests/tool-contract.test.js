@@ -695,6 +695,69 @@ describe('Tool Contract & Invariant Suite', () => {
       try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
     }
   });
+
+  it('R02-L1 regressions: category-filtered state enforces KRUSCH_EXCLUDE_DRIFTED and preserves STORAGE_ERROR envelope', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r02-l1-contract-'));
+    const prevSqlite = process.env.SQLITE_PATH;
+    const prevHomelab = process.env.HOMELAB_PATH;
+    const prevExcludeDrifted = process.env.KRUSCH_EXCLUDE_DRIFTED;
+    const dbPath = path.join(tmpRoot, 'shared.db');
+    try {
+      process.env.SQLITE_PATH = dbPath;
+      process.env.HOMELAB_PATH = tmpRoot;
+      const proj = 'r02_contract_proj';
+      fs.mkdirSync(path.join(tmpRoot, 'projects', proj), { recursive: true });
+
+      const db = await getProjectDb(proj);
+      db.prepare(
+        `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'invariant', ?, 'ACTIVE', ?)`
+      ).run(
+        proj,
+        'DRIFTED_INVARIANT_TOKEN_R02 should be excluded when drift exclusion is enabled',
+        JSON.stringify({ file: 'src/missing-file.js', start_line: 1, end_line: 1, quoted_sentence: 'gone()' })
+      );
+      db.prepare(
+        `INSERT INTO ide_agent_memory (project, category, content, status) VALUES (?, 'invariant', ?, 'ACTIVE')`
+      ).run(proj, 'HEALTHY_INVARIANT_TOKEN_R02 stays visible');
+
+      // Astra #4: KRUSCH_EXCLUDE_DRIFTED=true must apply to category-filtered mode:'state'
+      process.env.KRUSCH_EXCLUDE_DRIFTED = 'true';
+      const filteredState = await dispatchContextTool('krusch_context_retrieve', {
+        project: proj,
+        query: '*',
+        mode: 'state',
+        category: 'invariant'
+      });
+      const text = filteredState?.content?.[0]?.text || '';
+      assert.doesNotMatch(text, /DRIFTED_INVARIANT_TOKEN_R02/);
+      assert.match(text, /HEALTHY_INVARIANT_TOKEN_R02/);
+
+      // Astra #5: Storage error on category-filtered mode:'state' preserves STORAGE_ERROR envelope
+      closeAllDatabases();
+      delete process.env.KRUSCH_EXCLUDE_DRIFTED;
+      const badDir = path.join(tmpRoot, 'not-a-db-dir');
+      fs.mkdirSync(badDir, { recursive: true });
+      process.env.SQLITE_PATH = badDir;
+      const errRes = await dispatchContextTool('krusch_context_retrieve', {
+        project: proj,
+        query: '*',
+        mode: 'state',
+        category: 'invariant'
+      });
+      assert.equal(errRes.epistemic_status, 'STORAGE_ERROR');
+      assert.equal(errRes.attribute_grounding?.status, 'UNSUPPORTED');
+      assert.ok(typeof errRes.storage_error === 'string' && errRes.storage_error.length > 0);
+    } finally {
+      closeAllDatabases();
+      if (prevSqlite === undefined) delete process.env.SQLITE_PATH;
+      else process.env.SQLITE_PATH = prevSqlite;
+      if (prevHomelab === undefined) delete process.env.HOMELAB_PATH;
+      else process.env.HOMELAB_PATH = prevHomelab;
+      if (prevExcludeDrifted === undefined) delete process.env.KRUSCH_EXCLUDE_DRIFTED;
+      else process.env.KRUSCH_EXCLUDE_DRIFTED = prevExcludeDrifted;
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+    }
+  });
 });
 
 after(() => {

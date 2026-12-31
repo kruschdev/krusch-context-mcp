@@ -351,6 +351,65 @@ describe('Agent Ergonomics & Streamlining Suite', () => {
     }
   });
 
+  it('R02-L1 regressions: install_git_hook rejects customized managed hooks and backs up symlinks on --force', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r02-l1-hook-'));
+    try {
+      const hooksDir = path.join(tmpRepo, '.git', 'hooks');
+      fs.mkdirSync(hooksDir, { recursive: true });
+      const hookPath = path.join(hooksDir, 'post-commit');
+      const hookScript = path.resolve(path.dirname(CLI_PATH), '..', 'scripts', 'install_git_hook.js');
+
+      // Fresh install succeeds
+      const fresh = spawnSync(process.execPath, [hookScript], { cwd: tmpRepo, encoding: 'utf8', timeout: 10000 });
+      assert.equal(fresh.status, 0, fresh.stderr || fresh.stdout);
+      const unmodified = fs.readFileSync(hookPath, 'utf8');
+
+      // Re-running on exact unmodified managed hook succeeds without creating a backup
+      const repeat = spawnSync(process.execPath, [hookScript], { cwd: tmpRepo, encoding: 'utf8', timeout: 10000 });
+      assert.equal(repeat.status, 0, repeat.stderr || repeat.stdout);
+      assert.equal(fs.readdirSync(hooksDir).filter((f) => f.startsWith('post-commit.backup.')).length, 0);
+
+      // Astra #1: Customizing a managed hook must be refused without --force and backed up with --force
+      const customized = `${unmodified}\necho team\n`;
+      fs.writeFileSync(hookPath, customized, { mode: 0o755 });
+      const refuseCustom = spawnSync(process.execPath, [hookScript], { cwd: tmpRepo, encoding: 'utf8', timeout: 10000 });
+      assert.equal(refuseCustom.status, 1, 'Customized managed hook must be refused without --force');
+      assert.equal(fs.readFileSync(hookPath, 'utf8'), customized);
+
+      const forceCustom = spawnSync(process.execPath, [hookScript, '--force'], { cwd: tmpRepo, encoding: 'utf8', timeout: 10000 });
+      assert.equal(forceCustom.status, 0, forceCustom.stderr || forceCustom.stdout);
+      const backupsAfterCustom = fs.readdirSync(hooksDir).filter((f) => f.startsWith('post-commit.backup.'));
+      assert.equal(backupsAfterCustom.length, 1);
+      assert.equal(fs.readFileSync(path.join(hooksDir, backupsAfterCustom[0]), 'utf8'), customized);
+      assert.equal(fs.readFileSync(hookPath, 'utf8'), unmodified);
+
+      // Astra #3: Existing symlink backed up via renameSync on --force, never unlinked silently
+      const symTarget = path.join(tmpRepo, 'team-hook.sh');
+      fs.writeFileSync(symTarget, '#!/bin/sh\necho symlinked-team\n', { mode: 0o755 });
+      fs.unlinkSync(hookPath);
+      fs.symlinkSync(symTarget, hookPath);
+
+      const refuseSym = spawnSync(process.execPath, [hookScript], { cwd: tmpRepo, encoding: 'utf8', timeout: 10000 });
+      assert.equal(refuseSym.status, 1, 'Symlink hook must be refused without --force');
+      assert.equal(fs.lstatSync(hookPath).isSymbolicLink(), true);
+
+      const forceSym = spawnSync(process.execPath, [hookScript, '--force'], { cwd: tmpRepo, encoding: 'utf8', timeout: 10000 });
+      assert.equal(forceSym.status, 0, forceSym.stderr || forceSym.stdout);
+      assert.equal(fs.lstatSync(hookPath).isSymbolicLink(), false, 'Replacement hook must be a regular file');
+      assert.equal(fs.lstatSync(hookPath).isFile(), true);
+      assert.equal(fs.readFileSync(hookPath, 'utf8'), unmodified);
+      const backupsAfterSym = fs.readdirSync(hooksDir).filter((f) => f.startsWith('post-commit.backup.'));
+      assert.equal(backupsAfterSym.length, 2, 'Expected symlink backup file');
+      const symBackup = backupsAfterSym
+        .map((f) => path.join(hooksDir, f))
+        .find((p) => fs.lstatSync(p).isSymbolicLink());
+      assert.ok(symBackup, 'Original symlink must be preserved in backup path');
+      assert.equal(fs.readlinkSync(symBackup), symTarget);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
   after(async () => {
     await pool.end();
   });

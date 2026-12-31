@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,7 +57,43 @@ fi
 `;
 
 const forceOverwrite = process.argv.slice(2).includes('--force');
-const MANAGED_HOOK_MARKER = '# Krusch Context Lakebase Auto-Sync';
+
+function sha256Hex(content) {
+    return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+const KNOWN_MANAGED_HOOK_HASHES = new Set([sha256Hex(hookContent)]);
+
+function pathExistsNoFollow(targetPath) {
+    try {
+        fs.lstatSync(targetPath);
+        return true;
+    } catch (err) {
+        return err?.code !== 'ENOENT';
+    }
+}
+
+function allocateBackupPath(basePath) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    let backupPath = `${basePath}.backup.${stamp}`;
+    let attempt = 0;
+    while (pathExistsNoFollow(backupPath)) {
+        attempt += 1;
+        backupPath = `${basePath}.backup.${stamp}-${attempt}`;
+    }
+    return backupPath;
+}
+
+function writeFileAtomically(targetPath, content, mode = 0o755) {
+    const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    try {
+        fs.writeFileSync(tmpPath, content, { flag: 'wx', mode });
+        fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw err;
+    }
+}
 
 try {
     let existingStat = null;
@@ -67,33 +104,32 @@ try {
     }
 
     if (existingStat) {
+        const isRegularFile = existingStat.isFile() && !existingStat.isSymbolicLink();
         let existingContent = '';
-        if (existingStat.isFile() && !existingStat.isSymbolicLink()) {
+        if (isRegularFile) {
             existingContent = fs.readFileSync(hookPath, 'utf8');
         }
-        const isManagedHook = existingContent.includes(MANAGED_HOOK_MARKER);
+        const isManagedHook = isRegularFile && KNOWN_MANAGED_HOOK_HASHES.has(sha256Hex(existingContent));
         if (!isManagedHook && !forceOverwrite) {
-            console.error(`Error: existing git post-commit hook at ${hookPath} is not Krusch-managed. Refusing to overwrite (re-run with --force to back up and replace).`);
+            console.error(`Error: existing git post-commit hook at ${hookPath} is not an unmodified Krusch-managed hook. Refusing to overwrite (re-run with --force to back up and replace).`);
             process.exit(1);
         }
         if (!isManagedHook && forceOverwrite) {
-            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-            let backupPath = `${hookPath}.backup.${stamp}`;
-            let attempt = 0;
-            while (fs.existsSync(backupPath)) {
-                attempt += 1;
-                backupPath = `${hookPath}.backup.${stamp}-${attempt}`;
-            }
-            if (existingStat.isFile() && !existingStat.isSymbolicLink()) {
+            const backupPath = allocateBackupPath(hookPath);
+            if (isRegularFile) {
                 fs.copyFileSync(hookPath, backupPath, fs.constants.COPYFILE_EXCL);
                 console.log(`Backed up existing post-commit hook to ${backupPath}`);
+                writeFileAtomically(hookPath, hookContent, 0o755);
             } else {
                 const target = existingStat.isSymbolicLink() ? fs.readlinkSync(hookPath) : '<non-regular-file>';
-                console.warn(`Warning: existing post-commit hook at ${hookPath} is not a regular file (${target}); replacing due to --force.`);
-                fs.unlinkSync(hookPath);
+                console.warn(`Warning: existing post-commit hook at ${hookPath} is not a regular file (${target}); moving to ${backupPath} due to --force.`);
+                fs.renameSync(hookPath, backupPath);
+                console.log(`Backed up existing post-commit hook to ${backupPath}`);
+                fs.writeFileSync(hookPath, hookContent, { flag: 'wx', mode: 0o755 });
             }
+        } else {
+            writeFileAtomically(hookPath, hookContent, 0o755);
         }
-        fs.writeFileSync(hookPath, hookContent, { mode: 0o755 });
     } else {
         fs.writeFileSync(hookPath, hookContent, { flag: 'wx', mode: 0o755 });
     }
