@@ -1669,6 +1669,12 @@ function _rowToGlobalAck(row) {
 
 function _evaluateGlobalAckUpdate(existing, incoming) {
     if (!existing) {
+        if (incoming.provisional) {
+            const incUs = _ackMaxMicros(incoming.opTs, incoming.remoteUpdatedAt);
+            if (incUs <= 0n) {
+                return { decision: 'ambiguous', nextRow: null };
+            }
+        }
         return {
             decision: 'apply',
             nextRow: {
@@ -1718,7 +1724,7 @@ function _evaluateGlobalAckUpdate(existing, incoming) {
     const exUs = _ackMaxMicros(existing.opTs, existing.remoteUpdatedAt);
 
     if (!existing.provisional && incoming.provisional) {
-        if (incoming.gen > 0 && incoming.gen > existing.gen) {
+        if (incoming.gen > 0 && incoming.gen >= existing.gen) {
             return {
                 decision: 'apply',
                 nextRow: {
@@ -1776,7 +1782,7 @@ function _evaluateGlobalAckUpdate(existing, incoming) {
         }
         if (incUs < exUs) {
             if (maxBaseGen > existingBaseGen) {
-                return { decision: 'apply', nextRow: { ...existing, gen: keptGen } };
+                return { decision: 'apply', superseded: true, nextRow: { ...existing, gen: keptGen } };
             }
             return { decision: 'superseded', nextRow: existing };
         }
@@ -1784,19 +1790,27 @@ function _evaluateGlobalAckUpdate(existing, incoming) {
             return { decision: 'ambiguous', nextRow: existing };
         }
         if (maxBaseGen > existingBaseGen) {
-            return { decision: 'apply', nextRow: { ...existing, gen: keptGen } };
+            return { decision: 'apply', superseded: true, nextRow: { ...existing, gen: keptGen } };
         }
         return { decision: 'superseded', nextRow: existing };
     }
 
     // existing.provisional && !incoming.provisional
-    if (existing.gen > 0 && incoming.gen < existing.gen) {
+    if (existing.gen > 0 && incoming.gen <= existing.gen) {
         return { decision: 'superseded', nextRow: existing };
     }
     if (exUs === 0n || incUs === 0n) {
         return { decision: 'ambiguous', nextRow: existing };
     }
     if (incUs < exUs) {
+        const existingBaseGen = existing.gen > 0 ? existing.gen : 0;
+        if (incoming.gen > existingBaseGen) {
+            return {
+                decision: 'apply',
+                superseded: true,
+                nextRow: { ...existing, gen: incoming.gen }
+            };
+        }
         return { decision: 'superseded', nextRow: existing };
     }
     if (incUs > exUs) {
@@ -1858,7 +1872,7 @@ function _applyGlobalAckAtomic(targetDb, key, incoming) {
         for (let attempt = 0; attempt < 8; attempt++) {
             const existingRow = selectStmt.get(key);
             const existing = _rowToGlobalAck(existingRow);
-            const { decision, nextRow } = _evaluateGlobalAckUpdate(existing, incoming);
+            const { decision, nextRow, superseded } = _evaluateGlobalAckUpdate(existing, incoming);
             if (decision === 'ambiguous') {
                 return { decision: 'ambiguous', persisted: false, row: existing };
             }
@@ -1895,7 +1909,7 @@ function _applyGlobalAckAtomic(targetDb, key, incoming) {
             );
             if (Number(upd?.changes || 0) > 0) {
                 try { deleteLegacyStmt.run(key); } catch {}
-                return { decision: 'apply', persisted: true, row: nextRow };
+                return { decision: 'apply', persisted: true, row: nextRow, superseded: Boolean(superseded) };
             }
         }
         return { decision: 'conflict', persisted: false, row: null };
@@ -1982,6 +1996,7 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
         } catch (err) {
             if (!isMissingTableErr(err)) throw err;
         }
+        const appliedRows = [];
         withTransaction(targetDb, () => {
             if (metaRow && Number(metaRow.last_op_gen || 0) > 0) {
                 targetDb.prepare(`
@@ -2012,6 +2027,9 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
                 if (res.decision === 'ambiguous' || !res.persisted) {
                     throw new Error(`Legacy global ledger merge conflict for key '${r.key}'`);
                 }
+                if (res.persisted && res.decision === 'apply' && res.row) {
+                    appliedRows.push([r.key, res.row]);
+                }
             }
             const hasOpStmt = targetDb.prepare(`SELECT 1 FROM ide_agent_global_nugget_ops WHERE key = ? LIMIT 1`);
             const insertLegacy = targetDb.prepare(`
@@ -2025,6 +2043,13 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
                 }
             }
         });
+        for (const [k, row] of appliedRows) {
+            const next = _pickNewerAck(_globalNuggetAckOp.get(k) || null, row);
+            _globalNuggetAckOp.set(k, next);
+            if (next.gen > _globalNuggetOpSeq) {
+                _globalNuggetOpSeq = next.gen;
+            }
+        }
         _migratedLegacyLedgerPairs.add(pairKey);
         return { ok: true, needed: true, imported: true };
     } catch {
@@ -2644,7 +2669,7 @@ function _deleteReconciledPendingRow(targetHandle, { key, op, rawGen, opTs, rawO
             if (Number(tRow.op_gen || 0) !== rawGen) continue;
             if (rawGen > 0) {
                 deleteMatchedTomb.run(tRow._rowid, key, rawGen, tRow.deleted_at ?? null);
-            } else if (targetUs !== null) {
+            } else if (targetUs !== null && targetUs > 0n) {
                 const rowUs = tRow.deleted_at ? parsePgTimestampMicros(tRow.deleted_at) : null;
                 if (rowUs !== null && rowUs === targetUs) {
                     deleteMatchedTomb.run(tRow._rowid, key, rawGen, tRow.deleted_at ?? null);
@@ -2831,7 +2856,7 @@ export function recordGlobalNuggetAckOpWithStatus(key, op, opGen, opTs = null, r
 
     if (ledgerInfo.mode === 'memory') {
         const existing = _globalNuggetAckOp.get(key) || null;
-        const { decision, nextRow } = _evaluateGlobalAckUpdate(existing, incoming);
+        const { decision, nextRow, superseded } = _evaluateGlobalAckUpdate(existing, incoming);
         if (decision === 'ambiguous') {
             return { gen: existing?.gen ?? fallbackGen, persisted: false, ambiguous: true };
         }
@@ -2840,10 +2865,10 @@ export function recordGlobalNuggetAckOpWithStatus(key, op, opGen, opTs = null, r
         }
         _globalNuggetLegacyReplay.delete(key);
         _globalNuggetAckOp.set(key, nextRow);
-        if (!nextRow.provisional && nextRow.gen > _globalNuggetOpSeq) {
+        if (nextRow.gen > _globalNuggetOpSeq) {
             _globalNuggetOpSeq = nextRow.gen;
         }
-        return { gen: nextRow.gen, persisted: true };
+        return { gen: nextRow.gen, persisted: true, ...(superseded ? { superseded: true } : {}) };
     }
 
     let res;
@@ -2864,10 +2889,10 @@ export function recordGlobalNuggetAckOpWithStatus(key, op, opGen, opTs = null, r
     if (res.persisted && res.decision === 'apply' && res.row) {
         _globalNuggetLegacyReplay.delete(key);
         _globalNuggetAckOp.set(key, res.row);
-        if (!res.row.provisional && res.row.gen > _globalNuggetOpSeq) {
+        if (res.row.gen > _globalNuggetOpSeq) {
             _globalNuggetOpSeq = res.row.gen;
         }
-        return { gen: res.row.gen, persisted: true };
+        return { gen: res.row.gen, persisted: true, ...(res.superseded ? { superseded: true } : {}) };
     }
     return { gen: fallbackGen, persisted: false };
 }
@@ -2884,14 +2909,34 @@ function _pickNewerAck(mem, persisted) {
     if (!persisted) return mem;
     if (!mem) return persisted;
     if (!mem.provisional && !persisted.provisional) {
-        return persisted.gen >= mem.gen ? persisted : mem;
+        if (persisted.gen !== mem.gen) return persisted.gen > mem.gen ? persisted : mem;
+        if (mem.op === 'forget' && persisted.op !== 'forget') return mem;
+        return persisted;
     }
     const pUs = _ackMaxMicros(persisted.opTs, persisted.remoteUpdatedAt);
     const mUs = _ackMaxMicros(mem.opTs, mem.remoteUpdatedAt);
-    if (pUs !== mUs) return pUs > mUs ? persisted : mem;
-    if (persisted.provisional !== mem.provisional) return persisted.provisional ? mem : persisted;
-    if (persisted.op !== mem.op) return persisted.op === 'forget' ? persisted : mem;
-    return persisted;
+    if (mem.provisional && persisted.provisional) {
+        const maxBaseGen = Math.max(mem.gen > 0 ? mem.gen : 0, persisted.gen > 0 ? persisted.gen : 0);
+        const keptGen = maxBaseGen > 0 ? maxBaseGen : PROVISIONAL_GLOBAL_OP_GEN;
+        let winner;
+        if (pUs !== mUs) winner = pUs > mUs ? persisted : mem;
+        else if (persisted.op !== mem.op) winner = persisted.op === 'forget' ? persisted : mem;
+        else winner = persisted;
+        return winner.gen === keptGen ? winner : { ...winner, gen: keptGen };
+    }
+    const durable = mem.provisional ? persisted : mem;
+    const prov = mem.provisional ? mem : persisted;
+    if (prov.gen > 0 && prov.gen >= durable.gen) {
+        return prov;
+    }
+    const durableUs = mem.provisional ? pUs : mUs;
+    const provUs = mem.provisional ? mUs : pUs;
+    if (provUs > durableUs) {
+        const maxBaseGen = Math.max(durable.gen > 0 ? durable.gen : 0, prov.gen > 0 ? prov.gen : 0);
+        const keptGen = maxBaseGen > 0 ? maxBaseGen : PROVISIONAL_GLOBAL_OP_GEN;
+        return prov.gen === keptGen ? prov : { ...prov, gen: keptGen };
+    }
+    return durable;
 }
 
 function _getGlobalNuggetAckOpWithReadStatus(key, db = null) {
@@ -4959,7 +5004,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                         }
                     }
                 } else if (ack && ack.provisional) {
-                    if (ack.gen > 0 && tombOpGen < ack.gen) {
+                    if (ack.gen > 0 && (tombOpGen > 0 ? tombOpGen <= ack.gen : tombOpGen < ack.gen)) {
                         clearedTombstones.push({
                             key: tomb.key,
                             project: null,
@@ -5167,7 +5212,7 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
                         }
                     }
                 } else if (ack && ack.provisional) {
-                    if (ack.gen > 0 && nugOpGen < ack.gen) {
+                    if (ack.gen > 0 && (nugOpGen > 0 ? nugOpGen <= ack.gen : nugOpGen < ack.gen)) {
                         staleGlobalNuggetDeletes.push({
                             key: nug.key,
                             value: nug.value,

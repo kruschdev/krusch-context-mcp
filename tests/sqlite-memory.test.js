@@ -4670,8 +4670,19 @@ test('Dual-Audit R05 Lens 2 regressions: all 7 SQLite/nugget P1 invariants', asy
                         assert.strictEqual(r3b.persisted, false);
                         assert.strictEqual(r3b.ambiguous, true);
 
-                        // Case 3c: existing provisional remember lacking timestamp vs incoming durable forget
-                        recordGlobalNuggetAckOpWithStatus('g_r11_amb_c', 'remember', PROVISIONAL_GLOBAL_OP_GEN, null, null, dbA);
+                        // Case 3c: live writer refuses untimestamped provisional row on empty ledger; pre-existing corrupt row blocks incoming durable forget
+                        const rej3c = recordGlobalNuggetAckOpWithStatus('g_r11_amb_c', 'remember', PROVISIONAL_GLOBAL_OP_GEN, null, null, dbA);
+                        assert.strictEqual(rej3c.persisted, false);
+                        assert.strictEqual(rej3c.ambiguous, true);
+                        const leg3cDb = new DatabaseSync(path.join(r11Root, '.krusch-global-nuggets.db'));
+                        try {
+                            leg3cDb.prepare(`
+                                INSERT OR REPLACE INTO ide_agent_global_nugget_ops (key, op, op_gen, op_ts, remote_updated_at, provisional)
+                                VALUES ('g_r11_amb_c', 'remember', -1, NULL, NULL, 1)
+                            `).run();
+                        } finally {
+                            leg3cDb.close();
+                        }
                         const g3c = nextGlobalNuggetOpGen(dbA);
                         recordPendingGlobalNuggetAck('g_r11_amb_c', 'forget', g3c, tEq, null, dbA);
                         dbA.prepare(`
@@ -5091,6 +5102,173 @@ test('Dual-Audit R05 Lens 2 regressions: all 7 SQLite/nugget P1 invariants', asy
                         assert.strictEqual(p2.savedToDb, false);
                         assert.strictEqual(Number(dbA.prepare(`SELECT op_gen FROM ide_agent_global_nugget_pending_acks WHERE key = 'g_r12_base_pend'`).get()?.op_gen), 100);
                         dbA.prepare(`DELETE FROM ide_agent_global_nugget_pending_acks WHERE key = 'g_r12_base_pend'`).run();
+                    }
+                }
+
+                // R13-L2 Regressions (Astra F1-F4)
+                {
+                    const { recordGlobalNuggetAckOpWithStatus } = await import('../src/sqlite-engine.js');
+                    const { nuggetList, nuggetNudges } = await import('../src/nuggets-engine.js');
+
+                    // 1. [Astra F1] Cached durable ack (gen 10, T2) must NOT defeat imported provisional forget (gen 30, T1)
+                    {
+                        const f1Root = path.join(tmpDir, 'r13_f1_projects');
+                        fs.mkdirSync(path.join(f1Root, 'proj_r13_f1'), { recursive: true });
+                        const legF1Path = path.join(f1Root, '.krusch-global-nuggets.db');
+                        const legF1 = new DatabaseSync(legF1Path);
+                        legF1.exec(`
+                            CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_legacy (key TEXT PRIMARY KEY, remote_updated_at TEXT NOT NULL);
+                        `);
+                        legF1.prepare(`INSERT INTO ide_agent_global_nugget_meta VALUES (1, 30, 0)`).run();
+                        legF1.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r13_f1', 'forget', 30, '2036-01-01T00:00:01.000000Z', NULL, 1)`).run();
+                        legF1.close();
+
+                        // First populate in-memory cache with durable remember (gen 10, T2) via a memory ledger or standalone db
+                        const warmPath = path.join(tmpDir, 'r13_f1_warm.db');
+                        process.env.KRUSCH_GLOBAL_STATE_PATH = warmPath;
+                        delete process.env.SQLITE_PATH;
+                        delete process.env.KRUSCH_PROJECTS_DIR;
+                        closeAllDatabases();
+                        const warmRes = recordGlobalNuggetAckOpWithStatus('g_r13_f1', 'remember', 10, '2036-01-01T00:00:02.000000Z', '2036-01-01T00:00:02.000000Z');
+                        assert.strictEqual(warmRes.persisted, true);
+
+                        // Switch to shared_db + legacy dir WITHOUT clearing in-memory cache via direct import
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        process.env.KRUSCH_PROJECTS_DIR = f1Root;
+                        process.env.SQLITE_PATH = path.join(tmpDir, 'r13_f1_shared.db');
+                        const f1Db = await getProjectDb('proj_r13_f1', { hydrate: false });
+                        f1Db.exec(`CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);`);
+                        f1Db.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_ops VALUES ('g_r13_f1', 'remember', 10, '2036-01-01T00:00:02.000000Z', '2036-01-01T00:00:02.000000Z', 0)`).run();
+                        assert.strictEqual(inspectGlobalNuggetLedger(f1Db).legacyImportOk, true);
+                        const f1Ack = getGlobalNuggetAckOp('g_r13_f1', f1Db);
+                        assert.strictEqual(f1Ack?.provisional, true);
+                        assert.strictEqual(f1Ack?.op, 'forget');
+                        assert.strictEqual(f1Ack?.gen, 30, 'Imported provisional forget baseline 30 must beat cached durable gen 10');
+
+                        f1Db.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                            VALUES ('g_r13_f1', NULL, 'stale-20', 'user', '[1,0,0,0]', '2036-01-01T00:00:04.000000Z', 0, 20)
+                        `).run();
+                        const f1Store = new Map();
+                        await pushProjectMemory('proj_r13_f1', f1Db, makeStorePool(f1Store));
+                        assert.strictEqual(f1Store.has('g_r13_f1'), false, 'Stale gen 20 must NOT resurrect forgotten key');
+                        assert.strictEqual(f1Db.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = 'g_r13_f1' AND project IS NULL`).get(), undefined);
+                    }
+
+                    // 2. [Astra F2] Reverse merge (existing provisional -1 @ T3 + incoming durable gen 30 @ T1) raises baseline to 30 & propagates superseded
+                    {
+                        const f2Root = path.join(tmpDir, 'r13_f2_projects');
+                        fs.mkdirSync(path.join(f2Root, 'proj_r13_f2'), { recursive: true });
+                        const legF2Path = path.join(f2Root, '.krusch-global-nuggets.db');
+                        const legF2 = new DatabaseSync(legF2Path);
+                        legF2.exec(`
+                            CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);
+                            CREATE TABLE ide_agent_global_nugget_legacy (key TEXT PRIMARY KEY, remote_updated_at TEXT NOT NULL);
+                        `);
+                        legF2.prepare(`INSERT INTO ide_agent_global_nugget_meta VALUES (1, 30, 0)`).run();
+                        legF2.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r13_f2', 'forget', 30, '2036-02-01T00:00:01.000000Z', NULL, 0)`).run();
+                        legF2.close();
+
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        process.env.KRUSCH_PROJECTS_DIR = f2Root;
+                        process.env.SQLITE_PATH = path.join(tmpDir, 'r13_f2_shared.db');
+                        closeAllDatabases();
+                        const f2Db = await getProjectDb('proj_r13_f2', { hydrate: false });
+                        f2Db.exec(`CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);`);
+                        f2Db.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_ops VALUES ('g_r13_f2', 'forget', -1, '2036-02-01T00:00:03.000000Z', NULL, 1)`).run();
+                        assert.strictEqual(inspectGlobalNuggetLedger(f2Db).legacyImportOk, true);
+                        const f2Ack = getGlobalNuggetAckOp('g_r13_f2', f2Db);
+                        assert.strictEqual(f2Ack?.op, 'forget');
+                        assert.strictEqual(f2Ack?.provisional, true);
+                        assert.strictEqual(f2Ack?.gen, 30, 'Reverse merge must retain provisional forget while raising baseline to 30');
+
+                        f2Db.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                            VALUES ('g_r13_f2', NULL, 'skewed-20', 'user', '[1,0,0,0]', '2036-02-01T00:00:04.000000Z', 0, 20)
+                        `).run();
+                        const f2Store = new Map();
+                        await pushProjectMemory('proj_r13_f2', f2Db, makeStorePool(f2Store));
+                        assert.strictEqual(f2Store.has('g_r13_f2'), false, 'Clock-skewed gen 20 must NOT bypass baseline 30');
+
+                        // Direct superseded durable remember (gen 35, T1) raises baseline to 35 AND returns superseded: true
+                        const liftRes = recordGlobalNuggetAckOpWithStatus('g_r13_f2', 'remember', 35, '2036-02-01T00:00:01.000000Z', '2036-02-01T00:00:01.000000Z', f2Db);
+                        assert.strictEqual(liftRes.persisted, true);
+                        assert.strictEqual(liftRes.superseded, true);
+                        assert.strictEqual(liftRes.gen, 35);
+                        assert.strictEqual(getGlobalNuggetAckOp('g_r13_f2', f2Db)?.op, 'forget');
+                        assert.strictEqual(getGlobalNuggetAckOp('g_r13_f2', f2Db)?.provisional, true);
+                    }
+
+                    // 3. [Astra F3] Pending reconciliation preserves epoch-zero provisional pending ack and tombstone on empty ledger
+                    {
+                        const f3Root = path.join(tmpDir, 'r13_f3_projects');
+                        fs.mkdirSync(path.join(f3Root, 'proj_r13_f3'), { recursive: true });
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        delete process.env.SQLITE_PATH;
+                        process.env.KRUSCH_PROJECTS_DIR = f3Root;
+                        closeAllDatabases();
+                        const f3Db = await getProjectDb('proj_r13_f3', { hydrate: false });
+                        recordPendingGlobalNuggetAck('g_r13_f3_ep0', 'forget', PROVISIONAL_GLOBAL_OP_GEN, '1970-01-01T00:00:00.000Z', null, f3Db);
+                        f3Db.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nugget_tombstones (key, project, deleted_at, op_gen)
+                            VALUES ('g_r13_f3_ep0', NULL, '1970-01-01T00:00:00.000Z', ?)
+                        `).run(PROVISIONAL_GLOBAL_OP_GEN);
+                        const f3Res = await pushProjectMemory('proj_r13_f3', f3Db, makeStorePool(new Map()));
+                        assert.ok(f3Res.conflicts?.some((c) => c.key === 'g_r13_f3_ep0' && c.reason === 'provisional_order_ambiguous'), 'Expected provisional_order_ambiguous for epoch-0 pending forget');
+                        assert.ok(f3Db.prepare(`SELECT 1 FROM ide_agent_global_nugget_pending_acks WHERE key = 'g_r13_f3_ep0'`).get(), 'Pending epoch-0 ack must be preserved');
+                        assert.ok(f3Db.prepare(`SELECT 1 FROM ide_agent_nugget_tombstones WHERE key = 'g_r13_f3_ep0' AND project IS NULL`).get(), 'Local epoch-0 tombstone must be preserved');
+                    }
+
+                    // 4. [Astra F4] Provisional forget inheriting baseline G retires dirty durable row with op_gen === G
+                    {
+                        const f4Root = path.join(tmpDir, 'r13_f4_projects');
+                        fs.mkdirSync(path.join(f4Root, 'proj_r13_f4'), { recursive: true });
+                        delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                        delete process.env.SQLITE_PATH;
+                        process.env.KRUSCH_PROJECTS_DIR = f4Root;
+                        closeAllDatabases();
+                        const f4Db = await getProjectDb('proj_r13_f4', { hydrate: false });
+                        const kF4 = 'g_r13_f4_eq';
+                        const g20 = nextGlobalNuggetOpGen(f4Db);
+                        const t1 = '2036-04-01T00:00:01.000000Z';
+                        const t3 = '2036-04-01T00:00:03.000000Z';
+                        f4Db.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                            VALUES (?, NULL, 'dirty-baseline-secret', 'user', '[1,0,0,0]', ?, 0, ?)
+                        `).run(kF4, t1, g20);
+                        recordGlobalNuggetAckOpWithStatus(kF4, 'remember', g20, t1, t1, f4Db);
+                        const f4Pool = makeStorePool(new Map(), {
+                            onWrite: (k) => {
+                                if (k === kF4) {
+                                    recordGlobalNuggetAckOpWithStatus(kF4, 'forget', PROVISIONAL_GLOBAL_OP_GEN, t3, null, f4Db);
+                                }
+                            }
+                        });
+                        const remF4 = await nuggetRemember({ key: kF4, value: 'mid-val', kind: 'user', active_project: 'proj_r13_f4', _embedding: [1, 0, 0, 0], _pool: f4Pool });
+                        assert.ok(remF4.content[0].text.includes('global_ledger_ack_superseded'), `Got: ${remF4.content[0].text}`);
+                        assert.strictEqual(f4Db.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = ? AND project IS NULL`).get(kF4), undefined, 'Superseded dirty row at provisional baseline gen must be cleaned');
+                        const lF4 = await nuggetList({ project: 'proj_r13_f4', _pool: makeStorePool(new Map()) });
+                        assert.ok(!lF4.content[0].text.includes(kF4));
+                        const nF4 = await nuggetNudges({ query: 'dirty-baseline-secret', project: 'proj_r13_f4', _pool: makeStorePool(new Map()), _embedding: [1, 0, 0, 0] });
+                        assert.ok(!JSON.stringify(nF4).includes(kF4));
+
+                        // Also verify pushProjectMemory retires a dirty row at op_gen === ack.gen cleanly with zero ambiguity or upsert
+                        const kF4Push = 'g_r13_f4_push';
+                        const gp = nextGlobalNuggetOpGen(f4Db);
+                        f4Db.prepare(`
+                            INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                            VALUES (?, NULL, 'dirty-eq-push', 'user', '[1,0,0,0]', ?, 0, ?)
+                        `).run(kF4Push, t1, gp);
+                        recordGlobalNuggetAckOpWithStatus(kF4Push, 'remember', gp, t1, t1, f4Db);
+                        recordGlobalNuggetAckOpWithStatus(kF4Push, 'forget', PROVISIONAL_GLOBAL_OP_GEN, t3, null, f4Db);
+                        const f4PushStore = new Map();
+                        const f4PushRes = await pushProjectMemory('proj_r13_f4', f4Db, makeStorePool(f4PushStore));
+                        assert.strictEqual(f4PushStore.has(kF4Push), false);
+                        assert.ok(!f4PushRes.conflicts?.some((c) => c.key === kF4Push), `Unexpected conflict: ${JSON.stringify(f4PushRes.conflicts)}`);
+                        assert.strictEqual(f4Db.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = ? AND project IS NULL`).get(kF4Push), undefined);
                     }
                 }
             } finally {

@@ -559,7 +559,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                             let isDemonstrablySuperseded = false;
                             if (!winningAck.provisional && localGen > 0 && localGen < winningAck.gen) {
                                 isDemonstrablySuperseded = true;
-                            } else if (winningAck.provisional && winningAck.gen > 0 && localGen > 0 && localGen < winningAck.gen) {
+                            } else if (winningAck.provisional && winningAck.gen > 0 && localGen > 0 && localGen <= winningAck.gen) {
                                 isDemonstrablySuperseded = true;
                             } else if (localGen < 0) {
                                 const localUs = localRow.updated_at ? parsePgTimestampMicros(localRow.updated_at) : null;
