@@ -3601,6 +3601,76 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R37 literal-jsx FP: ${snippet}`);
         }
     });
+
+    await t.test('45. R38-L1 regressions: member true/false/null generics, declaration-before-JSX, and JSX-body-aware control-flow parens', () => {
+        const makeDiff = (snippet, file = 'src/a.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        const makeStrayCloseDiff = (body) => [
+            '--- a/src/a.tsx',
+            '+++ b/src/a.tsx',
+            '@@ -10,4 +10,5 @@',
+            '+headers["Cache-Control"]="no-cache";',
+            ...body.split('\n').map((l) => ` ${l}`),
+            ' })()}',
+            ' </Box>'
+        ].join('\n');
+
+        // 1. Carbon/Astra R38 P1-1: member/private/optional true/false/null generic calls
+        for (const expr of [
+            'obj.true\n  <Box>()',
+            'obj.false\n  <Box>()',
+            'obj.null\n  <Box>()',
+            'this.#true\n  <Box>()',
+            'this.#false\n  <Box>()',
+            'this.#null\n  <Box>()',
+            'obj?.true\n  <Box>()',
+            'obj?.false\n  <Box>()',
+            'obj\n  .true\n  <Box>()',
+            'obj.false\n  <Box>`x`'
+        ]) {
+            assert.equal(
+                detectHandRolledBoilerplate(makeStrayCloseDiff(`const a = ${expr} && res.setHeader("Content-Type", "text/event-stream");`))[0]?.id,
+                'INV-LEGO-SSE',
+                `diff R38 member-kw-gen FN: ${expr}`
+            );
+        }
+
+        // 2. Astra R38 P1-2: declarations and non-callee keywords before newline JSX
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nlet view\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nlet view\n<Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nvar view\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nbreak outer\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nexport default\n<Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R38 decl-before-jsx FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R38 decl-before-jsx FP: ${snippet}`);
+        }
+        assert.equal(
+            detectHandRolledBoilerplate(makeStrayCloseDiff('const read = get\n  <Box>\nread() && res.setHeader("Content-Type", "text/event-stream");'))[0]?.id,
+            'INV-LEGO-SSE',
+            'diff R38 instantiation control FN'
+        );
+
+        // 3. Astra R38 P1-3: control-flow parens containing raw JSX child parens
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nif (isValidElement(<span>1)</span>))\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (isValidElement(<span>1)</span>))\n<Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (isValidElement(<span>1(</span>))\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (isValidElement(<span onClick={fn(1)}>1)</span>))\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (isValidElement(<>1)</>))\n<Box>\nres.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (a\n<b>0)\n<Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R38 jsx-paren-ctrl FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R38 jsx-paren-ctrl FP: ${snippet}`);
+        }
+    });
 });
 
 

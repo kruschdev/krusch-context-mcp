@@ -501,6 +501,15 @@ function canStartJsxInJsCode(src, ltIdx, openParenByClose = null) {
     return false;
 }
 
+const NON_CALLEE_STANDALONE_KWS = new Set([
+    'true', 'false', 'null', 'break', 'continue', 'debugger', 'default', 'export'
+]);
+
+const NON_CALLEE_PREV_KWS = new Set([
+    'let', 'var', 'const', 'break', 'continue', 'import', 'function',
+    'class', 'interface', 'type', 'enum', 'namespace'
+]);
+
 function isMultilineTsGenericCall(src, ltIdx, closeGtIdx, openParenByClose = null) {
     if (closeGtIdx <= ltIdx || isDefiniteJsxOpener(src, ltIdx)) return false;
     let pre = ltIdx - 1;
@@ -521,7 +530,27 @@ function isMultilineTsGenericCall(src, ltIdx, closeGtIdx, openParenByClose = nul
         while (ws > 0 && isIdentContinueAt(src, ws - 1)) ws -= 1;
         if (isIdentStartAt(src, ws)) {
             const word = src.slice(ws, pre + 1);
-            hasCalleeBefore = word !== 'true' && word !== 'false' && word !== 'null';
+            let bp = ws - 1;
+            while (bp >= 0 && /\s/.test(src[bp])) bp -= 1;
+            const isSpreadDot = bp >= 2 && src[bp] === '.' && src[bp - 1] === '.' && src[bp - 2] === '.';
+            const isMemberProp = bp >= 0 && ((src[bp] === '.' && !isSpreadDot) || src[bp] === '#');
+            if (isMemberProp) {
+                hasCalleeBefore = true;
+            } else if (!NON_CALLEE_STANDALONE_KWS.has(word)) {
+                let isNonCalleeDecl = false;
+                if (bp >= 0 && isIdentContinueAt(src, bp)) {
+                    let pStart = bp;
+                    while (pStart > 0 && isIdentContinueAt(src, pStart - 1)) pStart -= 1;
+                    let pBefore = pStart - 1;
+                    while (pBefore >= 0 && /\s/.test(src[pBefore])) pBefore -= 1;
+                    const pSpreadDot = pBefore >= 2 && src[pBefore] === '.' && src[pBefore - 1] === '.' && src[pBefore - 2] === '.';
+                    const pIsMember = pBefore >= 0 && ((src[pBefore] === '.' && !pSpreadDot) || src[pBefore] === '#');
+                    if (!pIsMember) {
+                        isNonCalleeDecl = NON_CALLEE_PREV_KWS.has(src.slice(pStart, bp + 1));
+                    }
+                }
+                hasCalleeBefore = !isNonCalleeDecl;
+            }
         }
     }
     if (!hasCalleeBefore) return false;
@@ -532,16 +561,7 @@ function isMultilineTsGenericCall(src, ltIdx, closeGtIdx, openParenByClose = nul
         afterGt += 1;
     }
     const nch = afterGt < src.length ? src[afterGt] : '';
-    if (nch === '' || ';,)]}:(`'.includes(nch)) return true;
-    if (nch === '?') {
-        if (src[afterGt + 1] === '.') {
-            let afterOpt = afterGt + 2;
-            while (afterOpt < src.length && /\s/.test(src[afterOpt])) afterOpt += 1;
-            const optCh = afterOpt < src.length ? src[afterOpt] : '';
-            if (optCh === '(' || optCh === '[' || isIdentStartAt(src, afterOpt)) return true;
-        }
-        return true;
-    }
+    if (nch === '' || ';,)]}:(`?'.includes(nch)) return true;
     if (nch === '.' && isIdentStartAt(src, afterGt + 1)) return true;
     if (
         (nch === '&' && src[afterGt + 1] === '&') ||
@@ -4423,8 +4443,6 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
             if (maskedSurviving[openIdx] === '{') {
                 matchedOpenBraces.add(openIdx);
                 matchedCloseBraces.add(closeIdx);
-            } else if (maskedSurviving[openIdx] === '(') {
-                openParenByClose.set(closeIdx, openIdx);
             }
         }
         const unmatchedBraceStack = [];
@@ -4442,16 +4460,20 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
         let lastBraceScanPos = 0;
         const scopeOpenTags = [[]];
         const scopeOpenCounts = [0];
+        const scopeDefiniteTagEnds = [[]];
+        const liveParenStack = [];
         const advanceBraceDepthTo = (targetIdx) => {
             while (lastBraceScanPos < targetIdx) {
                 if (matchedOpenBraces.has(lastBraceScanPos)) {
                     braceDepth += 1;
                     scopeOpenTags.push([]);
                     scopeOpenCounts.push(0);
+                    scopeDefiniteTagEnds.push([]);
                 } else if (matchedCloseBraces.has(lastBraceScanPos) && braceDepth > 0) {
                     const closingDepth = braceDepth;
                     const tagsInScope = scopeOpenTags.pop();
                     scopeOpenCounts.pop();
+                    scopeDefiniteTagEnds.pop();
                     braceDepth -= 1;
                     for (let k = tagsInScope.length - 1; k >= 0; k -= 1) {
                         const st = openStacks.get(tagsInScope[k]);
@@ -4459,23 +4481,38 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                             st.pop();
                         }
                     }
+                } else {
+                    const defEnds = scopeDefiniteTagEnds[braceDepth];
+                    const inDefiniteJsxBody = defEnds.length > 0 && lastBraceScanPos > defEnds[defEnds.length - 1];
+                    if (!inDefiniteJsxBody) {
+                        const pch = maskedSurviving[lastBraceScanPos];
+                        if (pch === '(') {
+                            liveParenStack.push(lastBraceScanPos);
+                        } else if (pch === ')' && liveParenStack.length > 0) {
+                            openParenByClose.set(lastBraceScanPos, liveParenStack.pop());
+                        }
+                    }
                 }
                 lastBraceScanPos += 1;
             }
         };
-        const pushScopedOpener = (tName, idx, definite, closeGtIdx = -1) => {
+        const pushScopedOpener = (tName, idx, definite, tagCloseGtIdx = -1, bareCloseGtIdx = -1) => {
             if (tName !== '' && scopeOpenCounts[braceDepth] === 0) {
                 if (!canStartJsxInJsCode(maskedSurviving, idx, openParenByClose)) return;
-                if (allowTsGenerics && closeGtIdx > idx && isMultilineTsGenericCall(maskedSurviving, idx, closeGtIdx, openParenByClose)) return;
+                if (allowTsGenerics && bareCloseGtIdx > idx && isMultilineTsGenericCall(maskedSurviving, idx, bareCloseGtIdx, openParenByClose)) return;
             }
+            const isDefiniteBody = (definite || scopeDefiniteTagEnds[braceDepth].length > 0) && tagCloseGtIdx > idx;
             let stack = openStacks.get(tName);
             if (!stack) {
                 stack = [];
                 openStacks.set(tName, stack);
             }
-            stack.push({ idx, definite, braceDepth });
+            stack.push({ idx, definite, braceDepth, isDefiniteBody });
             scopeOpenTags[braceDepth].push(tName);
             scopeOpenCounts[braceDepth] += 1;
+            if (isDefiniteBody) {
+                scopeDefiniteTagEnds[braceDepth].push(tagCloseGtIdx);
+            }
         };
         const tagRe = /<(\/)?(?:([\p{ID_Start}$_][\p{ID_Continue}$.-]*)(?=\s|>|<)|(?=>))/gu;
         let remainingAttrScanBudget = Math.max(65536, maskedSurviving.length * 2);
@@ -4495,6 +4532,9 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                     if (topEntry && topEntry.definite) {
                         stack.pop();
                         scopeOpenCounts[braceDepth] = Math.max(0, scopeOpenCounts[braceDepth] - 1);
+                        if (topEntry.isDefiniteBody && scopeDefiniteTagEnds[braceDepth].length > 0) {
+                            scopeDefiniteTagEnds[braceDepth].pop();
+                        }
                         if (topEntry.idx >= 0) {
                             matchedBareJsxOpeners.add(topEntry.idx);
                             matchedOpenByClose.set(tm.index, topEntry.idx);
@@ -4508,6 +4548,9 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                     if (topEntry) {
                         stack.pop();
                         scopeOpenCounts[braceDepth] = Math.max(0, scopeOpenCounts[braceDepth] - 1);
+                        if (topEntry.isDefiniteBody && scopeDefiniteTagEnds[braceDepth].length > 0) {
+                            scopeDefiniteTagEnds[braceDepth].pop();
+                        }
                         if (topEntry.idx >= 0) {
                             matchedBareJsxOpeners.add(topEntry.idx);
                             matchedOpenByClose.set(tm.index, topEntry.idx);
@@ -4519,14 +4562,14 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 if (tagName === '' && tm.index > 0 && maskedSurviving[tm.index - 1] === '<') {
                     continue;
                 }
-                pushScopedOpener(tagName, tm.index, tagName === '' || isDefiniteJsxOpener(maskedSurviving, tm.index), afterName);
+                pushScopedOpener(tagName, tm.index, tagName === '' || isDefiniteJsxOpener(maskedSurviving, tm.index), afterName, afterName);
             } else if (maskedSurviving[afterName] === '<' && maskedSurviving[afterName + 1] !== '<') {
                 const closeTypeG = findJsxGenericArgsEnd(maskedSurviving, afterName, jsxGenericArgsCache);
                 if (closeTypeG > afterName) {
                     let afterTypeG = closeTypeG + 1;
                     while (afterTypeG < maskedSurviving.length && /\s/.test(maskedSurviving[afterTypeG])) afterTypeG += 1;
                     if (maskedSurviving[afterTypeG] === '>') {
-                        pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index), afterTypeG);
+                        pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index), afterTypeG, afterTypeG);
                         tagRe.lastIndex = afterTypeG + 1;
                     } else if (afterTypeG > closeTypeG + 1) {
                         let scan = afterTypeG;
@@ -4549,7 +4592,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                             remainingAttrScanBudget -= 1;
                         }
                         if (foundClose) {
-                            pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index));
+                            pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index), scan, -1);
                             tagRe.lastIndex = closeTypeG + 1;
                         }
                     }
@@ -4558,7 +4601,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 let firstAttr = afterName;
                 while (firstAttr < maskedSurviving.length && /\s/.test(maskedSurviving[firstAttr])) firstAttr += 1;
                 if (maskedSurviving[firstAttr] === '>') {
-                    pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index), firstAttr);
+                    pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index), firstAttr, firstAttr);
                     continue;
                 }
                 let scan = afterName;
@@ -4581,10 +4624,11 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                     remainingAttrScanBudget -= 1;
                 }
                 if (foundClose) {
-                    pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index));
+                    pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index), scan, -1);
                 }
             }
         }
+        advanceBraceDepthTo(maskedSurviving.length);
     }
     if (allowJsx && matchedBareJsxOpeners && matchedBareJsxOpeners.size > 0) {
         const maskedForSse = maskRawJsxTextDelims(maskedSurviving, matchedBareJsxOpeners, matchedOpenByClose, jsxGenericArgsCache, openParenByClose);
