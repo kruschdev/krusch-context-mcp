@@ -5506,6 +5506,71 @@ test('Dual-Audit R05 Lens 2 regressions: all 7 SQLite/nugget P1 invariants', asy
                         assert.strictEqual(recordGlobalNuggetAckOpWithStatus('g_r15_other', 'remember', 20, '2038-03-01T00:00:09.000000Z', '2038-03-01T00:00:09.000000Z', db15c).persisted, true);
                     }
                 }
+
+                // R16-L2 Regressions (Astra P1-1: WAL-safe content-hashed legacy import pair_key)
+                {
+                    const { recordGlobalNuggetAckOpWithStatus } = await import('../src/sqlite-engine.js');
+                    const r16Root = path.join(tmpDir, 'r16_wal_projects');
+                    fs.mkdirSync(path.join(r16Root, 'proj_r16_wal'), { recursive: true });
+                    const leg16Path = path.join(r16Root, '.krusch-global-nuggets.db');
+                    const leg16 = new DatabaseSync(leg16Path);
+                    leg16.exec(`
+                        PRAGMA journal_mode = WAL;
+                        PRAGMA wal_autocheckpoint = 0;
+                        CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                        CREATE TABLE ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);
+                        CREATE TABLE ide_agent_global_nugget_legacy (key TEXT PRIMARY KEY, remote_updated_at TEXT NOT NULL);
+                    `);
+                    leg16.prepare(`INSERT INTO ide_agent_global_nugget_meta VALUES (1, 10, 0)`).run();
+                    leg16.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r16_wal', 'remember', 10, '2039-01-01T00:00:01.000000Z', '2039-01-01T00:00:01.000000Z', 0)`).run();
+                    leg16.exec(`PRAGMA wal_checkpoint(FULL);`);
+                    const origStat = fs.statSync(leg16Path);
+
+                    delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                    process.env.KRUSCH_PROJECTS_DIR = r16Root;
+                    process.env.SQLITE_PATH = path.join(tmpDir, 'r16_wal_shared.db');
+                    closeAllDatabases();
+                    const db16 = await getProjectDb('proj_r16_wal', { hydrate: false });
+                    assert.strictEqual(inspectGlobalNuggetLedger(db16).legacyImportOk, true);
+                    assert.strictEqual(getGlobalNuggetAckOp('g_r16_wal', db16)?.op, 'remember');
+                    assert.strictEqual(getGlobalNuggetAckOp('g_r16_wal', db16)?.gen, 10);
+
+                    // Leave dirty remember(20) in sharedDb
+                    db16.prepare(`
+                        INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                        VALUES ('g_r16_wal', NULL, 'dirty-20', 'user', '[1,0,0,0]', '2039-01-01T00:00:02.000000Z', 0, 20)
+                    `).run();
+
+                    // Commit forget(30) into WAL without checkpointing main file, and force identical main-file stat
+                    leg16.prepare(`UPDATE ide_agent_global_nugget_meta SET last_op_gen = 30 WHERE id = 1`).run();
+                    leg16.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_ops VALUES ('g_r16_wal', 'forget', 30, '2039-01-01T00:00:03.000000Z', NULL, 0)`).run();
+                    const postStat = fs.statSync(leg16Path);
+                    assert.strictEqual(postStat.size, origStat.size, 'Uncheckpointed WAL write should leave main DB file size unchanged');
+                    fs.utimesSync(leg16Path, origStat.atime, origStat.mtime);
+
+                    try {
+                        // Fresh engine reopen must detect changed WAL content hash, import forget(30), and retire dirty remember(20)
+                        closeAllDatabases();
+                        const db16Reopen = await getProjectDb('proj_r16_wal', { hydrate: false });
+                        assert.strictEqual(inspectGlobalNuggetLedger(db16Reopen).legacyImportOk, true);
+                        const ack16 = getGlobalNuggetAckOp('g_r16_wal', db16Reopen);
+                        assert.strictEqual(ack16?.op, 'forget', 'Fresh engine must import uncheckpointed WAL forget(30)');
+                        assert.strictEqual(ack16?.gen, 30);
+                        const st16 = new Map();
+                        const push16 = await pushProjectMemory('proj_r16_wal', db16Reopen, makeStorePool(st16));
+                        assert.strictEqual(push16.pushedCount, 0);
+                        assert.strictEqual(st16.has('g_r16_wal'), false, 'Dirty remember(20) must NOT resurrect forgotten key');
+
+                        // Unchanged-ledger suppression still holds across reopen after post-import same-gen timestamp advance (T3 -> T8)
+                        recordGlobalNuggetAckOpWithStatus('g_r16_wal', 'forget', 30, '2039-01-01T00:00:08.000000Z', null, db16Reopen);
+                        closeAllDatabases();
+                        const db16Reopen2 = await getProjectDb('proj_r16_wal', { hydrate: false });
+                        assert.strictEqual(inspectGlobalNuggetLedger(db16Reopen2).legacyImportOk, true);
+                        assert.strictEqual(getGlobalNuggetAckOp('g_r16_wal', db16Reopen2)?.opTs, '2039-01-01T00:00:08.000Z', 'Unchanged ledger must not overwrite committed T8 back to T3');
+                    } finally {
+                        leg16.close();
+                    }
+                }
             } finally {
                 setStorageMode(prevMode);
                 if (prevGlobalState === undefined) delete process.env.KRUSCH_GLOBAL_STATE_PATH;

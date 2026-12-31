@@ -1961,20 +1961,8 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
         if (!realStat.isFile()) {
             return { ok: true, needed: false, imported: false };
         }
-        legacyStat = realStat;
     } catch {
         return { ok: false, needed: true, imported: false };
-    }
-    const pairKey = `${targetCanon}::${legacyCanon}::${legacyStat.mtimeMs}::${legacyStat.size}`;
-    try {
-        const already = targetDb.prepare(`SELECT 1 FROM ide_agent_global_nugget_imports WHERE pair_key = ? LIMIT 1`).get(pairKey);
-        if (already) {
-            return { ok: true, needed: true, imported: false };
-        }
-    } catch (err) {
-        if (!String(err?.message || '').includes('no such table')) {
-            return { ok: false, needed: true, imported: false };
-        }
     }
     try {
         _assertSymlinkSafeDbPath(legacyPath, resolvedRoot);
@@ -1984,7 +1972,6 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
     let legacyHandle = null;
     try {
         legacyHandle = new NodeSqliteDriver(legacyPath, { readOnly: true });
-        _ensureGlobalNuggetLedgerSchema(targetDb);
         const isMissingTableErr = (err) => String(err?.message || '').includes('no such table');
         let metaRow = null;
         try {
@@ -1997,18 +1984,42 @@ function _importLegacyProjectsLedgerIfNeeded(targetDb, targetPath) {
             const opCols = legacyHandle.prepare(`PRAGMA table_info(ide_agent_global_nugget_ops)`).all();
             const hasProv = opCols.some((c) => c.name === 'provisional');
             opsRows = hasProv
-                ? legacyHandle.prepare(`SELECT key, op, op_gen, op_ts, remote_updated_at, COALESCE(provisional, 0) AS provisional FROM ide_agent_global_nugget_ops`).all()
-                : legacyHandle.prepare(`SELECT key, op, op_gen, op_ts, remote_updated_at, 0 AS provisional FROM ide_agent_global_nugget_ops`).all();
+                ? legacyHandle.prepare(`SELECT key, op, op_gen, op_ts, remote_updated_at, COALESCE(provisional, 0) AS provisional FROM ide_agent_global_nugget_ops ORDER BY key ASC`).all()
+                : legacyHandle.prepare(`SELECT key, op, op_gen, op_ts, remote_updated_at, 0 AS provisional FROM ide_agent_global_nugget_ops ORDER BY key ASC`).all();
         } catch (err) {
             if (!isMissingTableErr(err)) throw err;
         }
         let legacyRows = [];
         try {
-            legacyRows = legacyHandle.prepare(`SELECT key, remote_updated_at FROM ide_agent_global_nugget_legacy`).all();
+            legacyRows = legacyHandle.prepare(`SELECT key, remote_updated_at FROM ide_agent_global_nugget_legacy ORDER BY key ASC`).all();
         } catch (err) {
             if (!isMissingTableErr(err)) throw err;
         }
+        const contentHash = crypto.createHash('sha256').update(JSON.stringify({
+            meta: Number(metaRow?.last_op_gen || 0),
+            ops: opsRows.map((r) => [
+                r?.key ?? null,
+                r?.op ?? null,
+                Number(r?.op_gen ?? 0),
+                r?.op_ts ?? null,
+                r?.remote_updated_at ?? null,
+                Number(r?.provisional || 0) === 1 ? 1 : 0
+            ]),
+            legacy: legacyRows.map((r) => [r?.key ?? null, r?.remote_updated_at ?? null])
+        })).digest('hex');
+        const pairKey = `${targetCanon}::${legacyCanon}::${contentHash}`;
+        try {
+            const already = targetDb.prepare(`SELECT 1 FROM ide_agent_global_nugget_imports WHERE pair_key = ? LIMIT 1`).get(pairKey);
+            if (already) {
+                return { ok: true, needed: true, imported: false };
+            }
+        } catch (err) {
+            if (!isMissingTableErr(err)) {
+                throw err;
+            }
+        }
         withTransaction(targetDb, () => {
+            _ensureGlobalNuggetLedgerSchema(targetDb);
             if (metaRow && Number(metaRow.last_op_gen || 0) > 0) {
                 targetDb.prepare(`
                     INSERT INTO ide_agent_global_nugget_meta (id, last_op_gen, last_op_ts_ms)
