@@ -227,7 +227,7 @@ function getUnclosedDelimInfo(src, delimInfo) {
     return delimInfo.unclosedInfo;
 }
 
-function maskRawJsxTextDelims(src, matchedBareJsxOpeners, matchedOpenByClose, jsxGenericArgsCache, openParenByClose = null) {
+function maskRawJsxTextDelims(src, matchedBareJsxOpeners, matchedOpenByClose, jsxGenericArgsCache) {
     if (!src || !matchedBareJsxOpeners || matchedBareJsxOpeners.size === 0) return src;
     const len = src.length;
     const frames = [];
@@ -235,6 +235,12 @@ function maskRawJsxTextDelims(src, matchedBareJsxOpeners, matchedOpenByClose, js
     let exprDepth = 0;
     let chars = null;
     let i = 0;
+
+    const findFragmentOpenGt = (ltIdx) => {
+        let k = ltIdx + 1;
+        while (k < len && /\s/.test(src[k])) k += 1;
+        return k < len && src[k] === '>' ? k : -1;
+    };
 
     const pushOpenTag = (openLtIdx, tagName, afterNameIdx) => {
         let pos = afterNameIdx;
@@ -308,13 +314,16 @@ function maskRawJsxTextDelims(src, matchedBareJsxOpeners, matchedOpenByClose, js
                         i = closeInfo.cEnd + 1;
                         continue;
                     }
-                } else if (src[i + 1] === '>') {
-                    if (matchedBareJsxOpeners.has(i)) {
-                        frames.push({ kind: 'jsx', tagName: '', openLtIdx: i });
-                        activeOpenExprDepth.set(i, exprDepth);
+                } else if (src[i + 1] === '>' || /\s/.test(src[i + 1] || '')) {
+                    const fragGt = findFragmentOpenGt(i);
+                    if (fragGt > i) {
+                        if (matchedBareJsxOpeners.has(i)) {
+                            frames.push({ kind: 'jsx', tagName: '', openLtIdx: i });
+                            activeOpenExprDepth.set(i, exprDepth);
+                        }
+                        i = fragGt + 1;
+                        continue;
                     }
-                    i += 2;
-                    continue;
                 } else if (isIdentStartAt(src, i + 1)) {
                     const code = src.charCodeAt(i + 1);
                     const step =
@@ -358,11 +367,12 @@ function maskRawJsxTextDelims(src, matchedBareJsxOpeners, matchedOpenByClose, js
             }
         }
 
-        if (ch === '<' && matchedBareJsxOpeners.has(i) && (src[i + 1] === '>' || canStartJsxInJsCode(src, i, openParenByClose))) {
-            if (src[i + 1] === '>') {
+        if (ch === '<' && matchedBareJsxOpeners.has(i)) {
+            const fragGt = findFragmentOpenGt(i);
+            if (fragGt > i) {
                 frames.push({ kind: 'jsx', tagName: '', openLtIdx: i });
                 activeOpenExprDepth.set(i, exprDepth);
-                i += 2;
+                i = fragGt + 1;
                 continue;
             }
             if (isIdentStartAt(src, i + 1)) {
@@ -411,7 +421,12 @@ function isDefiniteJsxOpener(src, ltIdx) {
     if (pre < 0) return true;
     const ch = src[pre];
     if ('=([{,:?;&|*~^%'.includes(ch)) return true;
-    if (ch === '>' && pre > 0 && (src[pre - 1] === '=' || (src[pre - 1] === '<' && !(pre >= 2 && src[pre - 2] === '<')))) return true;
+    if (ch === '>' && pre > 0) {
+        if (src[pre - 1] === '=') return true;
+        let fragLt = pre - 1;
+        while (fragLt >= 0 && /\s/.test(src[fragLt])) fragLt -= 1;
+        if (fragLt >= 0 && src[fragLt] === '<' && !(fragLt > 0 && src[fragLt - 1] === '<')) return true;
+    }
     if (ch === '.' && pre >= 2 && src[pre - 1] === '.' && src[pre - 2] === '.') return true;
     if (ch === '+' || ch === '-') {
         return !(pre > 0 && src[pre - 1] === ch);
@@ -2476,14 +2491,14 @@ function hasExecutableModuleImport(maskedSource, cleanSource, specifierPattern) 
         const canStartAtSegStart = segStart === 0 || maskedSource[segStart - 1] === ';';
         const seg = maskedSource.slice(segStart, fm.index);
         const headRe = canStartAtSegStart
-            ? /(?:^|\n)[^\S\r\n\u2028\u2029]*(?:import|export)\s+[\s\S]+$/
-            : /\n[^\S\r\n\u2028\u2029]*(?:import|export)\s+[\s\S]+$/;
+            ? /(?:^|[\r\n\u2028\u2029])[^\S\r\n\u2028\u2029]*(?:import|export)\s+[\s\S]+$/
+            : /[\r\n\u2028\u2029][^\S\r\n\u2028\u2029]*(?:import|export)\s+[\s\S]+$/;
         if (headRe.test(seg)) {
             return true;
         }
     }
     const directPatterns = [
-        /(?:^|[;\n])[^\S\r\n\u2028\u2029]*import\s*(['"])/gm,
+        /(?:^|[;\r\n\u2028\u2029])[^\S\r\n\u2028\u2029]*import\s*(['"])/gm,
         /\b(?:require|import)\s*\(\s*(['"])/gm
     ];
     for (const re of directPatterns) {
@@ -4633,13 +4648,13 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 scopeOpenTags[braceDepth].push({ tagName: tName, idx });
                 scopeOpenCounts[braceDepth] += 1;
             };
-            const tagRe = /<(?:(\/)(?:([\p{ID_Start}$_][\p{ID_Continue}$.-]*)(?=\s|>|<)|(?=\s*>))|(?:([\p{ID_Start}$_][\p{ID_Continue}$.-]*)(?=\s|>|<)|(?=>)))/gu;
+            const tagRe = /<(\/)?(?:([\p{ID_Start}$_][\p{ID_Continue}$.-]*)(?=\s|>|<)|(?=\s*>))/gu;
             let remainingAttrScanBudget = Math.max(65536, maskedSurviving.length * 2);
             let tm;
             while ((tm = tagRe.exec(maskedSurviving)) !== null) {
                 advanceBraceDepthTo(tm.index);
                 const isClose = tm[1] === '/';
-                const tagName = tm[2] || tm[3] || '';
+                const tagName = tm[2] || '';
                 const afterName = tm.index + tm[0].length;
                 if (isClose) {
                     let cEnd = afterName;
@@ -4714,7 +4729,10 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                     let firstAttr = afterName;
                     while (firstAttr < maskedSurviving.length && /\s/.test(maskedSurviving[firstAttr])) firstAttr += 1;
                     if (maskedSurviving[firstAttr] === '>') {
-                        pushScopedOpener(tagName, tm.index, isDefiniteJsxOpener(maskedSurviving, tm.index), firstAttr);
+                        if (tagName === '' && tm.index > 0 && maskedSurviving[tm.index - 1] === '<') {
+                            continue;
+                        }
+                        pushScopedOpener(tagName, tm.index, tagName === '' || isDefiniteJsxOpener(maskedSurviving, tm.index), firstAttr);
                         continue;
                     }
                     let scan = afterName;
@@ -4742,7 +4760,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 }
             }
             if (matchedBareJsxOpeners.size > 0) {
-                const maskedForSse = maskRawJsxTextDelims(maskedSurviving, matchedBareJsxOpeners, matchedOpenByClose, jsxGenericArgsCache, openParenByClose);
+                const maskedForSse = maskRawJsxTextDelims(maskedSurviving, matchedBareJsxOpeners, matchedOpenByClose, jsxGenericArgsCache);
                 if (maskedForSse !== maskedSurviving) {
                     maskedSurviving = maskedForSse;
                     delimInfo = buildBalancedDelimMap(maskedSurviving, allowJsx);

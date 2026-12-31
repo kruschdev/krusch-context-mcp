@@ -3877,6 +3877,61 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R40 ts-gen-fn JSX control FP: ${snippet}`);
         }
     });
+
+    await t.test('48. R41-L1 regressions: spaced fragment openers, truncated inline JSX children, and non-LF import line terminators', () => {
+        const makeDiff = (snippet, file = 'src/a.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        // 1. Astra R41 P1-1: spaced fragment openers `< >`
+        const spacedFragOpen = 'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]=choose(< >)</ >, "text/event-stream");';
+        assert.equal(detectHandRolledBoilerplate(spacedFragOpen, 'src/a.jsx')[0]?.id, 'INV-LEGO-SSE', '.jsx R41 spaced frag open FN');
+        assert.equal(detectHandRolledBoilerplate(spacedFragOpen, 'src/a.tsx')[0]?.id, 'INV-LEGO-SSE', '.tsx R41 spaced frag open FN');
+        assert.equal(detectHandRolledBoilerplate(makeDiff(spacedFragOpen, 'src/a.tsx'))[0]?.id, 'INV-LEGO-SSE', 'diff R41 spaced frag open FN');
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nconst x = < ><span>a</span></ >;\nif (a) <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (isValidElement(< >1)</ >)) <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>',
+            'headers["Cache-Control"]="no-cache";\nif (isValidElement(< ><span>1)</span></ >)) <Box>(note) res.setHeader("Content-Type", "text/event-stream")</Box>'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/a.tsx'), [], `.tsx R41 spaced frag open FP: ${snippet}`);
+        }
+
+        // 2. Astra R41 P1-2: truncated outer JSX inline child
+        for (const file of ['src/a.tsx', 'src/a.jsx']) {
+            const truncatedInlineDiff = [
+                `--- a/${file}`,
+                `+++ b/${file}`,
+                '@@ -10,2 +10,3 @@',
+                '+headers["Cache-Control"]="no-cache";',
+                ' const x=<div>Example <Box>',
+                ' res.setHeader("Content-Type","text/event-stream")</Box>'
+            ].join('\n');
+            assert.deepEqual(detectHandRolledBoilerplate(truncatedInlineDiff), [], `diff R41 truncated inline JSX FP (${file})`);
+        }
+        const truncatedExecDiff = [
+            '--- a/src/a.tsx',
+            '+++ b/src/a.tsx',
+            '@@ -10,2 +10,3 @@',
+            '+headers["Cache-Control"]="no-cache";',
+            ' const x=<div>{get<Box>() && res.setHeader("Content-Type","text/event-stream")}',
+            ' </Box>'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(truncatedExecDiff)[0]?.id, 'INV-LEGO-SSE', 'diff R41 truncated outer JSX exec FN');
+
+        // 3. Astra R41 P2-1: non-LF import line terminators
+        for (const snippet of [
+            "import 'x';\rimport {Pool} from 'pg'; new Pool();",
+            "import 'x'\rimport {Pool} from 'pg'; new Pool();",
+            "import 'x'\u2028import {Pool} from 'pg'; new Pool();",
+            "import 'x'\u2029import {Pool} from 'pg'; new Pool();"
+        ]) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/a.js')[0]?.id, 'INV-LEGO-DB', `R41 non-LF import FN: ${JSON.stringify(snippet)}`);
+        }
+    });
 });
 
 
