@@ -1251,6 +1251,77 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts swallowed failed: ${snippet}`);
         }
     });
+
+    await t.test('18. R11-L1 regressions: qualified import assertions, parenthesized cache ternaries, ?? fallback controls, and extended postParenOp', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        // 1. Astra P1-3 & Carbon P1-1: top-level qualified import("./config").Member assertions
+        const qualifiedImportAssertions = [
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", value] as import("./config").HeaderPair]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", value] as typeof import("./config").Pair]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", value] satisfies import("./config").Pair]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", value] as import("./config").A & import("./config").B]);',
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", value] as import("./config").Pair<string>]);'
+        ];
+        for (const snippet of qualifiedImportAssertions) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw import assert failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts import assert failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff import assert failed: ${snippet}`);
+        }
+        // Invalid `as (x).foo()` must still NOT be treated as a valid TS tuple assertion
+        assert.deepEqual(
+            detectHandRolledBoilerplate('new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", value] as (x).foo()]);', 'src/sse.ts'),
+            []
+        );
+
+        // 2. Astra P1-1: parenthesized conditional cache values inside flat-array comparison swallow
+        const parenTernaryCacheSnippets = [
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (privateMode ? "no-store" : "no-cache"), "Y", c>(0), "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (privateMode ? "no-store" : "no-cache"), "Y", c>(0) ? "1" : "0", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of parenTernaryCacheSnippets) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw paren ternary failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts paren ternary failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff paren ternary failed: ${snippet}`);
+        }
+
+        // 3. Astra P1-2: valid TS generic calls with ?? fallback / definite TS type args must return []
+        const validGenericFallbackControls = [
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", keyof Config>(cfg) ?? "default", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Config["Cache-Control"]>(cfg) ?? "default", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Other>(cfg) ?? "default", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", keyof Config>(cfg) ? "a" : "b", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Config["Cache-Control"]>(cfg) || "default", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of validGenericFallbackControls) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw generic fallback FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts generic fallback FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff generic fallback FP: ${snippet}`);
+        }
+
+        // 4. Carbon P1-2: extended postParenOp equality/relational/assertion chains and >96-char ternaries
+        const extendedPostParenSnippets = [
+            'res.writeHead(200, ["X", a<b, "Content-Type", c>(0) === true ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", c>(0) !== false ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", c>(0) == 1 ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", c>(0) != 0 ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", c>(0) >= 1 ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", c>(0) as any ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", c> (0) === true ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);',
+            `res.writeHead(200, ["X", a<b, "Content-Type", c>(0) ? "application/octet-stream${'x'.repeat(68)}" : "text/event-stream", "Cache-Control", "no-cache"]);`
+        ];
+        for (const snippet of extendedPostParenSnippets) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw postParen failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts postParen failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff postParen failed: ${snippet}`);
+        }
+    });
 });
 
 

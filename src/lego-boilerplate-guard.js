@@ -951,7 +951,44 @@ function findTopLevelColon(maskedEntry) {
 
 const TS_PAREN_PREFIX_KEYWORDS = new Set(['new', 'readonly', 'keyof', 'typeof', 'extends', 'infer', 'import']);
 const TS_PRIMITIVE_TYPE_RE = /^(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)$/;
+const TS_DEFINITE_TYPE_PREFIX_RE = /^(?:keyof|readonly|infer|unique|abstract|import)\b/;
+const TS_UTILITY_GENERIC_RE = /^(?:Record|Partial|Required|Readonly|Pick|Omit|Exclude|Extract|ReturnType|Parameters|Awaited|NonNullable|Promise|Array|Map|Set)\s*</;
+const TS_PASCAL_INDEXED_TYPE_RE = /^[A-Z][\w$]*\s*\[/;
+const SSE_CACHE_DIRECTIVE_RE = /['"`][^'"`]*(?:no-cache|no-store|no-transform|must-revalidate|private|public|max-age|s-maxage|\bno\b|\byes\b)/i;
 const QUOTED_LITERAL_RE = /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/;
+
+function isDefinitelyTsTypeArg(arg) {
+    const clean = arg.clean;
+    const masked = arg.masked;
+    return (
+        TS_PRIMITIVE_TYPE_RE.test(clean) ||
+        TS_DEFINITE_TYPE_PREFIX_RE.test(masked) ||
+        TS_UTILITY_GENERIC_RE.test(masked) ||
+        TS_PASCAL_INDEXED_TYPE_RE.test(masked) ||
+        masked.includes('=>') ||
+        masked.includes('|') ||
+        masked.includes('&')
+    );
+}
+
+function findCurrentTopLevelElementEnd(masked, startIdx) {
+    let pDepth = 0;
+    let bDepth = 0;
+    let cDepth = 0;
+    for (let i = startIdx; i < masked.length; i++) {
+        const ch = masked[i];
+        if (ch === '(') pDepth += 1;
+        else if (ch === ')' && pDepth > 0) pDepth -= 1;
+        else if (ch === '[') bDepth += 1;
+        else if (ch === ']' && bDepth > 0) bDepth -= 1;
+        else if (ch === '{') cDepth += 1;
+        else if (ch === '}' && cDepth > 0) cDepth -= 1;
+        else if (ch === ',' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            return i;
+        }
+    }
+    return masked.length;
+}
 
 function isPrecededByQuotedFlatArrayKey(masked, openIdx) {
     let i = openIdx - 1;
@@ -1005,25 +1042,50 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
             }
         }
 
-        let postParenOp = '';
-        let postParenCleanTail = '';
+        let postParenKind = '';
+        let elemCleanTail = '';
         if (nextIdx < masked.length && masked[nextIdx] === '(') {
             const closeP = findMatchingDelim(masked, nextIdx, '(', ')');
             if (closeP > nextIdx && masked[closeP] === ')') {
                 let p = closeP + 1;
                 while (p < masked.length && /\s/.test(masked[p])) p += 1;
-                if (p < masked.length) {
-                    if (masked[p] === '?' && masked[p + 1] !== '?' && masked[p + 1] !== '.') {
-                        postParenOp = '?';
+                const elemEnd = findCurrentTopLevelElementEnd(masked, closeP + 1);
+                if (p < elemEnd) {
+                    const elemMaskedTail = masked.slice(p, elemEnd);
+                    elemCleanTail = clean.slice(p, elemEnd);
+                    if (elemMaskedTail.startsWith('?') && !elemMaskedTail.startsWith('??') && !elemMaskedTail.startsWith('?.')) {
+                        postParenKind = 'ternary';
+                    } else if (elemMaskedTail.startsWith('&&') || elemMaskedTail.startsWith('||')) {
+                        postParenKind = 'logical';
                     } else if (
-                        (masked[p] === '&' && masked[p + 1] === '&') ||
-                        (masked[p] === '|' && masked[p + 1] === '|') ||
-                        (masked[p] === '?' && masked[p + 1] === '?')
+                        !elemMaskedTail.startsWith('??') &&
+                        (/^(?:===|!==|==|!=|>=|<=|>|<)/.test(elemMaskedTail) || /^(?:as|satisfies)\b/.test(elemMaskedTail))
                     ) {
-                        postParenOp = masked.slice(p, p + 2);
-                    }
-                    if (postParenOp) {
-                        postParenCleanTail = clean.slice(p, Math.min(clean.length, p + 96));
+                        let tp = 0;
+                        let tb = 0;
+                        let tc = 0;
+                        let foundLogical = false;
+                        for (let j = 0; j < elemMaskedTail.length; j++) {
+                            const c = elemMaskedTail[j];
+                            if (c === '(') tp += 1;
+                            else if (c === ')' && tp > 0) tp -= 1;
+                            else if (c === '[') tb += 1;
+                            else if (c === ']' && tb > 0) tb -= 1;
+                            else if (c === '{') tc += 1;
+                            else if (c === '}' && tc > 0) tc -= 1;
+                            else if (tp === 0 && tb === 0 && tc === 0) {
+                                if (c === '?' && elemMaskedTail[j + 1] !== '?' && elemMaskedTail[j + 1] !== '.') {
+                                    postParenKind = 'ternary';
+                                    break;
+                                }
+                                if ((c === '&' && elemMaskedTail[j + 1] === '&') || (c === '|' && elemMaskedTail[j + 1] === '|')) {
+                                    foundLogical = true;
+                                }
+                            }
+                        }
+                        if (!postParenKind && foundLogical) {
+                            postParenKind = 'logical';
+                        }
                     }
                 }
             }
@@ -1035,10 +1097,13 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
             const valArg = topArgs[k + 1];
             if (k + 1 < topArgs.length - 1) {
                 if (kind === 'mime' && SSE_MIME_RE.test(valArg.clean)) return true;
-                if (kind === 'cache' && QUOTED_LITERAL_RE.test(valArg.clean)) return true;
-            } else if (postParenOp) {
-                if (kind === 'mime' && SSE_MIME_RE.test(postParenCleanTail)) return true;
-                if (kind === 'cache' && !TS_PRIMITIVE_TYPE_RE.test(valArg.clean)) return true;
+                if (kind === 'cache' && (QUOTED_LITERAL_RE.test(valArg.clean) || (valArg.masked.startsWith('(') && /['"`]/.test(valArg.clean)))) return true;
+            } else if (postParenKind) {
+                if (kind === 'mime' && SSE_MIME_RE.test(elemCleanTail)) return true;
+                if (kind === 'cache' && !isDefinitelyTsTypeArg(valArg)) {
+                    if (postParenKind === 'ternary') return true;
+                    if (postParenKind === 'logical' && SSE_CACHE_DIRECTIVE_RE.test(elemCleanTail)) return true;
+                }
             }
         }
     }
@@ -1065,6 +1130,7 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
     let prevNonWs = '<';
     let hasExtendsAtTop = false;
     let hasCondQuestionAtTop = false;
+    const parenHasExtends = [];
     let topArgStart = openIdx + 1;
     const topArgs = [];
 
@@ -1081,6 +1147,24 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
             if ((ch === '&' && masked[i + 1] === '&') || (ch === '|' && masked[i + 1] === '|')) return -1;
             if (ch === '?' && masked[i + 1] === '?') return -1;
             if ((ch === '=' || ch === '!') && masked[i + 1] === '=') return -1;
+            if (
+                pDepth > 0 &&
+                ch === 'e' &&
+                masked.startsWith('extends', i) &&
+                !/[\w$]/.test(masked[i - 1] || '') &&
+                !/[\w$]/.test(masked[i + 7] || '')
+            ) {
+                parenHasExtends[pDepth - 1] = true;
+            }
+            if (pDepth > 0 && ch === '?') {
+                let peek = i + 1;
+                while (peek < masked.length && /\s/.test(masked[peek])) peek += 1;
+                const nextAfterQ = peek < masked.length ? masked[peek] : '';
+                const isOptionalParamOrChain = nextAfterQ === ':' || nextAfterQ === ',' || nextAfterQ === ')' || nextAfterQ === '.';
+                if (!isOptionalParamOrChain && !parenHasExtends[pDepth - 1]) {
+                    return -1;
+                }
+            }
         }
         if (aDepth === 1 && pDepth === 0 && bDepth === 0 && cDepth === 0) {
             if (ch === ';' || ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '%') return -1;
@@ -1120,10 +1204,12 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                 const prevWord = masked.slice(wStart + 1, wEnd + 1);
                 if (prevWord && !TS_PAREN_PREFIX_KEYWORDS.has(prevWord)) return -1;
             }
+            parenHasExtends.push(false);
             pDepth += 1;
         }
         else if (ch === ')') {
             if (pDepth === 0) return -1;
+            parenHasExtends.pop();
             pDepth -= 1;
         } else if (ch === '[') bDepth += 1;
         else if (ch === ']') {
@@ -1239,6 +1325,9 @@ function isBalancedTsTypeSuffix(trailingMasked) {
     let awaitingTypeAfterKw = false;
     let prevNonWs = '';
     let prevWasIdent = false;
+    let prevWasImportKw = false;
+    let topParenFromImport = false;
+    let prevWasImportParen = false;
 
     while (i < s.length) {
         const ch = s[i];
@@ -1259,12 +1348,14 @@ function isBalancedTsTypeSuffix(trailingMasked) {
                     i += 2;
                     prevNonWs = '>';
                     prevWasIdent = false;
+                    prevWasImportKw = false;
+                    prevWasImportParen = false;
                     sawTypeToken = true;
                     continue;
                 }
                 return false;
             }
-            if (ch === '.' && (prevNonWs === ']' || prevNonWs === ')' || prevNonWs === '}')) {
+            if (ch === '.' && (prevNonWs === ']' || prevNonWs === '}' || (prevNonWs === ')' && !prevWasImportParen))) {
                 return false;
             }
             if (ch === '(' && (prevWasIdent || prevNonWs === '>' || prevNonWs === ']' || prevNonWs === ')')) {
@@ -1280,6 +1371,8 @@ function isBalancedTsTypeSuffix(trailingMasked) {
                     i = end;
                     prevNonWs = word[word.length - 1];
                     prevWasIdent = false;
+                    prevWasImportKw = false;
+                    prevWasImportParen = false;
                     continue;
                 }
                 if (TS_TYPE_PREFIX_KEYWORDS.has(word) && prevNonWs !== '.') {
@@ -1287,6 +1380,8 @@ function isBalancedTsTypeSuffix(trailingMasked) {
                     i = end;
                     prevNonWs = word[word.length - 1];
                     prevWasIdent = false;
+                    prevWasImportKw = word === 'import';
+                    prevWasImportParen = false;
                     continue;
                 }
                 awaitingTypeAfterKw = false;
@@ -1294,13 +1389,27 @@ function isBalancedTsTypeSuffix(trailingMasked) {
                 i = end;
                 prevNonWs = word[word.length - 1];
                 prevWasIdent = true;
+                prevWasImportKw = false;
+                prevWasImportParen = false;
                 continue;
             }
         }
-        if (ch === '(') pDepth += 1;
-        else if (ch === ')') {
+        let closedImportParen = false;
+        if (ch === '(') {
+            if (atTop) {
+                topParenFromImport = prevWasImportKw;
+                prevWasImportKw = false;
+                prevWasImportParen = false;
+            }
+            pDepth += 1;
+        } else if (ch === ')') {
             pDepth -= 1;
             if (pDepth < 0) return false;
+            if (pDepth === 0 && bDepth === 0 && cDepth === 0 && aDepth === 0) {
+                prevWasImportParen = topParenFromImport;
+                closedImportParen = topParenFromImport;
+                topParenFromImport = false;
+            }
         } else if (ch === '[') bDepth += 1;
         else if (ch === ']') {
             bDepth -= 1;
@@ -1321,6 +1430,12 @@ function isBalancedTsTypeSuffix(trailingMasked) {
         if (awaitingTypeAfterKw && (ch === '(' || ch === '[' || ch === '{' || /[0-9]/.test(ch))) {
             awaitingTypeAfterKw = false;
             sawTypeToken = true;
+        }
+        if (atTop) {
+            prevWasImportKw = false;
+            if (!closedImportParen) {
+                prevWasImportParen = false;
+            }
         }
         prevNonWs = ch;
         prevWasIdent = /[A-Za-z0-9_$]/.test(ch);
