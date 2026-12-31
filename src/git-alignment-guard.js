@@ -456,16 +456,40 @@ function resolveAnchoredQuoteRanges(headText, quotedSentence, { startLine = null
  */
 export function resolvePreEditSnippetRanges(currentFileText, snippetText) {
     if (!currentFileText || !snippetText) return [];
-    const exactRanges = findExactSnippetRanges(currentFileText, snippetText);
-    if (exactRanges.length > 0) return exactRanges;
 
     const cur = String(currentFileText).replace(/\r\n/g, '\n');
     const snip = String(snippetText).replace(/\r\n/g, '\n').replace(/\n+$/, '');
     if (!snip.trim()) return [];
 
-    // 2. Full-file replacement prefix/suffix trim (only when snippet plausibly covers the file)
     const curLines = cur.replace(/\n+$/, '').split('\n');
     const nextLines = snip.split('\n');
+
+    // 1. Check plausible equal-line-count full-file replacements BEFORE non-line-bounded
+    // exact substring matches (e.g. shortening line 2 from `8080` to `80` in a 2-line file).
+    if (nextLines.length >= 2 && curLines.length >= 2 && nextLines.length === curLines.length) {
+        let head = 0;
+        while (head < curLines.length && curLines[head] === nextLines[head]) {
+            head += 1;
+        }
+        let tail = 0;
+        while (
+            tail < curLines.length - head &&
+            curLines[curLines.length - 1 - tail] === nextLines[nextLines.length - 1 - tail]
+        ) {
+            tail += 1;
+        }
+        if (head > 0 || tail > 0) {
+            const endLine = curLines.length - tail;
+            if (endLine >= head + 1) {
+                return [[head + 1, Math.min(endLine, head + MAX_HUNK_LINES)]];
+            }
+        }
+    }
+
+    const exactRanges = findExactSnippetRanges(currentFileText, snippetText);
+    if (exactRanges.length > 0) return exactRanges;
+
+    // 2. Full-file replacement prefix/suffix trim (only when snippet plausibly covers the file)
     if (nextLines.length >= 2 && curLines.length >= 2) {
         let head = 0;
         while (head < curLines.length && head < nextLines.length && curLines[head] === nextLines[head]) {
@@ -779,9 +803,9 @@ export function extractProjectCoChangeRules({ projectDb, ruleWeights = new Map()
         const seenNugKeys = new Set();
         const nugRows = [];
         for (const row of rawNugRows) {
-            const normKey = String(row.key || '').toLowerCase();
-            if (seenNugKeys.has(normKey)) continue;
-            seenNugKeys.add(normKey);
+            const exactKey = String(row.key || '');
+            if (seenNugKeys.has(exactKey)) continue;
+            seenNugKeys.add(exactKey);
             nugRows.push(row);
         }
         for (const n of nugRows) {
@@ -982,6 +1006,33 @@ function parseCoChangeMemoryRow(row) {
     };
 }
 
+const JS_RUNTIME_NAMES = new Set(['node', 'nodejs', 'tsx', 'ts-node', 'bun', 'deno', 'mocha']);
+
+function isPrecededByJsRuntimeInvocation(src, matchIndex) {
+    const before = src.slice(0, matchIndex);
+    const segMatch = /(?:^|[\r\n;&|`])([^;\r\n&|`]*)$/.exec(before);
+    const segment = segMatch ? segMatch[1] : before;
+    const tokens = segment.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return false;
+    for (let i = tokens.length - 1; i >= 0; i--) {
+        const tok = tokens[i].replace(/^["'`(]+|["'`)]+$/g, '');
+        if (!tok) continue;
+        const base = tok.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+        if (JS_RUNTIME_NAMES.has(base)) {
+            return true;
+        }
+        if (tok.startsWith('-')) {
+            continue;
+        }
+        const prevTok = i > 0 ? tokens[i - 1].replace(/^["'`(]+|["'`)]+$/g, '') : '';
+        if (prevTok.startsWith('-')) {
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 function extractCliCoChangeFlags(text) {
     const whenGlobs = [];
     const requireGlobs = [];
@@ -991,7 +1042,11 @@ function extractCliCoChangeFlags(text) {
     const flagRe = /--(when|requires?)\s+(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s'"`,;|]+))/gi;
     let m;
     while ((m = flagRe.exec(src)) !== null) {
-        const isWhen = m[1].toLowerCase() === 'when';
+        const flagName = m[1].toLowerCase();
+        const isWhen = flagName === 'when';
+        if (flagName === 'require' && isPrecededByJsRuntimeInvocation(src, m.index)) {
+            continue;
+        }
         if (isWhen) sawWhenMarker = true;
         else sawRequireMarker = true;
         const val = (m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
@@ -1813,14 +1868,47 @@ function resolveTerminalReplacement(rowId, byIdMap) {
  * the exact same file hash or verbatim `quoted_sentence` as the superseded memory
  * (e.g., milestone rollups `#1072 -> #1073` where the code span remains authoritative).
  */
+function resolveCanonicalGitRelPath(rawPath, gitCtx) {
+    if (!rawPath || typeof rawPath !== 'string') return null;
+    const unquoted = unquoteGitPath(rawPath);
+    if (!unquoted || unquoted === '/dev/null' || /[\x00-\x1f\x7f]/.test(unquoted)) return null;
+    if (gitCtx?.gitRoot) {
+        if (path.isAbsolute(unquoted)) {
+            return normalizeRepoOrAbsPath(unquoted, gitCtx);
+        }
+        const safe = resolveSafeRepoFile(unquoted, gitCtx);
+        if (safe?.gitRelPath) {
+            return normalizeRepoRelativePath(safe.gitRelPath);
+        }
+        const norm = normalizeRepoRelativePath(unquoted);
+        if (!norm) return null;
+        for (const base of [gitCtx.projectRoot, gitCtx.gitRoot].filter(Boolean)) {
+            const candidateAbs = path.resolve(base, norm);
+            try {
+                if (fs.existsSync(candidateAbs)) {
+                    const realAbs = fs.realpathSync(candidateAbs);
+                    const gitRel = path.relative(gitCtx.gitRoot, realAbs).replace(/\\/g, '/');
+                    if (gitRel && !gitRel.startsWith('..') && !path.isAbsolute(gitRel)) {
+                        return normalizeRepoRelativePath(gitRel);
+                    }
+                }
+            } catch {
+                // ignore fs errors and continue fallback
+            }
+        }
+        return norm;
+    }
+    return normalizeRepoOrAbsPath(unquoted, gitCtx);
+}
+
 function isCodeReRatifiedByReplacement(oldProv, replProv, gitCtx = null) {
     if (!oldProv?.file || !replProv?.file) return false;
     const oldIsAbs = path.isAbsolute(unquoteGitPath(oldProv.file));
     const replIsAbs = path.isAbsolute(unquoteGitPath(replProv.file));
-    const oldFile = normalizeRepoOrAbsPath(oldProv.file, gitCtx);
-    const replFile = normalizeRepoOrAbsPath(replProv.file, gitCtx);
+    const oldFile = resolveCanonicalGitRelPath(oldProv.file, gitCtx);
+    const replFile = resolveCanonicalGitRelPath(replProv.file, gitCtx);
     if (!oldFile || !replFile) return false;
-    const sameFile = (oldIsAbs || replIsAbs)
+    const sameFile = (gitCtx?.gitRoot || oldIsAbs || replIsAbs)
         ? oldFile === replFile
         : (oldFile === replFile || oldFile.endsWith('/' + replFile) || replFile.endsWith('/' + oldFile));
     if (!sameFile) return false;

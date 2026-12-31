@@ -47,6 +47,7 @@ import { pool, endPoolIfInitialized } from '../db/pool.js';
 import { unifiedRetrieve } from './unified-retrieval.js';
 import { getStorageMode, setStorageMode, closeSqliteDb } from './storage-adapter.js';
 import { getProjectDb, closeAllDatabases } from './sqlite-engine.js';
+import { assertValidExplicitProject } from './project-helper.js';
 
 async function loadMcpToolkit() {
   const loaded = await importToolkitModule('@krusch/toolkit/mcp', '../../../lib/mcp-server.js', import.meta.url);
@@ -561,6 +562,11 @@ export async function dispatchContextTool(name, rawArgs = {}, _request = null) {
     // 1. krusch_context_retrieve (alias: retrieve)
     if (name === "krusch_context_retrieve" || name === "retrieve") {
       validateCommonOptionalArgs(args);
+      if (hasOwn(args, 'active_project') && args.active_project !== undefined && args.active_project !== null && typeof args.active_project !== 'string') {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid 'active_project': expected a string.`);
+      }
+      assertValidExplicitProject(args.project);
+      assertValidExplicitProject(args.active_project);
       if (hasOwn(args, 'query') && args.query !== undefined && typeof args.query !== 'string') {
         throw new McpError(ErrorCode.InvalidParams, `Invalid 'query': expected a string.`);
       }

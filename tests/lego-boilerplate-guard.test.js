@@ -739,6 +739,99 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         assert.equal(removedSignalFindings.length, 1);
         assert.equal(removedSignalFindings[0].id, 'INV-LEGO-REACT-FETCH');
     });
+
+    await t.test('10. R03-L1 regressions: typed/aliased SSE headers, multiline Python writes, header value attribution, truncated React hunks & signal-only deletions', () => {
+        // Astra #6: Typed TS assignment and arbitrary variable name passed to res.writeHead
+        const aliasedHdrs = [
+            'const hdrs = {"Content-Type":"text/event-stream","Cache-Control":"no-cache"};',
+            'res.writeHead(200, hdrs);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(aliasedHdrs, 'src/stream.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        const typedHdrs = [
+            'const streamHeaders: Record<string,string> = {"Content-Type":"text/event-stream","Cache-Control":"no-cache"};',
+            'res.writeHead(200, streamHeaders);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(typedHdrs, 'src/stream.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        // Astra #7 / Carbon #2: Multiline Python indexed header assignment with balanced parens and continuation
+        const pyMultilineParens = [
+            'response.headers["Content-Type"] = (',
+            '    "text/event-stream"',
+            ')',
+            'response.headers["Cache-Control"] = "no-cache"'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(pyMultilineParens, 'app/stream.py')[0]?.id, 'INV-LEGO-SSE');
+
+        const pyBackslash = [
+            'response.headers["Content-Type"] = \\',
+            '    "text/event-stream"',
+            'response.headers["Cache-Control"] = "no-cache"'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(pyBackslash, 'app/stream.py')[0]?.id, 'INV-LEGO-SSE');
+
+        // Astra #8: Adding "Access-Control-Expose-Headers": "Cache-Control" must NOT trigger INV-LEGO-SSE
+        const exposeHeaderDiff = [
+            'diff --git a/src/sse.js b/src/sse.js',
+            '--- a/src/sse.js',
+            '+++ b/src/sse.js',
+            '@@ -1,5 +1,6 @@',
+            ' res.writeHead(200, {',
+            '   "Content-Type": "text/event-stream",',
+            '   "Cache-Control": "no-cache",',
+            '+  "Access-Control-Expose-Headers": "Cache-Control",',
+            ' });'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(exposeHeaderDiff), []);
+
+        // Astra #9: Truncated 3-line context hunk containing visible signal: ctrl.signal must NOT false-positive
+        const truncatedWithSignal = [
+            'diff --git a/src/Panel.jsx b/src/Panel.jsx',
+            '--- a/src/Panel.jsx',
+            '+++ b/src/Panel.jsx',
+            '@@ -1,6 +1,6 @@',
+            ' useEffect(() => {',
+            '   fetch("/api/items", {',
+            '-    method: "PUT",',
+            '+    method: "POST",',
+            '     signal: ctrl.signal,',
+            '     headers: {',
+            '       Accept: "application/json",'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(truncatedWithSignal), []);
+
+        // Astra #9: Truncated hunk with unclosed nested options object (signal absent so far) must NOT assume absence
+        const truncatedIncomplete = [
+            'diff --git a/src/Panel.jsx b/src/Panel.jsx',
+            '--- a/src/Panel.jsx',
+            '+++ b/src/Panel.jsx',
+            '@@ -1,6 +1,6 @@',
+            ' useEffect(() => {',
+            '   fetch("/api/items", {',
+            '-    method: "PUT",',
+            '+    method: "POST",',
+            '     headers: {',
+            '       Accept: "application/json",'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(truncatedIncomplete), []);
+
+        // Astra #10: Deleting ONLY signal: ctrl.signal, from multiline fetch must report INV-LEGO-REACT-FETCH
+        const deleteSignalOnlyDiff = [
+            'diff --git a/src/Panel.jsx b/src/Panel.jsx',
+            '--- a/src/Panel.jsx',
+            '+++ b/src/Panel.jsx',
+            '@@ -1,6 +1,5 @@',
+            ' useEffect(() => {',
+            '   fetch("/api/items", {',
+            '     method: "POST",',
+            '-    signal: ctrl.signal,',
+            '   });',
+            ' }, []);'
+        ].join('\n');
+        const delSignalFindings = detectHandRolledBoilerplate(deleteSignalOnlyDiff);
+        assert.equal(delSignalFindings.length, 1);
+        assert.equal(delSignalFindings[0].id, 'INV-LEGO-REACT-FETCH');
+    });
 });
 
 

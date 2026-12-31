@@ -30,8 +30,6 @@ const MAX_OUTPUT_CONTENT_CHARS = 600;
 const MAX_TRIGGERED_BY_CHARS = 200;
 const VALID_FEEDBACK_VALUES = new Set(['helpful', 'unhelpful', 'false_positive']);
 const FEEDBACK_MAX_WEIGHT = 2.0;
-const _seenFeedbackIdempotencyKeys = new Set();
-const MAX_SEEN_IDEMPOTENCY_KEYS = 2048;
 
 const DETERMINISTIC_CATEGORY_RANK = {
     blocker: 4,
@@ -556,19 +554,12 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, idempote
     else if (cleanFeedback === 'unhelpful') weightDelta = -0.3;
     else if (cleanFeedback === 'false_positive') weightDelta = -0.6;
 
+    const scopedIdemProject = targetProject || '';
     const cleanIdemKey = typeof idempotency_key === 'string' && idempotency_key.trim()
-        ? `${targetProject || ''}\0${normalizedRuleId}\0${cleanFeedback}\0${idempotency_key.trim()}`
+        ? `${normalizedRuleId}\0${cleanFeedback}\0${idempotency_key.trim()}`
         : null;
-    if (cleanIdemKey && _seenFeedbackIdempotencyKeys.has(cleanIdemKey)) {
-        return {
-            content: [{
-                type: "text",
-                text: `[krusch-context] ✅ Feedback '${cleanFeedback}' for rule #${rule_id} already recorded (idempotent replay).`
-            }]
-        };
-    }
 
-    // Record in SQLite inside BEGIN IMMEDIATE transaction
+    // Record in SQLite inside BEGIN IMMEDIATE transaction (idempotency persisted transactionally)
     let persisted = false;
     let isReplay = false;
     let persistError = null;
@@ -577,16 +568,25 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, idempote
             const db = await getDbFn(targetProject);
             if (db) {
                 const legacyId = legacyRuleIdFromNormalized(normalizedRuleId);
-                let hasExternalTx = false;
-                try {
-                    hasExternalTx = Boolean(db?.isTransaction);
-                } catch {
-                    hasExternalTx = false;
-                }
                 withTransaction(db, () => {
-                    if (cleanIdemKey && _seenFeedbackIdempotencyKeys.has(cleanIdemKey)) {
-                        isReplay = true;
-                        return;
+                    if (cleanIdemKey) {
+                        db.exec(`
+                            CREATE TABLE IF NOT EXISTS auditor_feedback_idempotency (
+                                project TEXT NOT NULL DEFAULT '',
+                                idempotency_key TEXT NOT NULL,
+                                rule_id TEXT,
+                                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                                PRIMARY KEY (project, idempotency_key)
+                            )
+                        `);
+                        const claim = db.prepare(`
+                            INSERT OR IGNORE INTO auditor_feedback_idempotency (project, idempotency_key, rule_id)
+                            VALUES (?, ?, ?)
+                        `).run(scopedIdemProject, cleanIdemKey, normalizedRuleId);
+                        if (!claim || claim.changes === 0) {
+                            isReplay = true;
+                            return;
+                        }
                     }
                     let existing = db.prepare(
                         `SELECT weight FROM auditor_feedback WHERE project = ? AND rule_id = ? ORDER BY id DESC LIMIT 1`
@@ -603,13 +603,6 @@ export async function recordNudgeFeedback({ rule_id, feedback, project, idempote
                         VALUES (?, ?, ?, ?)
                     `).run(targetProject, normalizedRuleId, cleanFeedback, newWeight);
                 });
-                if (!isReplay && cleanIdemKey && !hasExternalTx) {
-                    if (_seenFeedbackIdempotencyKeys.size >= MAX_SEEN_IDEMPOTENCY_KEYS) {
-                        const firstKey = _seenFeedbackIdempotencyKeys.values().next().value;
-                        _seenFeedbackIdempotencyKeys.delete(firstKey);
-                    }
-                    _seenFeedbackIdempotencyKeys.add(cleanIdemKey);
-                }
                 persisted = !isReplay;
             }
         } catch (e) {

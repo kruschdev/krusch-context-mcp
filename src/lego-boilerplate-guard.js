@@ -537,6 +537,7 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
                 addedCode: boundedText,
                 survivingCode: boundedText,
                 addedLineNumbers: null,
+                deletedSignalLineNumbers: null,
                 deleted: false
             }]
         };
@@ -548,14 +549,37 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
 
     const getOrCreateEntry = (fp) => {
         if (!fp) {
-            const entry = { filePath: defaultPath, addedLines: [], survivingLines: [], addedLineNumbers: [], deleted: false };
+            const entry = {
+                filePath: defaultPath,
+                addedLines: [],
+                survivingLines: [],
+                addedLineNumbers: [],
+                deletedSignalLineNumbers: [],
+                deleted: false
+            };
             anonymousHunks.push(entry);
             return entry;
         }
         if (!fileMap.has(fp)) {
-            fileMap.set(fp, { filePath: fp, addedLines: [], survivingLines: [], addedLineNumbers: [], deleted: false });
+            fileMap.set(fp, {
+                filePath: fp,
+                addedLines: [],
+                survivingLines: [],
+                addedLineNumbers: [],
+                deletedSignalLineNumbers: [],
+                deleted: false
+            });
         }
         return fileMap.get(fp);
+    };
+
+    const recordDeletedSignalIfPresent = (entry, rawLine) => {
+        if (!entry || entry.deleted || pendingDeleted) return;
+        const delText = rawLine.slice(1);
+        const cleanDel = stripCodeComments(delText, { isPython: false });
+        if (/(?:^|[{,\s])(?:signal|['"]signal['"])(?:\s*:|\s*[,}]|\s*$)/.test(cleanDel)) {
+            entry.deletedSignalLineNumbers.push(entry.survivingLines.length);
+        }
     };
 
     let currentEntry = null;
@@ -573,6 +597,12 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
         if (hunkBodyActive) {
             if (line.startsWith('-')) {
                 if (oldLinesRemaining > 0) oldLinesRemaining -= 1;
+                if (!pendingDeleted && !(currentEntry && currentEntry.deleted)) {
+                    if (!currentEntry) {
+                        currentEntry = getOrCreateEntry(pendingHeaderPath || defaultPath);
+                    }
+                    recordDeletedSignalIfPresent(currentEntry, line);
+                }
                 continue;
             }
             if (line.startsWith('\\')) {
@@ -671,6 +701,12 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
         }
 
         if (line.startsWith('-') || line.startsWith('\\')) {
+            if (line.startsWith('-') && !pendingDeleted && !(currentEntry && currentEntry.deleted)) {
+                if (!currentEntry) {
+                    currentEntry = getOrCreateEntry(pendingHeaderPath || defaultPath);
+                }
+                recordDeletedSignalIfPresent(currentEntry, line);
+            }
             continue;
         }
         if (pendingDeleted || (currentEntry && currentEntry.deleted)) {
@@ -702,6 +738,7 @@ export function extractAddedCodeLines(rawText = '', filePath = '') {
             addedCode: entry.addedLines.join('\n'),
             survivingCode: entry.survivingLines.join('\n'),
             addedLineNumbers: new Set(entry.addedLineNumbers),
+            deletedSignalLineNumbers: new Set(entry.deletedSignalLineNumbers),
             deleted: false
         }));
 
@@ -837,53 +874,314 @@ function hasExecutableModuleImport(maskedSource, cleanSource, specifierPattern) 
     return false;
 }
 
+function findAssignmentEnd(maskedSource, startIdx) {
+    const len = maskedSource.length;
+    let i = startIdx;
+    let pDepth = 0;
+    let bDepth = 0;
+    let cDepth = 0;
+    while (i < len) {
+        const ch = maskedSource[i];
+        if (ch === '\\') {
+            if (i + 1 < len && maskedSource[i + 1] === '\n') {
+                i += 2;
+                continue;
+            }
+            if (i + 2 < len && maskedSource[i + 1] === '\r' && maskedSource[i + 2] === '\n') {
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (ch === '(') pDepth += 1;
+        else if (ch === ')' && pDepth > 0) pDepth -= 1;
+        else if (ch === '[') bDepth += 1;
+        else if (ch === ']' && bDepth > 0) bDepth -= 1;
+        else if (ch === '{') cDepth += 1;
+        else if (ch === '}' && cDepth > 0) cDepth -= 1;
+        else if ((ch === '\n' || ch === ';') && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            return Math.max(startIdx, i - 1);
+        }
+        i += 1;
+    }
+    return len - 1;
+}
+
+function unquoteHeaderToken(raw) {
+    const s = String(raw || '').trim();
+    if (s.length >= 2 && ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'"))) {
+        return s.slice(1, -1);
+    }
+    return s;
+}
+
+const SSE_CACHE_HEADER_NAMES = new Set(['cache-control', 'x-accel-buffering']);
+const SSE_IDENT_SKIP_WORDS = new Set([
+    'const', 'let', 'var', 'return', 'new', 'true', 'false', 'null', 'undefined',
+    'export', 'default', 'async', 'await', 'function', 'type', 'interface', 'as',
+    'res', 'req', 'response', 'headers', 'writeHead', 'setHeader', 'set', 'append',
+    'update', 'Headers', 'Response', 'StreamingResponse', 'media_type', 'status',
+    'statusText', 'body', 'OK', 'ok', 'True', 'False', 'None'
+]);
+
+function findTopLevelColon(maskedEntry) {
+    let pDepth = 0;
+    let bDepth = 0;
+    let cDepth = 0;
+    for (let i = 0; i < maskedEntry.length; i++) {
+        const ch = maskedEntry[i];
+        if (ch === '(') pDepth += 1;
+        else if (ch === ')' && pDepth > 0) pDepth -= 1;
+        else if (ch === '[') bDepth += 1;
+        else if (ch === ']' && bDepth > 0) bDepth -= 1;
+        else if (ch === '{') cDepth += 1;
+        else if (ch === '}' && cDepth > 0) cDepth -= 1;
+        else if (ch === ':' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList) {
+    const args = [];
+    let start = 0;
+    let pDepth = 0;
+    let bDepth = 0;
+    let cDepth = 0;
+    for (let i = 0; i < maskedArgList.length; i++) {
+        const ch = maskedArgList[i];
+        if (ch === '(') pDepth += 1;
+        else if (ch === ')' && pDepth > 0) pDepth -= 1;
+        else if (ch === '[') bDepth += 1;
+        else if (ch === ']' && bDepth > 0) bDepth -= 1;
+        else if (ch === '{') cDepth += 1;
+        else if (ch === '}' && cDepth > 0) cDepth -= 1;
+        else if (ch === ',' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            args.push({
+                masked: maskedArgList.slice(start, i),
+                clean: cleanArgList.slice(start, i),
+                offset: start
+            });
+            start = i + 1;
+        }
+    }
+    const tailMasked = maskedArgList.slice(start);
+    const tailClean = cleanArgList.slice(start);
+    if (tailMasked.trim() || tailClean.trim() || args.length > 0) {
+        args.push({ masked: tailMasked, clean: tailClean, offset: start });
+    }
+    return args;
+}
+
+function recordHeaderPairEntry(out, rawKey, valClean, absStart, absEnd) {
+    const keyLower = unquoteHeaderToken(rawKey).trim().toLowerCase();
+    if (keyLower === 'content-type') {
+        if (SSE_MIME_RE.test(valClean)) {
+            out.push({ kind: 'mime', startOffset: absStart, endOffset: absEnd });
+        }
+    } else if (SSE_CACHE_HEADER_NAMES.has(keyLower)) {
+        out.push({ kind: 'cache', startOffset: absStart, endOffset: absEnd });
+    }
+}
+
+function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, out) {
+    const trimmedStart = maskedText.length - maskedText.trimStart().length;
+    if (trimmedStart >= maskedText.length) return;
+    const opener = maskedText[trimmedStart];
+    if (opener === '{') {
+        const closeRel = findMatchingDelim(maskedText, trimmedStart, '{', '}');
+        const bodyEnd = maskedText[closeRel] === '}' ? closeRel : maskedText.length;
+        const bodyMasked = maskedText.slice(trimmedStart + 1, bodyEnd);
+        const bodyClean = cleanText.slice(trimmedStart + 1, bodyEnd);
+        const bodyAbsOffset = baseOffset + trimmedStart + 1;
+        const entries = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean);
+        for (const entry of entries) {
+            const colonIdx = findTopLevelColon(entry.masked);
+            if (colonIdx === -1) continue;
+            const keyClean = entry.clean.slice(0, colonIdx);
+            const valMasked = entry.masked.slice(colonIdx + 1);
+            const valClean = entry.clean.slice(colonIdx + 1);
+            const entryLeadWs = entry.clean.length - entry.clean.trimStart().length;
+            const entryTrimEnd = entry.clean.trimEnd().length;
+            const absStart = bodyAbsOffset + entry.offset + entryLeadWs;
+            const absEnd = Math.max(absStart, bodyAbsOffset + entry.offset + entryTrimEnd - 1);
+            const keyLower = unquoteHeaderToken(keyClean).trim().toLowerCase();
+            if (keyLower === 'headers') {
+                extractHeaderEntriesFromContainer(valMasked, valClean, bodyAbsOffset + entry.offset + colonIdx + 1, out);
+            } else {
+                recordHeaderPairEntry(out, keyClean, valClean, absStart, absEnd);
+            }
+        }
+    } else if (opener === '[') {
+        const closeRel = findMatchingDelim(maskedText, trimmedStart, '[', ']');
+        const bodyEnd = maskedText[closeRel] === ']' ? closeRel : maskedText.length;
+        const bodyMasked = maskedText.slice(trimmedStart + 1, bodyEnd);
+        const bodyClean = cleanText.slice(trimmedStart + 1, bodyEnd);
+        const bodyAbsOffset = baseOffset + trimmedStart + 1;
+        const items = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean);
+        for (const item of items) {
+            const lead = item.masked.length - item.masked.trimStart().length;
+            const pairOpen = item.masked[lead];
+            if (pairOpen !== '[' && pairOpen !== '(') continue;
+            const pairCloseCh = pairOpen === '[' ? ']' : ')';
+            const pairCloseRel = findMatchingDelim(item.masked, lead, pairOpen, pairCloseCh);
+            const pairEnd = item.masked[pairCloseRel] === pairCloseCh ? pairCloseRel : item.masked.length;
+            const pairArgs = splitTopLevelArgsWithOffsets(
+                item.masked.slice(lead + 1, pairEnd),
+                item.clean.slice(lead + 1, pairEnd)
+            );
+            if (pairArgs.length >= 2) {
+                const absStart = bodyAbsOffset + item.offset + lead;
+                const absEnd = Math.max(absStart, bodyAbsOffset + item.offset + pairEnd);
+                recordHeaderPairEntry(out, pairArgs[0].clean, pairArgs[1].clean, absStart, absEnd);
+            }
+        }
+    }
+}
+
 function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, addedLineSet) {
     if (!maskedSurviving || !cleanSurviving) return false;
-    const siteRe = /(?:\b(?:writeHead|setHeader|new\s+Headers|new\s+Response|StreamingResponse|Response)\s*\(|\.(?:set|append|update)\s*\(|\b[\w$]*headers[\w$]*\s*[:=]\s*[\[{]|\b[\w$]*headers[\w$]*\s*\[[^\]\n]+\]\s*=(?!=))/gi;
     const lineStarts = addedLineSet ? buildLineStarts(maskedSurviving) : null;
     const slices = [];
+    const seenSliceRanges = new Set();
+    const sinkReferencedIds = new Set();
+
+    const addSlice = (kind, startOffset, closeIdx, payloadStartOffset = startOffset) => {
+        const key = `${kind}:${startOffset}:${closeIdx}`;
+        if (seenSliceRanges.has(key)) return;
+        seenSliceRanges.add(key);
+        slices.push({
+            kind,
+            startOffset,
+            payloadStartOffset,
+            closeIdx,
+            cleanText: cleanSurviving.slice(payloadStartOffset, closeIdx + 1),
+            maskedText: maskedSurviving.slice(payloadStartOffset, closeIdx + 1)
+        });
+    };
+
+    // 1. Call-site header sinks (`writeHead`, `setHeader`, `new Headers`, `new Response`, `StreamingResponse`, `Response`, `.set`, `.append`, `.update`)
+    const callSiteRe = /(?:\b(?:writeHead|setHeader|new\s+Headers|new\s+Response|StreamingResponse|Response)\s*\(|\.(?:set|append|update)\s*\()/gi;
     let m;
-    while ((m = siteRe.exec(maskedSurviving)) !== null) {
+    while ((m = callSiteRe.exec(maskedSurviving)) !== null) {
         const matched = m[0];
-        const opener = matched[matched.length - 1];
-        let closeIdx;
-        if (opener === '=') {
-            const nlIdx = maskedSurviving.indexOf('\n', m.index + matched.length);
-            const semiIdx = maskedSurviving.indexOf(';', m.index + matched.length);
-            const candidates = [nlIdx, semiIdx].filter((idx) => idx !== -1);
-            closeIdx = candidates.length > 0 ? Math.min(...candidates) - 1 : maskedSurviving.length - 1;
-            if (closeIdx < m.index) closeIdx = m.index + matched.length - 1;
-        } else {
-            const openIdx = m.index + matched.length - 1;
-            const closeCh = opener === '(' ? ')' : (opener === '{' ? '}' : ']');
-            closeIdx = findMatchingDelim(maskedSurviving, openIdx, opener, closeCh);
+        const openIdx = m.index + matched.length - 1;
+        const closeIdx = findMatchingDelim(maskedSurviving, openIdx, '(', ')');
+        const isSetterCall = /\bsetHeader\s*\($/i.test(matched) || /\.(?:set|append)\s*\($/i.test(matched);
+        addSlice(isSetterCall ? 'setter' : 'call', m.index, closeIdx, openIdx);
+
+        // Collect bare identifier references inside sink call arguments (to link `const hdrs = {...}; res.writeHead(200, hdrs);`)
+        const maskedArgs = maskedSurviving.slice(openIdx + 1, maskedSurviving[closeIdx] === ')' ? closeIdx : maskedSurviving.length);
+        const idRe = /\b([A-Za-z_$][\w$]*)\b/g;
+        let idm;
+        while ((idm = idRe.exec(maskedArgs)) !== null) {
+            const name = idm[1];
+            if (!SSE_IDENT_SKIP_WORDS.has(name)) {
+                sinkReferencedIds.add(name);
+            }
         }
-        const text = cleanSurviving.slice(m.index, closeIdx + 1);
-        slices.push({ text, startOffset: m.index });
     }
+
+    // 2. Object property `headers: { ... }` or `headers: [ ... ]`
+    const propHeadersRe = /\b[\w$]*headers[\w$]*\s*:\s*([\[{])/gi;
+    while ((m = propHeadersRe.exec(maskedSurviving)) !== null) {
+        const opener = m[1];
+        const openIdx = m.index + m[0].length - 1;
+        const closeCh = opener === '{' ? '}' : ']';
+        const closeIdx = findMatchingDelim(maskedSurviving, openIdx, opener, closeCh);
+        addSlice('container', m.index, closeIdx, openIdx);
+    }
+
+    // 3. Variable assignments (supports TS type annotations like `const streamHeaders: Record<string, string> = { ... }`
+    //    AND arbitrary variable names like `const hdrs = { ... }` when referenced in an executable header sink)
+    const assignRe = /(?:^|[;\n])\s*(?:export\s+)?(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:\s*(?:[^=\n;]|=>)+)?\s*=(?![=>])\s*([\[{])/gm;
+    while ((m = assignRe.exec(maskedSurviving)) !== null) {
+        const varName = m[1];
+        if (varName === 'type' || varName === 'interface' || varName === 'return') continue;
+        if (!/headers/i.test(varName) && !sinkReferencedIds.has(varName)) continue;
+        const opener = m[2];
+        const openIdx = m.index + m[0].length - 1;
+        const closeCh = opener === '{' ? '}' : ']';
+        const closeIdx = findMatchingDelim(maskedSurviving, openIdx, opener, closeCh);
+        addSlice('container', m.index, closeIdx, openIdx);
+    }
+
+    // 4. Indexed header assignments (supports multiline balanced delimiters & backslash continuations)
+    const indexedRe = /\b[\w$]*headers[\w$]*\s*\[([^\]\n]+)\]\s*=(?!=)/gi;
+    while ((m = indexedRe.exec(maskedSurviving)) !== null) {
+        const rhsStart = m.index + m[0].length;
+        const closeIdx = findAssignmentEnd(maskedSurviving, rhsStart);
+        addSlice('indexed', m.index, closeIdx, m.index);
+    }
+
     if (slices.length === 0) return false;
-    const combined = slices.map((s) => s.text).join('\n');
-    if (!SSE_MIME_RE.test(combined) || !SSE_BUFFER_OR_CACHE_RE.test(combined)) {
+
+    const entries = [];
+    for (const slice of slices) {
+        if (slice.kind === 'container') {
+            extractHeaderEntriesFromContainer(slice.maskedText, slice.cleanText, slice.payloadStartOffset, entries);
+            continue;
+        }
+        if (slice.kind === 'indexed') {
+            const bracketOpen = slice.maskedText.indexOf('[');
+            const bracketClose = bracketOpen !== -1 ? findMatchingDelim(slice.maskedText, bracketOpen, '[', ']') : -1;
+            const eqIdx = bracketClose !== -1 ? slice.maskedText.indexOf('=', bracketClose) : -1;
+            if (bracketOpen !== -1 && bracketClose > bracketOpen && eqIdx !== -1) {
+                const keyClean = slice.cleanText.slice(bracketOpen + 1, bracketClose);
+                const valClean = slice.cleanText.slice(eqIdx + 1);
+                recordHeaderPairEntry(entries, keyClean, valClean, slice.startOffset, slice.closeIdx);
+            }
+            continue;
+        }
+        if (slice.kind === 'setter' || slice.kind === 'call') {
+            const maskedBody = slice.maskedText.slice(1, slice.maskedText.endsWith(')') ? -1 : slice.maskedText.length);
+            const cleanBody = slice.cleanText.slice(1, slice.maskedText.endsWith(')') ? -1 : slice.cleanText.length);
+            const bodyAbsOffset = slice.payloadStartOffset + 1;
+            const callArgs = splitTopLevelArgsWithOffsets(maskedBody, cleanBody);
+            if (slice.kind === 'setter' && callArgs.length >= 2) {
+                const absStart = bodyAbsOffset + callArgs[0].offset;
+                const valEnd = callArgs[1].offset + Math.max(0, callArgs[1].clean.trimEnd().length - 1);
+                const absEnd = Math.max(absStart, bodyAbsOffset + valEnd);
+                recordHeaderPairEntry(entries, callArgs[0].clean, callArgs[1].clean, absStart, absEnd);
+                continue;
+            }
+            for (const arg of callArgs) {
+                const argMaskedTrim = arg.masked.trimStart();
+                if (argMaskedTrim.startsWith('{') || argMaskedTrim.startsWith('[')) {
+                    extractHeaderEntriesFromContainer(arg.masked, arg.clean, bodyAbsOffset + arg.offset, entries);
+                    continue;
+                }
+                const kwMatch = /^\s*(media_type|headers)\s*=(?![=>])\s*([\s\S]*)$/i.exec(arg.clean);
+                if (kwMatch) {
+                    const kwName = kwMatch[1].toLowerCase();
+                    const kwValStartInArg = arg.clean.length - kwMatch[2].length;
+                    const kwValMasked = arg.masked.slice(kwValStartInArg);
+                    const kwValClean = kwMatch[2];
+                    if (kwName === 'media_type' && SSE_MIME_RE.test(kwValClean)) {
+                        const absStart = bodyAbsOffset + arg.offset;
+                        const absEnd = Math.max(absStart, absStart + arg.clean.trimEnd().length - 1);
+                        entries.push({ kind: 'mime', startOffset: absStart, endOffset: absEnd });
+                    } else if (kwName === 'headers') {
+                        extractHeaderEntriesFromContainer(kwValMasked, kwValClean, bodyAbsOffset + arg.offset + kwValStartInArg, entries);
+                    }
+                }
+            }
+        }
+    }
+
+    const hasMime = entries.some((e) => e.kind === 'mime');
+    const hasCacheOrAccel = entries.some((e) => e.kind === 'cache');
+    if (!hasMime || !hasCacheOrAccel) {
         return false;
     }
     if (!addedLineSet) return true;
-    const tokenRes = [
-        new RegExp(SSE_MIME_RE.source, 'gi'),
-        new RegExp(SSE_BUFFER_OR_CACHE_RE.source, 'gi')
-    ];
-    for (const slice of slices) {
-        for (const tokenRe of tokenRes) {
-            tokenRe.lastIndex = 0;
-            let tm;
-            while ((tm = tokenRe.exec(slice.text)) !== null) {
-                const absStart = slice.startOffset + tm.index;
-                const absEnd = absStart + Math.max(0, tm[0].length - 1);
-                const startLine = lineNumberForOffset(lineStarts, absStart);
-                const endLine = lineNumberForOffset(lineStarts, absEnd);
-                if (rangeOverlapsAddedLines(addedLineSet, startLine, endLine)) {
-                    return true;
-                }
-            }
+    for (const entry of entries) {
+        const startLine = lineNumberForOffset(lineStarts, entry.startOffset);
+        const endLine = lineNumberForOffset(lineStarts, entry.endOffset);
+        if (rangeOverlapsAddedLines(addedLineSet, startLine, endLine)) {
+            return true;
         }
     }
     return false;
@@ -1104,17 +1402,18 @@ const BOILERPLATE_RULES = [
         priority: 5,
         id: 'INV-LEGO-REACT-FETCH',
         ruleKey: 'INV-LEGO-REACT-FETCH',
+        allowDeletionOnly: true,
         toolkitFile: 'lib/react.js',
         toolkitAnchor: 'lib/spec.md#INV-LEGO-03 (@krusch/toolkit/react)',
         content:
             'Avoid un-aborted `fetch(` inside React `useEffect`. Use `useApiQuery`, `useSSEStream`, or `fetchApiJson` from `@krusch/toolkit/react` (or wire `AbortController` `signal` teardown).',
-        matches(addedCode, survivingCode, maskedAdded = addedCode, maskedSurviving = survivingCode, _docMaskedAdded = addedCode, _docMaskedSurviving = survivingCode, addedLineSet = null) {
+        matches(addedCode, survivingCode, maskedAdded = addedCode, maskedSurviving = survivingCode, _docMaskedAdded = addedCode, _docMaskedSurviving = survivingCode, addedLineSet = null, deletedSignalLineSet = null) {
             const hasToolkitReact =
                 hasExecutableModuleImport(maskedSurviving, survivingCode, REACT_TOOLKIT_SPEC) ||
                 (hasExecutableModuleImport(maskedSurviving, survivingCode, TOOLKIT_JS_ROOT_SPEC) && REACT_TOOLKIT_SYMBOLS_RE.test(maskedSurviving));
             if (hasToolkitReact) return false;
 
-            return hasUnabortedFetchInsideUseEffect(maskedSurviving, survivingCode, addedLineSet);
+            return hasUnabortedFetchInsideUseEffect(maskedSurviving, survivingCode, addedLineSet, deletedSignalLineSet);
         }
     },
     {
@@ -1187,17 +1486,26 @@ function splitTopLevelArgs(maskedArgList, cleanArgList) {
     return args;
 }
 
-function hasTopLevelSignalProperty(maskedArg, cleanArg) {
+function inspectFetchOptionsSignal(maskedArg, cleanArg) {
     const trimmedClean = String(cleanArg || '').trim();
-    if (!trimmedClean.startsWith('{') || !trimmedClean.endsWith('}')) {
-        return false;
+    const trimmedMasked = String(maskedArg || '').trim();
+    if (!trimmedClean) {
+        return 'incomplete';
+    }
+    if (!trimmedClean.startsWith('{')) {
+        return 'absent';
     }
     const innerOpenClean = cleanArg.indexOf('{');
-    const innerCloseClean = cleanArg.lastIndexOf('}');
     const innerOpenMasked = maskedArg.indexOf('{');
-    const innerCloseMasked = maskedArg.lastIndexOf('}');
-    if (innerOpenClean === -1 || innerCloseClean <= innerOpenClean || innerOpenMasked === -1 || innerCloseMasked <= innerOpenMasked) {
-        return false;
+    if (innerOpenClean === -1 || innerOpenMasked === -1) {
+        return 'incomplete';
+    }
+    const closeMasked = findMatchingDelim(maskedArg, innerOpenMasked, '{', '}');
+    const isComplete = maskedArg[closeMasked] === '}';
+    const innerCloseClean = isComplete ? cleanArg.lastIndexOf('}') : cleanArg.length;
+    const innerCloseMasked = isComplete ? closeMasked : maskedArg.length;
+    if (innerCloseMasked <= innerOpenMasked || innerCloseClean <= innerOpenClean) {
+        return isComplete ? 'absent' : 'incomplete';
     }
     const bodyMasked = maskedArg.slice(innerOpenMasked + 1, innerCloseMasked);
     const bodyClean = cleanArg.slice(innerOpenClean + 1, innerCloseClean);
@@ -1206,21 +1514,31 @@ function hasTopLevelSignalProperty(maskedArg, cleanArg) {
         const rawEntry = entry.clean.trim();
         if (!rawEntry) continue;
         if (/^(?:signal|['"]signal['"])\s*:/.test(rawEntry)) {
-            return true;
+            return 'present';
         }
         if (/^signal$/.test(rawEntry)) {
-            return true;
+            return 'present';
         }
     }
-    return false;
+    // Also detect unclosed nested objects inside a truncated hunk so we don't falsely treat them as absent
+    let cDepth = 0;
+    for (let i = 0; i < trimmedMasked.length; i++) {
+        if (trimmedMasked[i] === '{') cDepth += 1;
+        else if (trimmedMasked[i] === '}' && cDepth > 0) cDepth -= 1;
+    }
+    if (!isComplete || cDepth > 0) {
+        return 'incomplete';
+    }
+    return 'absent';
 }
 
-function hasUnabortedFetchInsideUseEffect(maskedSource, cleanSource = maskedSource, addedLineSet = null) {
+function hasUnabortedFetchInsideUseEffect(maskedSource, cleanSource = maskedSource, addedLineSet = null, deletedSignalLineSet = null) {
     if (!REACT_USE_EFFECT_RE.test(maskedSource) || !REACT_RAW_FETCH_RE.test(maskedSource)) {
         return false;
     }
 
-    const lineStarts = addedLineSet ? buildLineStarts(maskedSource) : null;
+    const hasLineFilters = Boolean(addedLineSet || (deletedSignalLineSet && deletedSignalLineSet.size > 0));
+    const lineStarts = hasLineFilters ? buildLineStarts(maskedSource) : null;
     const useEffectRe = /\buseEffect\s*\(/g;
     const len = maskedSource.length;
     let cursor = 0;
@@ -1268,21 +1586,30 @@ function hasUnabortedFetchInsideUseEffect(maskedSource, cleanSource = maskedSour
             const fetchRelStart = fetchMatch.index + (fetchMatch[0].length - fetchMatch[0].trimStart().length);
             const callOpenParen = fetchMatch.index + fetchMatch[0].length - 1;
             const callCloseParen = findMatchingDelim(maskedCallback, callOpenParen, '(', ')');
-            const maskedArgsStr = maskedCallback.slice(callOpenParen + 1, maskedCallback[callCloseParen] === ')' ? callCloseParen : maskedCallback.length);
-            const cleanArgsStr = cleanCallback.slice(callOpenParen + 1, maskedCallback[callCloseParen] === ')' ? callCloseParen : cleanCallback.length);
+            const isCallComplete = maskedCallback[callCloseParen] === ')';
+            const maskedArgsStr = maskedCallback.slice(callOpenParen + 1, isCallComplete ? callCloseParen : maskedCallback.length);
+            const cleanArgsStr = cleanCallback.slice(callOpenParen + 1, isCallComplete ? callCloseParen : cleanCallback.length);
             const callArgs = splitTopLevelArgs(maskedArgsStr, cleanArgsStr);
             const secondArg = callArgs.length >= 2 ? callArgs[1] : null;
-            const hasSignal = Boolean(secondArg && hasTopLevelSignalProperty(secondArg.masked, secondArg.clean));
-            if (!hasSignal) {
+            let signalStatus;
+            if (secondArg) {
+                signalStatus = inspectFetchOptionsSignal(secondArg.masked, secondArg.clean);
+            } else {
+                signalStatus = isCallComplete ? 'absent' : 'incomplete';
+            }
+            if (signalStatus === 'absent') {
                 if (!addedLineSet) return true;
                 const fetchAbsStart = callbackStartOffset + fetchRelStart;
                 const fetchAbsEnd = callbackStartOffset + callCloseParen;
                 const fetchStartLine = lineNumberForOffset(lineStarts, fetchAbsStart);
                 const fetchEndLine = lineNumberForOffset(lineStarts, fetchAbsEnd);
-                if (
+                const overlapsAdded =
                     addedLineSet.has(useEffectStartLine) ||
-                    rangeOverlapsAddedLines(addedLineSet, fetchStartLine, fetchEndLine)
-                ) {
+                    rangeOverlapsAddedLines(addedLineSet, fetchStartLine, fetchEndLine);
+                const overlapsDeletedSignal =
+                    Boolean(deletedSignalLineSet && deletedSignalLineSet.size > 0) &&
+                    rangeOverlapsAddedLines(deletedSignalLineSet, fetchStartLine, fetchEndLine);
+                if (overlapsAdded || overlapsDeletedSignal) {
                     return true;
                 }
             }
@@ -1355,7 +1682,9 @@ export function detectHandRolledBoilerplate(code = '', filePath = '', options = 
             };
         })
         .filter((hunk) => {
-            if (!hunk.cleanAdded || !hunk.cleanAdded.trim()) return false;
+            const hasAddedCode = Boolean(hunk.cleanAdded && hunk.cleanAdded.trim());
+            const hasDeletedSignal = Boolean(hunk.deletedSignalLineNumbers && hunk.deletedSignalLineNumbers.size > 0);
+            if (!hasAddedCode && !hasDeletedSignal) return false;
             const effectivePath = hunk.filePath || callerPath;
             if (effectivePath && LEGO_GUARD_EXEMPT_PATH_RE.test(effectivePath)) {
                 return false;
@@ -1370,6 +1699,9 @@ export function detectHandRolledBoilerplate(code = '', filePath = '', options = 
     const findings = [];
     for (const rule of BOILERPLATE_RULES) {
         for (const segment of activeSegments) {
+            if (!rule.allowDeletionOnly && (!segment.cleanAdded || !segment.cleanAdded.trim())) {
+                continue;
+            }
             if (rule.matches(
                 segment.cleanAdded,
                 segment.cleanSurviving,
@@ -1377,7 +1709,8 @@ export function detectHandRolledBoilerplate(code = '', filePath = '', options = 
                 segment.maskedSurviving,
                 segment.docMaskedAdded,
                 segment.docMaskedSurviving,
-                segment.addedLineNumbers
+                segment.addedLineNumbers,
+                segment.deletedSignalLineNumbers
             )) {
                 const targetFile = segment.filePath || normalizeFilePath(callerPath) || rule.toolkitFile;
                 const citation = segment.filePath || callerPath

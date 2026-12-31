@@ -914,6 +914,51 @@ test('R01-L1 regressions: fleet cache isolation, OpenRouter BGE chunk bounds, an
         assert.ok(Array.isArray(openRouterOverrideRes));
         assert.ok(sentLens.length >= 2, `Expected explicit model arg not to bypass OpenRouter BGE chunking, got lens=${JSON.stringify(sentLens)}`);
         assert.ok(sentLens.every((len) => len <= 1100), `Expected all OpenRouter bge-large payloads <= 1100 chars even with explicit model option, got ${JSON.stringify(sentLens)}`);
+
+        // 5. R03-L1 Astra #12: 2-arg (text, { mode: 'query' }) overload deducts query prefix before slicing chunks
+        clearEmbeddingCache();
+        sentLens.length = 0;
+        const twoArgQueryRes = await getChunkedCentroidEmbedding('Z'.repeat(1500), { mode: 'query' });
+        assert.ok(Array.isArray(twoArgQueryRes));
+        assert.ok(sentLens.length >= 2, `Expected 2-arg query options to chunk for bge-large, got lens=${JSON.stringify(sentLens)}`);
+        assert.ok(sentLens.every((len) => len <= 1100), `Expected all 2-arg OpenRouter bge-large query payloads <= 1100 chars, got ${JSON.stringify(sentLens)}`);
+
+        // 6. R03-L1 Astra #13: Long Qwen3 instruction is bounded and stride widens so terminal marker is never truncated
+        clearEmbeddingCache();
+        process.env.EMBED_MODEL = 'qwen/qwen3-embedding-0.6b';
+        const qwenPayloads = [];
+        globalThis.fetch = async (_url, opts) => {
+            const body = JSON.parse(opts.body);
+            qwenPayloads.push(body.input);
+            return { ok: true, json: async () => ({ data: [{ embedding: [0.6, 0.8] }] }) };
+        };
+        const tailMarker = 'TAIL_MARKER_R03_999';
+        const longInstr = 'I'.repeat(1600);
+        const longQwenQuery = 'Q'.repeat(1504 - tailMarker.length) + tailMarker;
+        const qwenRes = await getChunkedCentroidEmbedding(longQwenQuery, { mode: 'query', instruction: longInstr });
+        assert.ok(Array.isArray(qwenRes));
+        assert.ok(qwenPayloads.length >= 2 && qwenPayloads.length <= 50);
+        assert.ok(qwenPayloads.every((p) => p.length <= 1800), `Expected Qwen3 chunk payloads <= 1800 chars, got max=${Math.max(...qwenPayloads.map((p) => p.length))}`);
+        assert.ok(qwenPayloads.some((p) => p.includes(tailMarker)), 'Expected terminal marker to be covered by centroid chunks');
+
+        // 7. R03-L1 Astra #1: Mid-flight provider/model change rejects instead of blending incompatible model spaces
+        clearEmbeddingCache();
+        ollamaQueue.concurrency = 1;
+        process.env.EMBED_MODEL = 'qwen/qwen3-embedding-0.6b';
+        let switchCallCount = 0;
+        globalThis.fetch = async (_url, opts) => {
+            switchCallCount += 1;
+            const body = JSON.parse(opts.body);
+            if (switchCallCount === 1) {
+                process.env.EMBED_MODEL = 'baai/bge-large-en-v1.5';
+                return { ok: true, json: async () => ({ data: [{ embedding: [1, 0] }] }) };
+            }
+            return { ok: true, json: async () => ({ data: [{ embedding: [0, 1] }] }) };
+        };
+        await assert.rejects(
+            () => getChunkedCentroidEmbedding('S'.repeat(2500), { mode: 'query' }),
+            /Configuration changed during chunked embedding/i
+        );
     } finally {
         ollamaQueue.concurrency = origConcurrency;
         globalThis.fetch = originalFetch;

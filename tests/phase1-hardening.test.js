@@ -831,6 +831,45 @@ test('Phase 1 Production Hardening Suite (Zero-GPU Offline, Token Budget, Hybrid
         `SELECT COUNT(*) AS cnt FROM auditor_feedback WHERE project = ? AND rule_id = 'mem:777'`
       ).get(projA).cnt;
       assert.equal(countAfterRetry, 1, 'Retry after outer transaction rollback must persist feedback');
+
+      // R03 Astra #2: Transactional idempotency deduplicates retries BOTH inside and after COMMIT of external tx
+      const commitKey = 'idem-outer-tx-commit-r03';
+      db.exec('BEGIN IMMEDIATE');
+      const commitFirst = await recordNudgeFeedback({
+        project: projA,
+        rule_id: 'mem:888',
+        feedback: 'false_positive',
+        idempotency_key: commitKey,
+        getDbFn: async () => db
+      });
+      assert.equal(commitFirst.isError, undefined);
+      assert.doesNotMatch(commitFirst.content[0].text, /idempotent replay/i);
+
+      const commitInTxRetry = await recordNudgeFeedback({
+        project: projA,
+        rule_id: 'mem:888',
+        feedback: 'false_positive',
+        idempotency_key: commitKey,
+        getDbFn: async () => db
+      });
+      assert.equal(commitInTxRetry.isError, undefined);
+      assert.match(commitInTxRetry.content[0].text, /idempotent replay/i);
+      db.exec('COMMIT');
+
+      const commitPostRetry = await recordNudgeFeedback({
+        project: projA,
+        rule_id: 'mem:888',
+        feedback: 'false_positive',
+        idempotency_key: commitKey,
+        getDbFn: async () => db
+      });
+      assert.equal(commitPostRetry.isError, undefined);
+      assert.match(commitPostRetry.content[0].text, /idempotent replay/i);
+
+      const committedWeights = db.prepare(
+        `SELECT weight FROM auditor_feedback WHERE project = ? AND rule_id = 'mem:888' ORDER BY id ASC`
+      ).all(projA).map((r) => r.weight);
+      assert.deepEqual(committedWeights, [0.4], 'Committed external tx must persist idempotency and deduplicate retries');
     } finally {
       closeAllDatabases();
       if (prevSqlite === undefined) delete process.env.SQLITE_PATH;

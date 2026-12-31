@@ -848,5 +848,113 @@ test('Zero-LLM Git & Co-Change Alignment Guards (INV-ALIGN-BLAME-01 / STALE-02 /
         const twoLineFile = 'export const port = 80;\nexport const limit = 5;';
         const twoLineNext = 'export const port = 80;\nexport const limit = 10;';
         assert.deepEqual(resolvePreEditSnippetRanges(twoLineFile, twoLineNext), [[2, 2]]);
+
+        // R03 Astra #11: Prefix-shortening replacement on line 2 of semicolon-free 2-line file returns [[2, 2]]
+        const shortFile = "export const host = 'localhost'\nexport const port = 8080";
+        const shortNext = "export const host = 'localhost'\nexport const port = 80";
+        assert.deepEqual(resolvePreEditSnippetRanges(shortFile, shortNext), [[2, 2]]);
+
+        // R03 Astra #3: Case-sensitive cochange nugget keys remain distinct across global and project scopes
+        const caseDb = new DatabaseSync(':memory:');
+        try {
+            caseDb.exec(`
+                CREATE TABLE ide_agent_nuggets (
+                    key TEXT,
+                    project TEXT,
+                    value TEXT,
+                    kind TEXT,
+                    updated_at TEXT
+                );
+                CREATE TABLE ide_agent_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project TEXT,
+                    category TEXT,
+                    content TEXT,
+                    tags TEXT,
+                    status TEXT,
+                    superseded_by INTEGER,
+                    provenance TEXT
+                );
+            `);
+            caseDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, updated_at) VALUES ('cochange:API', NULL, 'when: src/** | require: docs/capital.md', 'global', '2026-01-01')`).run();
+            caseDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, updated_at) VALUES ('cochange:api', 'projA', 'when: src/** | require: docs/lower.md', 'project', '2026-01-02')`).run();
+
+            // R03 Astra #4 / Carbon #1: JS runtime preload --require flags must NOT contaminate co-change alternatives
+            caseDb.prepare(`
+                INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                VALUES ('projA', 'invariant', 'Update --require docs/api.md and run node --require ./bootstrap.cjs', '["when:src/**"]', 'ACTIVE')
+            `).run();
+            caseDb.prepare(`
+                INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                VALUES ('projA', 'invariant', 'Run node --no-warnings --require ./preload.cjs before tests', '["when:src/**"]', 'ACTIVE')
+            `).run();
+
+            const caseRes = extractProjectCoChangeRules({ projectDb: caseDb, targetProject: 'projA' });
+            const apiUpper = caseRes.rules.find((r) => r.id === 'cochange:API');
+            const apiLower = caseRes.rules.find((r) => r.id === 'cochange:api');
+            assert.ok(apiUpper, 'Global cochange:API must survive alongside project cochange:api');
+            assert.deepEqual(apiUpper.requireGlobs, ['docs/capital.md']);
+            assert.ok(apiLower, 'Project cochange:api must survive');
+            assert.deepEqual(apiLower.requireGlobs, ['docs/lower.md']);
+
+            const mixedPreloadRule = caseRes.rules.find((r) => r.description && r.description.includes('docs/api.md'));
+            assert.ok(mixedPreloadRule, 'Rule with real --require docs/api.md must be parsed');
+            assert.deepEqual(mixedPreloadRule.requireGlobs, ['docs/api.md']);
+            assert.equal(caseRes.rules.some((r) => r.requireGlobs.includes('./preload.cjs')), false, 'Node preload flag must not create a co-change rule');
+        } finally {
+            caseDb.close();
+        }
+
+        // R03 Astra #5: Absolute <repo>/packages/app/src/index.js and project-relative src/index.js re-ratify same file
+        const nestedProjDir = path.join(repoDir, 'packages', 'app');
+        const absNestedIndex = path.join(nestedProjDir, 'src', 'index.js');
+        const nestedProjName = `nested_app_${process.pid}_${Date.now()}`;
+        const nestedHomelab = path.join(tmpHomelab, 'homelab-nested');
+        fs.mkdirSync(path.join(nestedHomelab, 'projects'), { recursive: true });
+        try { fs.symlinkSync(nestedProjDir, path.join(nestedHomelab, 'projects', nestedProjName)); } catch {}
+        const prevHomelabR03 = process.env.HOMELAB_PATH;
+        process.env.HOMELAB_PATH = nestedHomelab;
+        try {
+            const r03Sha = 'a'.repeat(40);
+            const r03Old = db.prepare(
+                `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Old nested abs', 'SUPERSEDED', ?)`
+            ).run(nestedProjName, JSON.stringify({ file: absNestedIndex, start_line: 1, end_line: 1, quoted_sentence: 'export const nested = 1;', commit: r03Sha })).lastInsertRowid;
+            const r03New = db.prepare(
+                `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'New nested rel', 'ACTIVE', ?)`
+            ).run(nestedProjName, JSON.stringify({ file: 'src/index.js', start_line: 1, end_line: 1, quoted_sentence: 'export const nested = 1;' })).lastInsertRowid;
+            db.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(r03New, r03Old);
+            const r03Res = scanSupersededStaleCode({
+                targetProject: nestedProjName,
+                projectDb: db,
+                runGit: (args) => {
+                    if (args[0] === 'show') return 'export const nested = 1;\n';
+                    if (args[0] === 'blame') return `${r03Sha} 1 1 1\nsummary old\n`;
+                    return '';
+                }
+            });
+            assert.equal(r03Res.findings.some((f) => f.supersededId === r03Old), false, 'Absolute nested path and project-relative src/index.js must re-ratify the same file');
+
+            // Reverse direction: old relative, replacement absolute
+            const r03Old2 = db.prepare(
+                `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Old nested rel', 'SUPERSEDED', ?)`
+            ).run(nestedProjName, JSON.stringify({ file: 'src/index.js', start_line: 1, end_line: 1, quoted_sentence: 'export const nested = 1;', commit: r03Sha })).lastInsertRowid;
+            const r03New2 = db.prepare(
+                `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'New nested abs', 'ACTIVE', ?)`
+            ).run(nestedProjName, JSON.stringify({ file: absNestedIndex, start_line: 1, end_line: 1, quoted_sentence: 'export const nested = 1;' })).lastInsertRowid;
+            db.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(r03New2, r03Old2);
+            const r03Res2 = scanSupersededStaleCode({
+                targetProject: nestedProjName,
+                projectDb: db,
+                runGit: (args) => {
+                    if (args[0] === 'show') return 'export const nested = 1;\n';
+                    if (args[0] === 'blame') return `${r03Sha} 1 1 1\nsummary old\n`;
+                    return '';
+                }
+            });
+            assert.equal(r03Res2.findings.some((f) => f.supersededId === r03Old2), false, 'Project-relative src/index.js and absolute nested path must re-ratify the same file');
+        } finally {
+            if (prevHomelabR03 === undefined) delete process.env.HOMELAB_PATH;
+            else process.env.HOMELAB_PATH = prevHomelabR03;
+        }
     });
 });

@@ -69,6 +69,8 @@ function _getMockEmbedding(text, options = {}) {
 
 export const MAX_EMBED_CHARS = 2000;
 const OLLAMA_MAX_WINDOWS = 8;
+const EXPECTED_CONFIG_SNAPSHOT = Symbol('expectedConfigSnapshot');
+const MIN_CENTROID_CHUNK_CHARS = 256;
 
 const QWEN3_DOMAIN_INSTRUCTIONS = {
     memory: 'Given an architectural or operational query, retrieve relevant engineering memories and invariants',
@@ -555,6 +557,112 @@ export function getEmbeddingProvider() {
     return { provider: 'ollama', model, dimensions, name: `Local Ollama (${model}, ${dimensions}d)` };
 }
 
+function _normalizeEmbeddingArgs(priority = PRIORITY.LOW, options = {}) {
+    if (priority && typeof priority === 'object' && !Array.isArray(priority)) {
+        const resolvedOptions = priority;
+        const resolvedPriority = typeof priority.priority === 'number' ? priority.priority : PRIORITY.LOW;
+        return { priority: resolvedPriority, options: resolvedOptions };
+    }
+    return {
+        priority: priority === undefined ? PRIORITY.LOW : priority,
+        options: (options && typeof options === 'object') ? options : {}
+    };
+}
+
+function _boundQueryFormatOptions(formatOpts, maxPrefixBudget) {
+    const opts = { ...(formatOpts || {}) };
+    if (opts.mode !== 'query') {
+        return { formatOpts: opts, prefixLen: 0 };
+    }
+    let prefixLen = formatEmbeddingQuery('x', { ...opts, mode: 'query' }).slice(0, -1).length;
+    const maxAllowedPrefix = Math.max(0, maxPrefixBudget);
+    if (prefixLen > maxAllowedPrefix && _normalizeModelName(opts.model).startsWith('qwen3-embedding')) {
+        const domain = opts.domain;
+        const activeInstruction = (typeof opts.instruction === 'string' && opts.instruction.trim())
+            ? opts.instruction.trim()
+            : (Object.hasOwn(QWEN3_DOMAIN_INSTRUCTIONS, domain)
+                ? QWEN3_DOMAIN_INSTRUCTIONS[domain]
+                : QWEN3_DOMAIN_INSTRUCTIONS.memory);
+        const wrapperLen = 'Instruct: \nQuery:'.length;
+        const maxInstrLen = Math.max(0, maxAllowedPrefix - wrapperLen);
+        opts.instruction = sliceUtf16Safe(activeInstruction, maxInstrLen, false);
+        prefixLen = formatEmbeddingQuery('x', { ...opts, mode: 'query' }).slice(0, -1).length;
+    }
+    return { formatOpts: opts, prefixLen };
+}
+
+function _captureEmbeddingConfigSnapshot() {
+    const mock = process.env.MOCK_EMBEDDINGS === '1';
+    const offline = process.env.KRUSCH_FORCE_REAL_OFFLINE === '1';
+    const rawCustomUrl = (typeof process.env.EMBEDDING_URL === 'string' && process.env.EMBEDDING_URL.trim())
+        ? process.env.EMBEDDING_URL.trim()
+        : null;
+    const openrouterKey = (typeof process.env.OPENROUTER_API_KEY === 'string' && process.env.OPENROUTER_API_KEY.trim())
+        ? process.env.OPENROUTER_API_KEY.trim()
+        : null;
+    const customUrl = rawCustomUrl || (openrouterKey ? 'https://openrouter.ai/api/v1/embeddings' : null);
+    const targetIsOpenRouter = isOpenRouterUrl(customUrl);
+    const explicitApiKey = (typeof process.env.EMBEDDING_API_KEY === 'string' && process.env.EMBEDDING_API_KEY.trim())
+        ? process.env.EMBEDDING_API_KEY.trim()
+        : null;
+    const apiKey = explicitApiKey || (targetIsOpenRouter ? openrouterKey : null);
+    const apiKeyHash = apiKey ? crypto.createHash('sha256').update(apiKey).digest('hex') : null;
+    const providerConfigured = isEmbeddingProviderConfigured();
+    const provider = customUrl
+        ? (targetIsOpenRouter ? 'openrouter' : 'custom')
+        : (providerConfigured ? 'ollama' : 'offline');
+    const model = _resolveEffectiveEmbeddingModel();
+    const dimensions = getConfiguredEmbeddingDim();
+    let endpointGeneration = null;
+    if (!customUrl && !mock && !offline && providerConfigured) {
+        if (typeof ollamaQueue.syncEndpointsFromEnv === 'function') {
+            ollamaQueue.syncEndpointsFromEnv();
+        }
+        if (typeof ollamaQueue.getEndpointGeneration === 'function') {
+            endpointGeneration = ollamaQueue.getEndpointGeneration();
+        }
+    }
+    return {
+        mock,
+        offline,
+        provider,
+        model,
+        dimensions,
+        baseUrl: customUrl,
+        apiKeyHash,
+        endpointGeneration
+    };
+}
+
+function _areEmbeddingSnapshotsEqual(expected, current) {
+    if (!expected || !current) return false;
+    if (
+        expected.mock !== current.mock ||
+        expected.offline !== current.offline ||
+        expected.provider !== current.provider ||
+        expected.model !== current.model ||
+        expected.dimensions !== current.dimensions ||
+        expected.baseUrl !== current.baseUrl ||
+        expected.apiKeyHash !== current.apiKeyHash
+    ) {
+        return false;
+    }
+    if (expected.provider === 'ollama' && expected.endpointGeneration !== current.endpointGeneration) {
+        return false;
+    }
+    return true;
+}
+
+function _assertEmbeddingConfigUnchanged(expectedSnapshot) {
+    if (!expectedSnapshot) return;
+    const liveSnapshot = _captureEmbeddingConfigSnapshot();
+    if (!_areEmbeddingSnapshotsEqual(expectedSnapshot, liveSnapshot)) {
+        throw new Error(
+            `[Embedding Config Drift] Configuration changed during chunked embedding (expected ${expectedSnapshot.provider}/${expectedSnapshot.model}, got ${liveSnapshot.provider}/${liveSnapshot.model}).`
+        );
+    }
+}
+
 /**
  * Custom local wrapper for getEmbedding to support custom embedding endpoints (OpenRouter, OpenAI-compatible, llama.cpp, etc.)
  */
@@ -562,21 +670,22 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
     if (!text || typeof text !== 'string' || text.trim().length === 0) {
         return null;
     }
-    let resolvedPriority = priority;
-    let resolvedOptions = options;
-    if (priority && typeof priority === 'object' && !Array.isArray(priority)) {
-        resolvedOptions = priority;
-        resolvedPriority = typeof priority.priority === 'number' ? priority.priority : PRIORITY.LOW;
+    const { priority: resolvedPriority, options: resolvedOptions } = _normalizeEmbeddingArgs(priority, options);
+    const expectedSnapshot = resolvedOptions?.[EXPECTED_CONFIG_SNAPSHOT] || null;
+    if (expectedSnapshot) {
+        _assertEmbeddingConfigUnchanged(expectedSnapshot);
     }
 
     const mode = resolvedOptions?.mode === 'query' ? 'query' : 'document';
     const domain = resolvedOptions?.domain || 'memory';
     const instruction = typeof resolvedOptions?.instruction === 'string' ? resolvedOptions.instruction.trim() : '';
-    const dim = getConfiguredEmbeddingDim();
+    const dim = expectedSnapshot ? expectedSnapshot.dimensions : getConfiguredEmbeddingDim();
 
     // Unconditional MOCK_EMBEDDINGS=1 bypass across ALL providers
     if (process.env.MOCK_EMBEDDINGS === '1') {
-        return _getMockEmbedding(text, { mode, domain, instruction });
+        const mockVec = _getMockEmbedding(text, { mode, domain, instruction });
+        if (expectedSnapshot) _assertEmbeddingConfigUnchanged(expectedSnapshot);
+        return mockVec;
     }
 
     // Unconditional KRUSCH_FORCE_REAL_OFFLINE=1 bypass across ALL providers
@@ -590,7 +699,9 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
     const openrouterKey = (typeof process.env.OPENROUTER_API_KEY === 'string' && process.env.OPENROUTER_API_KEY.trim())
         ? process.env.OPENROUTER_API_KEY.trim()
         : null;
-    const customUrl = rawCustomUrl || (openrouterKey ? 'https://openrouter.ai/api/v1/embeddings' : null);
+    const customUrl = expectedSnapshot
+        ? expectedSnapshot.baseUrl
+        : (rawCustomUrl || (openrouterKey ? 'https://openrouter.ai/api/v1/embeddings' : null));
     const targetIsOpenRouter = isOpenRouterUrl(customUrl);
     const explicitApiKey = (typeof process.env.EMBEDDING_API_KEY === 'string' && process.env.EMBEDDING_API_KEY.trim())
         ? process.env.EMBEDDING_API_KEY.trim()
@@ -598,7 +709,7 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
     // STRICT: Only fall back to OPENROUTER_API_KEY when target hostname is strictly openrouter.ai / *.openrouter.ai
     const apiKey = explicitApiKey || (targetIsOpenRouter ? openrouterKey : null);
 
-    const model = _resolveEffectiveEmbeddingModel();
+    const model = expectedSnapshot ? expectedSnapshot.model : _resolveEffectiveEmbeddingModel();
 
     const providerConfigured = isEmbeddingProviderConfigured();
     const useDeterministicMock = Boolean(process.env.CI || process.env.NODE_ENV === 'test') && !providerConfigured;
@@ -624,11 +735,15 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
 
     // Always serve LRU cache hits for all providers
     const cached = getCachedEmbedding(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+        if (expectedSnapshot) _assertEmbeddingConfigUnchanged(expectedSnapshot);
+        return cached;
+    }
 
     // Singleflight promise coalescing for concurrent identical requests
     if (inFlightEmbeddings.has(cacheKey)) {
         const shared = await inFlightEmbeddings.get(cacheKey);
+        if (expectedSnapshot) _assertEmbeddingConfigUnchanged(expectedSnapshot);
         return shared ? shared.slice() : null;
     }
 
@@ -781,6 +896,9 @@ export async function getEmbedding(text, priority = PRIORITY.LOW, options = {}) 
     inFlightEmbeddings.set(cacheKey, workPromise);
     try {
         const result = await workPromise;
+        if (expectedSnapshot) {
+            _assertEmbeddingConfigUnchanged(expectedSnapshot);
+        }
         return result ? result.slice() : null;
     } finally {
         if (reqGen === cacheGeneration && inFlightEmbeddings.get(cacheKey) === workPromise) {
@@ -885,47 +1003,88 @@ export async function getChunkedCentroidEmbedding(text, priority = PRIORITY.LOW,
         return null;
     }
     const MAX_CHUNKS = 50;
-    const mode = options?.mode === 'query' ? 'query' : 'document';
-    const model = _resolveEffectiveEmbeddingModel();
+    const { priority: resolvedPriority, options: rawResolvedOptions } = _normalizeEmbeddingArgs(priority, options);
+    const configSnapshot = _captureEmbeddingConfigSnapshot();
+    const mode = rawResolvedOptions?.mode === 'query' ? 'query' : 'document';
+    const model = configSnapshot.model;
     const bounds = _resolveOllamaChunkBounds(model);
-    const queryPrefixLen = mode === 'query'
-        ? formatEmbeddingQuery('x', { ...options, mode: 'query', model }).slice(0, -1).length
-        : 0;
-    const CHUNK_SIZE = Math.max(1, bounds.chunkChars - queryPrefixLen);
-    const OVERLAP = Math.min(bounds.overlapChars, Math.max(0, CHUNK_SIZE - 1));
+    const minChunkSize = Math.min(MIN_CENTROID_CHUNK_CHARS, bounds.chunkChars);
+    const maxPrefixBudget = Math.max(0, Math.min(bounds.chunkChars, bounds.singlePassChars) - minChunkSize);
+    const { formatOpts: boundedFormatOpts, prefixLen: queryPrefixLen } = _boundQueryFormatOptions(
+        {
+            ...rawResolvedOptions,
+            mode,
+            model
+        },
+        maxPrefixBudget
+    );
+    const resolvedOptions = {
+        ...rawResolvedOptions,
+        mode,
+        ...(mode === 'query' && boundedFormatOpts.instruction !== undefined
+            ? { instruction: boundedFormatOpts.instruction }
+            : {}),
+        [EXPECTED_CONFIG_SNAPSHOT]: configSnapshot
+    };
+    const CHUNK_SIZE = Math.max(minChunkSize, bounds.chunkChars - queryPrefixLen);
+    const OVERLAP = Math.min(bounds.overlapChars, Math.floor(CHUNK_SIZE * 0.25));
     const BATCH_SIZE = Math.max(1, ollamaQueue.concurrency || 2);
 
     if (text.length <= CHUNK_SIZE) {
-        return await getEmbedding(text, priority, options);
+        const singleVec = await getEmbedding(text, resolvedPriority, resolvedOptions);
+        _assertEmbeddingConfigUnchanged(configSnapshot);
+        return singleVec;
     }
+
+    const defaultStep = Math.max(1, CHUNK_SIZE - OVERLAP);
+    const maxCoveredAtDefaultStep = (MAX_CHUNKS - 1) * defaultStep + CHUNK_SIZE;
+    const step = text.length > maxCoveredAtDefaultStep
+        ? Math.max(defaultStep, Math.ceil((text.length - CHUNK_SIZE) / (MAX_CHUNKS - 1)))
+        : defaultStep;
 
     const chunks = [];
     let start = 0;
-    const step = Math.max(1, CHUNK_SIZE - OVERLAP);
+    let lastCoveredEnd = 0;
     while (start < text.length && chunks.length < MAX_CHUNKS) {
         const slice = _sliceUtf16Range(text, start, CHUNK_SIZE);
         if (slice.trim()) {
             chunks.push(slice);
+            lastCoveredEnd = Math.max(lastCoveredEnd, start + slice.length);
         }
         if (start + CHUNK_SIZE >= text.length) {
+            lastCoveredEnd = Math.max(lastCoveredEnd, text.length);
             break;
         }
         start += step;
+    }
+
+    if (chunks.length > 0 && lastCoveredEnd < text.length) {
+        const tailSlice = sliceUtf16Safe(text, CHUNK_SIZE, true);
+        if (tailSlice.trim()) {
+            if (chunks.length < MAX_CHUNKS) {
+                chunks.push(tailSlice);
+            } else {
+                chunks[MAX_CHUNKS - 1] = tailSlice;
+            }
+        }
     }
 
     if (chunks.length === 0) return null;
 
     const vectors = [];
     for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
+        _assertEmbeddingConfigUnchanged(configSnapshot);
         const batch = chunks.slice(i, i + BATCH_SIZE);
         const results = await Promise.all(
-            batch.map(chunk => getEmbedding(chunk, priority, options))
+            batch.map(chunk => getEmbedding(chunk, resolvedPriority, resolvedOptions))
         );
+        _assertEmbeddingConfigUnchanged(configSnapshot);
         for (const vec of results) {
             if (!vec) return null;
             vectors.push(vec);
         }
     }
 
+    _assertEmbeddingConfigUnchanged(configSnapshot);
     return _validateCentroid(vectors, chunks.length, 'Chunked Centroid Embed');
 }

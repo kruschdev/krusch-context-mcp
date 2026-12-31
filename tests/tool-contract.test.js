@@ -247,6 +247,24 @@ describe('Tool Contract & Invariant Suite', () => {
         /Invalid 'target_id'/
       );
 
+      // R03 Astra L2 #6: krusch_context_retrieve validates explicit project / active_project verbatim
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_retrieve', { query: '*', project: 'alpha ' }),
+        /Invalid project identifier/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_retrieve', { query: '*', active_project: ' alpha' }),
+        /Invalid project identifier/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_retrieve', { query: '*', project: '../escape' }),
+        /Invalid project identifier/
+      );
+      await assert.rejects(
+        () => dispatchContextTool('krusch_context_retrieve', { query: '*', active_project: 123 }),
+        /Invalid 'active_project'/
+      );
+
       // Valid hook alias normalization is trigger-sensitive (pre_edit skips co-change; pre_commit enforces it)
       await dispatchContextTool('krusch_context_remember', {
         key: 'cochange:contract-openapi',
