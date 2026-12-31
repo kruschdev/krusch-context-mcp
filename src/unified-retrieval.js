@@ -366,6 +366,7 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
         let entryText = `### [${item.type.toUpperCase()}] ${item.title} (Score: ${(item.score * 100).toFixed(1)}%)\n${bodyText}\n\n---\n`;
         let itemTokens = estimateTokens(entryText);
         let retainedBodyForGrounding = rawBodyBeforeLineage;
+        let wasClamped = false;
 
         if (currentTokens + itemTokens > effectiveLimitTokens) {
             if (packed.length > 0) {
@@ -373,26 +374,24 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
             }
             const entryPrefix = `### [${item.type.toUpperCase()}] ${item.title} (Score: ${(item.score * 100).toFixed(1)}%)\n`;
             const entrySuffix = `\n\n---\n`;
+            const baseEntry = `${entryPrefix}${rawBodyBeforeLineage}${entrySuffix}`;
             const totalMaxChars = Math.max(0, Math.floor(effectiveLimitTokens * CHARS_PER_ESTIMATED_TOKEN) - 2);
             const remainingBodyChars = totalMaxChars - entryPrefix.length - entrySuffix.length;
             if (remainingBodyChars >= 8) {
-                bodyText = sliceUtf16Safe(bodyText, remainingBodyChars).trimEnd();
+                bodyText = sliceUtf16Safe(rawBodyBeforeLineage, remainingBodyChars).trimEnd();
                 entryText = `${entryPrefix}${bodyText}${entrySuffix}`;
                 retainedBodyForGrounding = bodyText;
-                renderedLineageText = '';
-                clippedLineageSteps = null;
             } else {
-                entryText = clampTextToTokenBudget(entryText, effectiveLimitTokens);
-                retainedBodyForGrounding = extractBodyFromPackedEntry(entryText);
-                renderedLineageText = '';
-                clippedLineageSteps = null;
+                entryText = clampTextToTokenBudget(baseEntry, effectiveLimitTokens);
+                retainedBodyForGrounding = stripRenderedLineageSuffix(extractBodyFromPackedEntry(entryText), rawBodyBeforeLineage.length);
             }
             if (estimateTokens(entryText) > effectiveLimitTokens) {
                 entryText = clampTextToTokenBudget(entryText, effectiveLimitTokens);
-                retainedBodyForGrounding = extractBodyFromPackedEntry(entryText);
-                renderedLineageText = '';
-                clippedLineageSteps = null;
+                retainedBodyForGrounding = stripRenderedLineageSuffix(extractBodyFromPackedEntry(entryText), rawBodyBeforeLineage.length);
             }
+            renderedLineageText = '';
+            clippedLineageSteps = null;
+            wasClamped = true;
             itemTokens = estimateTokens(entryText);
             if (!entryText || itemTokens > effectiveLimitTokens) {
                 break;
@@ -408,7 +407,7 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
 
         const packedItem = item.type === 'memory'
             ? buildRetainedEvidenceItem(item, retainedBodyForGrounding, {
-                stripLineage: !allowItemLineage,
+                stripLineage: !allowItemLineage || wasClamped,
                 renderedLineageText,
                 renderedLineageSteps: clippedLineageSteps
             })
@@ -424,7 +423,7 @@ export function packTokenBudget(items, limitTokens = 4000, queryTerms = [], pack
             title: item.title,
             score: Number(item.score.toFixed(3)),
             status: item.status || 'ACTIVE',
-            ...(allowItemLineage ? { lineage: item.lineage } : {})
+            ...(allowItemLineage && !wasClamped ? { lineage: item.lineage } : {})
         });
     }
 
@@ -567,12 +566,25 @@ function buildRetainedEvidenceItem(item, retainedBody, { stripTags = false, stri
             _renderedLineageText: safeLineageText
         } : {}),
         ...(lineageIds ? { _lineageIds: lineageIds } : {}),
+        _primaryBodyLen: cleanBody.length,
         _wasTruncated: bodyTruncated,
         _stems: undefined,
         _userStems: undefined,
         _userRaw: undefined,
         _hasDialogueTurn: parsed.hasDialogue
     };
+}
+
+function stripRenderedLineageSuffix(body, maxPrimaryBodyLen = null) {
+    let str = String(body ?? '');
+    const markerMatch = str.match(/(?:\r?\n|^)>\s*\*\*Lineage History\s*\(/i);
+    if (markerMatch && typeof markerMatch.index === 'number') {
+        str = str.slice(0, markerMatch.index);
+    }
+    if (Number.isInteger(maxPrimaryBodyLen) && maxPrimaryBodyLen >= 0 && str.length > maxPrimaryBodyLen) {
+        str = sliceUtf16Safe(str, maxPrimaryBodyLen);
+    }
+    return str.trimEnd();
 }
 
 function extractRetainedStateSnippet(stateHeader, item) {
@@ -4958,8 +4970,11 @@ export async function unifiedRetrieve({
         const keepEventIds = new Set();
         for (const it of packed.packedItems) {
             if (it.type === 'memory') keepEventIds.add(normalizeMemoryItemIdKey(it.id));
-            if (it.lineage && it.lineage.length > 1) {
-                for (const st of it.lineage) keepEventIds.add(normalizeMemoryItemIdKey(st.id));
+            const chronLineage = (Array.isArray(it.lineage) && it.lineage.length > 1)
+                ? it.lineage
+                : ((Array.isArray(it._renderedLineageSteps) && it._renderedLineageSteps.length > 1) ? it._renderedLineageSteps : null);
+            if (chronLineage) {
+                for (const st of chronLineage) keepEventIds.add(normalizeMemoryItemIdKey(st.id));
             }
         }
         chronologicalEvents = chronologicalEvents.filter(ev => keepEventIds.has(normalizeMemoryItemIdKey(ev.id)));
@@ -5001,10 +5016,17 @@ export async function unifiedRetrieve({
     }
 
     if (assembled.tokens > safeLimitTokens && packed.packedEntries.length === 1) {
+        const origItem = packed.packedItems[0];
+        const origPrimaryLen = Number.isInteger(origItem?._primaryBodyLen) ? origItem._primaryBodyLen : null;
+        const rawEntryText = packed.packedEntries[0];
+        const entryNlIdx = rawEntryText.indexOf('\n');
+        const baseEntryForClamp = (origItem && origItem.type === 'memory' && entryNlIdx >= 0)
+            ? `${rawEntryText.slice(0, entryNlIdx + 1)}${stripRenderedLineageSuffix(extractBodyFromPackedEntry(rawEntryText), origPrimaryLen)}\n\n---\n`
+            : rawEntryText;
         const overTokens = assembled.tokens - safeLimitTokens;
-        const targetEntryTokens = Math.max(0, estimateTokens(packed.packedEntries[0]) - overTokens - 3);
+        const targetEntryTokens = Math.max(0, estimateTokens(rawEntryText) - overTokens - 3);
         const clampedEntry = targetEntryTokens >= 10
-            ? `${clampTextToTokenBudget(packed.packedEntries[0], targetEntryTokens).trimEnd()}\n`
+            ? `${clampTextToTokenBudget(baseEntryForClamp, targetEntryTokens).trimEnd()}\n`
             : '';
         const clampedLines = clampedEntry.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
         const bodyLinesAfterHeading = clampedLines.length > 1
@@ -5012,8 +5034,11 @@ export async function unifiedRetrieve({
             : [];
         if (targetEntryTokens >= 10 && bodyLinesAfterHeading.length > 0) {
             packed.packedEntries[0] = clampedEntry;
+            if (packed.citations[0]?.lineage) {
+                delete packed.citations[0].lineage;
+            }
             if (packed.packedItems[0] && packed.packedItems[0].type === 'memory') {
-                const retainedBody = extractBodyFromPackedEntry(clampedEntry);
+                const retainedBody = stripRenderedLineageSuffix(extractBodyFromPackedEntry(clampedEntry), origPrimaryLen);
                 packed.packedItems[0] = buildRetainedEvidenceItem(packed.packedItems[0], retainedBody, {
                     stripLineage: true,
                     renderedLineageText: '',

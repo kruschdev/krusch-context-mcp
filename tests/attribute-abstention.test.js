@@ -1124,6 +1124,35 @@ test('Pillar 3: Compositional Attribute-Level Epistemic Grounding Suite (evaluat
             assert.equal(conflicts[0].conflict_type, 'value_contradiction');
         }
     });
+
+    await t.test('21. R06 Lens 3 regressions: combined metric connectors/separators & numeric modifiers with year-shaped values', () => {
+        for (const phrase of [
+            'Aurora gateway port number was: 2024',
+            'Aurora gateway port number set to: 2024',
+            'Aurora gateway port number is exactly 2024',
+            'Aurora gateway port number is strictly: 2024'
+        ]) {
+            const conflicts = detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: phrase }
+            ], ['aurora', 'gateway']);
+            assert.equal(conflicts.length, 1, `port 8080 vs "${phrase}" must detect value_contradiction`);
+            assert.equal(conflicts[0].conflict_type, 'value_contradiction');
+        }
+
+        // Negative controls: ordinary calendar years remain suppressed
+        for (const phrase of [
+            'Aurora gateway port 8080 was deployed in 2024',
+            'Aurora gateway port number in 2024 was 8080',
+            'Aurora gateway port updated around 2024'
+        ]) {
+            const conflicts = detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Aurora gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: phrase }
+            ], ['aurora', 'gateway']);
+            assert.equal(conflicts.length, 0, `Calendar year in "${phrase}" must remain suppressed`);
+        }
+    });
 });
 
 

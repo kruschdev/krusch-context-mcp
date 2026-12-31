@@ -308,7 +308,8 @@ const YEAR_METRIC_LABEL_PATTERN = [...new Set([
     'limit', 'max', 'min', 'port', 'cap', 'budget', 'quota', 'size', 'count',
     'cost', 'price', 'token', 'tokens', 'byte', 'bytes', 'timeout', 'offset', 'target', 'threshold', 'window'
 ])].sort((a, b) => b.length - a.length).join('|');
-const YEAR_METRIC_CONNECTOR_PATTERN = '(?:(?:\\s*[:=]\\s*)|\\s+(?:(?:set\\s+to|of|is|was|are|were|be|been|to|at|for|as|now|equals|equal)\\s+)+|\\s+)';
+const YEAR_METRIC_LINK_WORD = '(?:set\\s+to|of|is|was|are|were|be|been|to|at|for|as|now|equals|equal)';
+const YEAR_METRIC_CONNECTOR_PATTERN = `(?:(?:\\s+${YEAR_METRIC_LINK_WORD}){0,3}\\s*[:=]\\s*(?:${YEAR_METRIC_LINK_WORD}\\s+){0,2}|(?:\\s+${YEAR_METRIC_LINK_WORD}){1,3}\\s+|\\s+)`;
 const STANDALONE_YEAR_REGEX = new RegExp(
     `(?:([$€£])\\s*|(\\b(?:${YEAR_METRIC_LABEL_PATTERN})(?:${YEAR_METRIC_CONNECTOR_PATTERN}(?:${YEAR_METRIC_QUALIFIER_PATTERN})){0,2}${YEAR_METRIC_CONNECTOR_PATTERN}))?((?<![\\w.])(?:19|20)\\d{2}\\b)`,
     'gi'
@@ -320,8 +321,10 @@ function extractNormalizedMetrics(text, ordinalWords, stemContext = false) {
         .toLowerCase()
         .replace(/\b(?:v|version|note|log|step|milestone|batch|slot|tier|turn|session|sprint|week|day|phase|part|id)\s*#?\d+(?:\/\d+)?\b/g, ' ')
         .replace(/\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d+(?:,\s*\d{4})?\b/g, ' ')
+        .replace(/\b(?:exactly|strictly|only|just|set\s+to|of)\b/g, ' ')
+        .replace(/\s+/g, ' ')
         .replace(STANDALONE_YEAR_REGEX, (full, curr, lbl) => (curr || lbl ? full : ' '))
-        .replace(/\b(?:exactly|strictly|only|just|about|around|roughly|approximately|nearly|almost|set\s+to|of)\b/g, ' ')
+        .replace(/\b(?:about|around|roughly|approximately|nearly|almost)\b/g, ' ')
         .replace(/\s+/g, ' ');
     const entries = [];
     METRIC_EXTRACT_REGEX.lastIndex = 0;

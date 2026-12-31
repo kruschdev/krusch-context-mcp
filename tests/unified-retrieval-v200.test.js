@@ -1764,7 +1764,45 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
                 }
             }
 
-            // 4. Static unit verification of buildClippedLineagePayload, formatCluePackedEntry, and :4978 clamp options
+            // 4. R06-L3 regressions:
+            // (a) Single-item truncation at both packing (100) and post-assembly ceiling (91) must NOT leak ASSISTANT-only lineage text
+            const r6Db = new DatabaseSync(r5DbPath);
+            try {
+                r6Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, created_at, updated_at) VALUES (10, 'projR6Speaker', 'decision', 'ASSISTANT: quartz deployment', '[]', 'SUPERSEDED', NULL, 11, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+                r6Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, created_at, updated_at) VALUES (11, 'projR6Speaker', 'decision', 'USER: Orion', '[]', 'ACTIVE', 10, NULL, '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')`).run();
+                r6Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, created_at, updated_at) VALUES (102, 'projR5Chron', 'decision', 'Orion quartz supplemental note delta context for budget eviction test', '[]', 'ACTIVE', NULL, NULL, '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')`).run();
+            } finally {
+                r6Db.close();
+            }
+            for (const tightLimit of [91, 100]) {
+                const tightSpeakerRes = await unifiedRetrieve({
+                    query: 'Orion quartz deployment',
+                    project: 'projR6Speaker',
+                    include_lineage: true,
+                    limit_tokens: tightLimit
+                });
+                assert.equal(
+                    tightSpeakerRes.attribute_grounding.status,
+                    'UNSUPPORTED',
+                    `limit_tokens=${tightLimit} must not credit ASSISTANT-only lineage after clamping: ${JSON.stringify(tightSpeakerRes.attribute_grounding)}`
+                );
+                assert.equal(tightSpeakerRes.attribute_grounding.max_joint_user_coverage, 0.3333);
+            }
+
+            // (b) Tail eviction must preserve surviving chronological predecessors from _renderedLineageSteps
+            const evictChronRes = await unifiedRetrieve({
+                query: 'Orion quartz deployment delta',
+                project: 'projR5Chron',
+                include_lineage: true,
+                limit_tokens: 135
+            });
+            assert.ok(
+                evictChronRes.chronological_order.includes(100) && evictChronRes.chronological_order.includes(101),
+                `Tail eviction must preserve surviving predecessor #100 alongside #101: ${JSON.stringify(evictChronRes.chronological_order)}`
+            );
+            assert.equal(evictChronRes.chronological_order.includes(102), false, 'Evicted item #102 should not remain in chronological_order');
+
+            // 5. Static unit verification of buildClippedLineagePayload, formatCluePackedEntry, and :4978 clamp options
             const srcFile = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'src', 'unified-retrieval.js'), 'utf8');
             assert.ok(
                 srcFile.includes('stripLineage: true,\n                    renderedLineageText: \'\',\n                    renderedLineageSteps: null'),
