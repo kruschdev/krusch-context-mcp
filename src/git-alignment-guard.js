@@ -1043,7 +1043,8 @@ const JS_RUNTIME_VALUE_FLAGS_BY_RUNTIME = {
     tsx: new Set([...NODE_RUNTIME_VALUE_FLAGS, '--tsconfig']),
     'ts-node': new Set([
         ...NODE_RUNTIME_VALUE_FLAGS,
-        '-P', '--project', '--compiler', '--transpiler', '--dir', '--cwd', '--ignore'
+        '-P', '--project', '-O', '--compilerOptions', '--compiler-options',
+        '--compiler', '--transpiler', '--dir', '--cwd', '--ignore'
     ]),
     bun: new Set([
         '-r', '--preload', '--require', '--import',
@@ -1176,6 +1177,8 @@ function getJsRuntimeName(tok) {
     if (!tok || !tok.value) return null;
     const clean = tok.value.replace(/^\(+/, '').replace(/\)+$/, '');
     if (!clean) return null;
+    if (!tok.startedQuoted && clean.startsWith('-')) return null;
+    if (!tok.startedQuoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(clean)) return null;
     const base = clean.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
     return JS_RUNTIME_NAMES.has(base) ? base : null;
 }
@@ -1187,6 +1190,10 @@ function isPrecededByJsRuntimeInvocation(src, matchIndex) {
     for (let i = 0; i < tokens.length; i++) {
         const tok = tokens[i];
         if (!activeRuntime) {
+            if (!tok.startedQuoted && /^--(?:when|requires?)$/i.test(tok.value)) {
+                i += 1; // Consume recognized co-change flag operand (e.g. `--when "bin/node"`)
+                continue;
+            }
             activeRuntime = getJsRuntimeName(tok);
             continue;
         }
@@ -2097,7 +2104,8 @@ function resolveSafeRepoOrHeadFile(rawCandidate, gitCtx, headOpts = null) {
     if (!norm || isProseOrGeneratedFile(norm)) return null;
 
     // Resolve worktree AND HEAD per base directory so a root worktree file never shadows a nested HEAD file
-    for (const base of getRepoBaseDirs(gitCtx)) {
+    const searchBases = Array.isArray(headOpts?.bases) ? headOpts.bases : getRepoBaseDirs(gitCtx);
+    for (const base of searchBases) {
         const safe = resolveSafeRepoFile(norm, gitCtx, { bases: [base] });
         if (safe) return safe;
         const headSafe = checkHead(norm, [base]);
@@ -2376,7 +2384,7 @@ export function scanSupersededStaleCode({
                 );
                 for (const rawLine of treeOut.split(/\r?\n/)) {
                     if (candidateTargets.length >= maxFilesPerDecision) break;
-                    const safe = resolveSafeRepoOrHeadFile(rawLine, gitCtx, { runGit, deadline });
+                    const safe = resolveSafeRepoOrHeadFile(rawLine, gitCtx, { runGit, deadline, bases: [gitCtx.gitRoot] });
                     if (safe?.budgetExceeded) {
                         budgetExceeded = true;
                         break;

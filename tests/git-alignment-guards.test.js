@@ -1227,6 +1227,91 @@ test('Zero-LLM Git & Co-Change Alignment Guards (INV-ALIGN-BLAME-01 / STALE-02 /
                     const relTargetFinding = r05ShadowRes.findings.find((f) => f.supersededId === shOld3);
                     assert.ok(relTargetFinding, 'Expected stale finding for nested rel target');
                     assert.equal(relTargetFinding.files[0].file, 'packages/app/src/shadow.js', 'Stale-scan target selection must pick nested HEAD file before root worktree file');
+
+                    // R06-L1 Astra #1 & #2: ts-node -O / --compilerOptions and co-change flag operands before runtime detection
+                    const r06Db = new DatabaseSync(':memory:');
+                    try {
+                        r06Db.exec(`
+                            CREATE TABLE ide_agent_memory (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                project TEXT,
+                                category TEXT,
+                                content TEXT,
+                                tags TEXT,
+                                status TEXT,
+                                superseded_by INTEGER,
+                                provenance TEXT
+                            );
+                        `);
+                        r06Db.prepare(`
+                            INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                            VALUES ('projA', 'invariant', 'Update --require docs/tsnode-o.md and run ts-node -O ''{"module":"CommonJS"}'' --require ./boot.cjs app.ts', '["when:src/**"]', 'ACTIVE')
+                        `).run();
+                        r06Db.prepare(`
+                            INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                            VALUES ('projA', 'invariant', 'Update --require docs/tsnode-co.md and run ts-node --compilerOptions ''{"module":"CommonJS"}'' --require ./co-boot.cjs app.ts', '["when:src/**"]', 'ACTIVE')
+                        `).run();
+                        r06Db.prepare(`
+                            INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                            VALUES ('projA', 'invariant', '--when "bin/node" --require docs/quoted-when-node.md', '[]', 'ACTIVE')
+                        `).run();
+                        r06Db.prepare(`
+                            INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                            VALUES ('projA', 'invariant', '--when=bin/node --require docs/eq-when-node.md', '["when:src/**"]', 'ACTIVE')
+                        `).run();
+                        r06Db.prepare(`
+                            INSERT INTO ide_agent_memory (project, category, content, tags, status)
+                            VALUES ('projA', 'invariant', 'Update --require docs/still-qexe.md and run "/usr/local/bin/node" --require ./still-qexe-boot.js app.js', '["when:src/**"]', 'ACTIVE')
+                        `).run();
+
+                        const r06Rules = extractProjectCoChangeRules({ projectDb: r06Db, targetProject: 'projA' }).rules;
+                        for (const doc of ['docs/tsnode-o.md', 'docs/tsnode-co.md', 'docs/quoted-when-node.md', 'docs/eq-when-node.md', 'docs/still-qexe.md']) {
+                            const rule = r06Rules.find((r) => r.description.includes(doc));
+                            assert.ok(rule, `Expected rule for ${doc}`);
+                            assert.deepEqual(rule.requireGlobs, [doc], `Unexpected requireGlobs for ${doc}`);
+                        }
+                        assert.equal(r06Rules.some((r) => r.requireGlobs.includes('./boot.cjs')), false);
+                        assert.equal(r06Rules.some((r) => r.requireGlobs.includes('./co-boot.cjs')), false);
+                        assert.equal(r06Rules.some((r) => r.requireGlobs.includes('./still-qexe-boot.js')), false);
+
+                        // R06-L1 Astra #3 / Carbon #2: diff-tree paths retain repo-root coordinates even if nested HEAD file exists
+                        const dtOld = r06Db.prepare(
+                            `INSERT INTO ide_agent_memory (project, category, content, status, provenance) VALUES (?, 'decision', 'Root diff-tree commit', 'SUPERSEDED', ?)`
+                        ).run(realNestedName, JSON.stringify({ commit: r05Sha })).lastInsertRowid;
+                        const dtNew = r06Db.prepare(
+                            `INSERT INTO ide_agent_memory (project, category, content, status) VALUES (?, 'decision', 'Replacement decision', 'ACTIVE')`
+                        ).run(realNestedName).lastInsertRowid;
+                        r06Db.prepare(`UPDATE ide_agent_memory SET superseded_by = ? WHERE id = ?`).run(dtNew, dtOld);
+                        const blamedTargets = [];
+                        const dtRes = scanSupersededStaleCode({
+                            targetProject: realNestedName,
+                            projectDb: r06Db,
+                            runGit: (args) => {
+                                if (args[0] === 'diff-tree') return 'src/shadow.js\n';
+                                if (args[0] === 'ls-tree') {
+                                    const target = args[args.length - 1];
+                                    if (target === 'packages/app/src/shadow.js') {
+                                        return `100644 blob ${'e'.repeat(40)} 32\tpackages/app/src/shadow.js\n`;
+                                    }
+                                    return '';
+                                }
+                                if (args[0] === 'blame') {
+                                    const target = args[args.length - 1];
+                                    blamedTargets.push(target);
+                                    if (target === 'src/shadow.js') return `${r05Sha} 1 1 1\nsummary old\n`;
+                                    return `${'f'.repeat(40)} 1 1 1\nsummary other\n`;
+                                }
+                                return '';
+                            }
+                        });
+                        assert.equal(dtRes.scanIncomplete, false);
+                        assert.deepEqual(blamedTargets, ['src/shadow.js'], 'diff-tree path must keep repo-root coordinates');
+                        const dtFinding = dtRes.findings.find((f) => f.supersededId === dtOld);
+                        assert.ok(dtFinding, 'Expected stale finding for root src/shadow.js');
+                        assert.equal(dtFinding.files[0].file, 'src/shadow.js');
+                    } finally {
+                        r06Db.close();
+                    }
                 } finally {
                     r05Db.close();
                 }

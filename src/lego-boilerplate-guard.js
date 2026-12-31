@@ -991,6 +991,105 @@ function recordHeaderPairEntry(out, rawKey, valClean, absStart, absEnd) {
     }
 }
 
+function isBalancedTsTypeSuffix(trailingMasked) {
+    const s = String(trailingMasked || '').trim();
+    if (!s) return true;
+    const kwRe = /^(?:as|satisfies)\b/;
+    if (!kwRe.test(s)) return false;
+
+    let i = 0;
+    let pDepth = 0;
+    let bDepth = 0;
+    let cDepth = 0;
+    let aDepth = 0;
+    let sawTypeToken = false;
+    let awaitingTypeAfterKw = false;
+    let prevNonWs = '';
+    let prevWasIdent = false;
+
+    while (i < s.length) {
+        const ch = s[i];
+        if (/\s/.test(ch)) {
+            i += 1;
+            continue;
+        }
+        const atTop = pDepth === 0 && bDepth === 0 && cDepth === 0 && aDepth === 0;
+        if (atTop) {
+            if (ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '%' ||
+                ch === '?' || ch === ';' || ch === ',' || ch === '~' || ch === '^' || ch === '!') {
+                return false;
+            }
+            if (ch === '&' && s[i + 1] === '&') return false;
+            if (ch === '|' && s[i + 1] === '|') return false;
+            if (ch === '=') {
+                if (s[i + 1] === '>') {
+                    i += 2;
+                    prevNonWs = '>';
+                    prevWasIdent = false;
+                    sawTypeToken = true;
+                    continue;
+                }
+                return false;
+            }
+            if (ch === '.' && (prevNonWs === ']' || prevNonWs === ')' || prevNonWs === '}')) {
+                return false;
+            }
+            if (ch === '(' && (prevWasIdent || prevNonWs === '>' || prevNonWs === ']' || prevNonWs === ')')) {
+                return false;
+            }
+            if (/[A-Za-z_$]/.test(ch)) {
+                let end = i + 1;
+                while (end < s.length && /[\w$]/.test(s[end])) end += 1;
+                const word = s.slice(i, end);
+                if ((word === 'as' || word === 'satisfies') && prevNonWs !== '.') {
+                    if (awaitingTypeAfterKw) return false;
+                    awaitingTypeAfterKw = true;
+                    i = end;
+                    prevNonWs = word[word.length - 1];
+                    prevWasIdent = false;
+                    continue;
+                }
+                awaitingTypeAfterKw = false;
+                sawTypeToken = true;
+                i = end;
+                prevNonWs = word[word.length - 1];
+                prevWasIdent = true;
+                continue;
+            }
+        }
+        if (ch === '(') pDepth += 1;
+        else if (ch === ')') {
+            pDepth -= 1;
+            if (pDepth < 0) return false;
+        } else if (ch === '[') bDepth += 1;
+        else if (ch === ']') {
+            bDepth -= 1;
+            if (bDepth < 0) return false;
+        } else if (ch === '{') cDepth += 1;
+        else if (ch === '}') {
+            cDepth -= 1;
+            if (cDepth < 0) return false;
+        } else if (ch === '<') aDepth += 1;
+        else if (ch === '>') {
+            if (prevNonWs === '=') {
+                // Allow arrow type `=>` inside nested delimiters
+            } else {
+                aDepth -= 1;
+                if (aDepth < 0) return false;
+            }
+        }
+        if (awaitingTypeAfterKw && (ch === '(' || ch === '[' || ch === '{' || /[0-9]/.test(ch))) {
+            awaitingTypeAfterKw = false;
+            sawTypeToken = true;
+        }
+        prevNonWs = ch;
+        prevWasIdent = /[A-Za-z0-9_$]/.test(ch);
+        i += 1;
+    }
+
+    return pDepth === 0 && bDepth === 0 && cDepth === 0 && aDepth === 0 && sawTypeToken && !awaitingTypeAfterKw;
+}
+
 function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, out) {
     const trimmedStart = maskedText.length - maskedText.trimStart().length;
     if (trimmedStart >= maskedText.length) return;
@@ -1027,6 +1126,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
         const bodyAbsOffset = baseOffset + trimmedStart + 1;
         const items = splitTopLevelArgsWithOffsets(bodyMasked, bodyClean);
         const nonEmptyItems = items.filter((item) => item.masked.trim() || item.clean.trim());
+        const nonSpreadItems = nonEmptyItems.filter((item) => !item.masked.trimStart().startsWith('...'));
         const parseNestedHeaderPair = (item) => {
             const lead = item.masked.length - item.masked.trimStart().length;
             const pairOpen = item.masked[lead];
@@ -1034,12 +1134,12 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
             const pairCloseCh = pairOpen === '[' ? ']' : ')';
             const pairCloseRel = findMatchingDelim(item.masked, lead, pairOpen, pairCloseCh);
             if (item.masked[pairCloseRel] !== pairCloseCh) return null;
-            if (item.masked.slice(pairCloseRel + 1).trim().length > 0) return null;
+            if (!isBalancedTsTypeSuffix(item.masked.slice(pairCloseRel + 1))) return null;
             const pairArgs = splitTopLevelArgsWithOffsets(
                 item.masked.slice(lead + 1, pairCloseRel),
                 item.clean.slice(lead + 1, pairCloseRel)
             ).filter((arg) => arg.masked.trim() || arg.clean.trim());
-            if (pairArgs.length < 2) return null;
+            if (pairArgs.length !== 2) return null;
             const absStart = bodyAbsOffset + item.offset + lead;
             const absEnd = Math.max(absStart, bodyAbsOffset + item.offset + pairCloseRel);
             return {
@@ -1049,16 +1149,17 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
                 absEnd
             };
         };
-        const parsedNestedPairs = nonEmptyItems.map(parseNestedHeaderPair).filter(Boolean);
-        if (parsedNestedPairs.length > 0) {
+        const parsedNestedPairs = nonSpreadItems.map(parseNestedHeaderPair).filter(Boolean);
+        const hasTopLevelQuotedItem = nonSpreadItems.some((item) => /^['"`]/.test(item.clean.trimStart()));
+        if (nonSpreadItems.length > 0 && (parsedNestedPairs.length === nonSpreadItems.length || (parsedNestedPairs.length > 0 && !hasTopLevelQuotedItem))) {
             for (const pair of parsedNestedPairs) {
                 recordHeaderPairEntry(out, pair.keyClean, pair.valClean, pair.absStart, pair.absEnd);
             }
-        } else if (nonEmptyItems.length >= 2) {
+        } else if (nonSpreadItems.length >= 2) {
             // Node `res.writeHead(status, [key1, val1, key2, val2, ...])` flat header array
-            for (let idx = 0; idx + 1 < nonEmptyItems.length; idx += 2) {
-                const keyItem = nonEmptyItems[idx];
-                const valItem = nonEmptyItems[idx + 1];
+            for (let idx = 0; idx + 1 < nonSpreadItems.length; idx += 2) {
+                const keyItem = nonSpreadItems[idx];
+                const valItem = nonSpreadItems[idx + 1];
                 const keyLead = keyItem.clean.length - keyItem.clean.trimStart().length;
                 const valTrimEnd = valItem.clean.trimEnd().length;
                 const absStart = bodyAbsOffset + keyItem.offset + keyLead;

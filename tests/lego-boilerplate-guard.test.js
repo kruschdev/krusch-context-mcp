@@ -963,6 +963,71 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         ].join('\n');
         assert.equal(detectHandRolledBoilerplate(parenWithTrailingExpr, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
     });
+
+    await t.test('13. R06-L1 regressions: mixed flat header arrays, strict 2-element pairs, and TS as/satisfies tuple assertions', () => {
+        // Astra #4 / Carbon #1: flat array containing a nested pair value stays in flat-array mode
+        const flatWithArrayCookie = [
+            'res.writeHead(200, [',
+            '  "Content-Type", "text/event-stream",',
+            '  "Cache-Control", "no-cache",',
+            '  "Set-Cookie", ["a=1", "b=2"]',
+            ']);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(flatWithArrayCookie, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+
+        // Flat array containing a parenthesized comma expression stays in flat-array mode
+        const flatWithCommaExpr = [
+            'res.writeHead(200, [',
+            '  "Content-Type", "text/event-stream",',
+            '  "Cache-Control", "no-cache",',
+            '  "X-Id", (trace(), id)',
+            ']);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(flatWithCommaExpr, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE');
+
+        // Carbon #1: 3-element nested array must NOT match as a 2-element nested header pair
+        const threeElemTuple = [
+            'new Headers([',
+            '  ["Content-Type", "text/event-stream", "extra"],',
+            '  ["Cache-Control", "no-cache"]',
+            ']);'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(threeElemTuple, 'src/sse.ts'), []);
+
+        // Astra #5: balanced TS `as` and `satisfies` suffixes on nested header pairs emit INV-LEGO-SSE
+        const tsAsTuple = [
+            'new Headers([',
+            '  ["Content-Type", "text/event-stream"] as [string, string],',
+            '  ["Cache-Control", "no-cache"]',
+            ']);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(tsAsTuple, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        const tsSatisfiesTuple = [
+            'new Headers([',
+            '  ["Content-Type", "text/event-stream"] satisfies [string, string],',
+            '  ["Cache-Control", "no-cache"] as const',
+            ']);'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(tsSatisfiesTuple, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE');
+
+        // Negative: trailing runtime expressions must still be rejected
+        const methodCallAfterTuple = [
+            'new Headers([',
+            '  ["Content-Type", "text/event-stream"].concat(extra),',
+            '  ["Cache-Control", "no-cache"]',
+            ']);'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(methodCallAfterTuple, 'src/sse.ts'), []);
+
+        const logicalOrAfterAs = [
+            'new Headers([',
+            '  ["Content-Type", "text/event-stream"] as [string, string] || fallback,',
+            '  ["Cache-Control", "no-cache"]',
+            ']);'
+        ].join('\n');
+        assert.deepEqual(detectHandRolledBoilerplate(logicalOrAfterAs, 'src/sse.ts'), []);
+    });
 });
 
 
