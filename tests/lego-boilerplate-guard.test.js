@@ -1763,6 +1763,55 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R19 FP failed: ${snippet}`);
         }
     });
+
+    await t.test('27. R20-L1 regressions: fail-closed large comparison list probe and type-only MIME erasure across all header sinks', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        // Carbon R20 P1-1: joined comparison list overflow must fail closed (never swallow SSE headers)
+        const ones99 = Array(99).fill('1').join(',');
+        const big99 = `res.writeHead(200,["X",a<b,${ones99},"${'x'.repeat(261670)}","Cache-Control","no-cache","Content-Type","text/event-stream",c>(0)]);`;
+        const ones999 = Array(999).fill('1').join(',');
+        const big999 = `res.writeHead(200,["X",a<b,${ones999},"${'x'.repeat(260040)}","Cache-Control","no-cache","Content-Type","text/event-stream",c>(0)]);`;
+        for (const snippet of [big99, big999]) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', 'raw R20 overflow FN failed');
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', '.ts R20 overflow FN failed');
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.js')[0]?.id, 'INV-LEGO-SSE', '.js R20 overflow FN failed');
+        }
+
+        // Astra R20 P1-1: type-only MIME literals inside TS generic args must not trigger SSE detection
+        const mustPass = [
+            'res.writeHead(200, ["Content-Type", read<Config, "text/event-stream",>(cfg) ? "application/json" : "text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["Content-Type", readers["policy"]<() => Policy, "text/event-stream">(cfg) ? "application/json" : "text/plain", "Cache-Control", "no-cache"]);',
+            'res.setHeader("Content-Type", read<Config, "text/event-stream",>(cfg) ? "application/json" : "text/plain"); res.setHeader("Cache-Control", "no-cache");',
+            'res.writeHead(200, { "Content-Type": read<Config, "text/event-stream",>(cfg) ? "application/json" : "text/plain", "Cache-Control": "no-cache" });',
+            'new Headers([["Content-Type", read<Config, "text/event-stream",>(cfg) ? "application/json" : "text/plain"], ["Cache-Control", "no-cache"]]);',
+            'headers["Content-Type"] = read<Config, "text/event-stream",>(cfg) ? "application/json" : "text/plain"; headers["Cache-Control"] = "no-cache";',
+            'res.writeHead(200, ["Content-Type", await read<Config, "text/event-stream",>(cfg) ? "application/json" : "text/plain", "Cache-Control", "no-cache"]);'
+        ];
+        for (const snippet of mustPass) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R20 type-only MIME FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R20 type-only MIME FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R20 type-only MIME FP failed: ${snippet}`);
+        }
+
+        // Genuine runtime SSE MIME must still flag
+        const mustFlag = [
+            'res.writeHead(200, ["Content-Type", read<Config, "text/event-stream",>(cfg) ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["Content-Type", "text/event-stream" as const, "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["Content-Type", flag < 1 ? "text/event-stream" : "text/plain", "Cache-Control", "no-cache"]);'
+        ];
+        for (const snippet of mustFlag) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R20 runtime MIME FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R20 runtime MIME FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R20 runtime MIME FN failed: ${snippet}`);
+        }
+    });
 });
 
 

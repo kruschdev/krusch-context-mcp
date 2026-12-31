@@ -966,7 +966,7 @@ const TS_DEFINITE_TYPE_PREFIX_RE = /^(?:keyof|readonly|infer|unique|abstract|imp
 const TS_UTILITY_GENERIC_RE = /^(?:Record|Partial|Required|Readonly|Pick|Omit|Exclude|Extract|ReturnType|Parameters|Awaited|NonNullable|Promise|Array|Map|Set)\s*</;
 const TS_INDEXED_TYPE_RE = /^[A-Z][\w$]*\s*\[\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[A-Z](?:[0-9]+|[a-z][\w$]*)?|number|string|symbol|keyof\s+[A-Za-z_$][\w$.]*)\s*\]$/;
 const TS_PRIMITIVE_ARROW_RE = /^\(\s*\)\s*=>\s*(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)$/;
-const TS_ARRAY_TYPE_RE = /^(?:[A-Za-z_$][\w$.]*(?:<[^<>]*>)?|\([^()]+\))(?:\s*\[\s*\])+$/;
+const TS_ARRAY_TYPE_RE = /^(?:[A-Za-z_$][\w$.]*(?:<[A-Za-z0-9_$,\s.|&[\]]+>)?|\([^()]+\))(?:\s*\[\s*\])+$/;
 const TS_UNION_INTERSECT_TYPE_RE = /(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])\s*[|&](?![|&])|(?<![|&])[|&]\s*(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])|(?<![.$\w])[A-Z](?:[0-9]+|[a-z][\w$]*)?\s*[|&](?![|&])\s*[A-Z](?:[0-9]+|[a-z][\w$]*)?(?![\w$.])/;
 const QUOTED_LITERAL_RE = /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/;
 const PAREN_QUOTED_LITERAL_RE = /^\(\s*(?:"[^"]*"|'[^']*'|`[^`]*`)\s*\)$/;
@@ -1001,7 +1001,8 @@ function isValidTsTypeSyntax(src) {
 function isPureJsExpressionSyntax(src) {
     if (!stripTypeScriptTypesFn) return false;
     const s = normalizeLineEndings(src).trim();
-    if (!s || s.length > MAX_TS_TYPE_PROBE_CHARS) return false;
+    if (!s) return false;
+    if (s.length > MAX_TS_TYPE_PROBE_CHARS) return true;
     const cacheable = s.length <= MAX_CACHED_PROBE_CHARS;
     if (cacheable && jsExprSyntaxCache.has(s)) return jsExprSyntaxCache.get(s);
     const checkPair = (e1, e2) => {
@@ -1028,8 +1029,10 @@ function isPureJsExpressionSyntax(src) {
 }
 
 function areAllValidTsTypeArgs(topArgs) {
-    if (!stripTypeScriptTypesFn) return true;
     if (!Array.isArray(topArgs) || topArgs.length === 0) return false;
+    if (!stripTypeScriptTypesFn) {
+        return topArgs.every((arg) => Boolean(arg.clean.trim() || arg.masked.trim()));
+    }
     return topArgs.every((arg) => isValidTsTypeSyntax(arg.clean));
 }
 
@@ -1038,7 +1041,8 @@ function isPureJsComparisonList(topArgs) {
     if (!Array.isArray(topArgs) || topArgs.length === 0) return false;
     if (!topArgs.every((arg) => isPureJsExpressionSyntax(arg.clean))) return false;
     const joined = topArgs.map((arg) => normalizeLineEndings(arg.clean).trim()).join('\n,\n');
-    if (!joined || joined.length > MAX_TS_TYPE_PROBE_CHARS) return false;
+    if (!joined) return false;
+    if (joined.length > MAX_TS_TYPE_PROBE_CHARS + topArgs.length * 2) return true;
     // V8 compile-only check (never executes code; never runs TS stripper on joined `<...>`)
     const checkVm = (code) => {
         try {
@@ -1052,6 +1056,29 @@ function isPureJsComparisonList(topArgs) {
         checkVm(`[\n__a < ${joined}\n> (0)\n];`) ||
         checkVm(`({ __m() { return [\n__a < ${joined}\n> (0)\n]; } });`)
     );
+}
+
+function stripTsTypesFromValueExpr(valClean) {
+    if (!stripTypeScriptTypesFn || !valClean) return valClean;
+    const s = normalizeLineEndings(valClean).trim();
+    if (!s || s.length > MAX_TS_TYPE_PROBE_CHARS) return valClean;
+    const wrappers = [
+        ['const __v = (\n', '\n);'],
+        ['async function* __f() { return (\n', '\n); }'],
+        ['({ __m() { return (\n', '\n); } });'],
+        ['({ async *__m() { return (\n', '\n); } });']
+    ];
+    for (const [pre, suf] of wrappers) {
+        try {
+            const out = stripTypeScriptTypesFn(`${pre}${s}${suf}`);
+            if (out.startsWith(pre) && out.endsWith(suf)) {
+                return out.slice(pre.length, out.length - suf.length);
+            }
+        } catch {
+            // Try next context wrapper or fall back cleanly on truncated diff fragments
+        }
+    }
+    return valClean;
 }
 
 function isDefinitelyTsTypeArg(arg) {
@@ -1475,11 +1502,14 @@ function splitTopLevelArgsWithOffsets(maskedArgList, cleanArgList, allowTsGeneri
     return args;
 }
 
-function recordHeaderPairEntry(out, rawKey, valClean, absStart, absEnd) {
+function recordHeaderPairEntry(out, rawKey, valClean, absStart, absEnd, allowTsGenerics = false) {
     const keyLower = unquoteHeaderToken(rawKey).trim().toLowerCase();
     if (keyLower === 'content-type') {
         if (SSE_MIME_RE.test(valClean)) {
-            out.push({ kind: 'mime', startOffset: absStart, endOffset: absEnd });
+            const effectiveVal = allowTsGenerics ? stripTsTypesFromValueExpr(valClean) : valClean;
+            if (SSE_MIME_RE.test(effectiveVal)) {
+                out.push({ kind: 'mime', startOffset: absStart, endOffset: absEnd });
+            }
         }
     } else if (SSE_CACHE_HEADER_NAMES.has(keyLower)) {
         out.push({ kind: 'cache', startOffset: absStart, endOffset: absEnd });
@@ -1648,7 +1678,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
             if (keyLower === 'headers') {
                 extractHeaderEntriesFromContainer(valMasked, valClean, bodyAbsOffset + entry.offset + colonIdx + 1, out, allowTsGenerics);
             } else {
-                recordHeaderPairEntry(out, keyClean, valClean, absStart, absEnd);
+                recordHeaderPairEntry(out, keyClean, valClean, absStart, absEnd, allowTsGenerics);
             }
         }
     } else if (opener === '[') {
@@ -1688,7 +1718,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
         const hasTopLevelQuotedItem = nonSpreadItems.some((item) => /^['"`]/.test(item.clean.trimStart()));
         if (nonSpreadItems.length > 0 && (parsedNestedPairs.length === nonSpreadItems.length || (parsedNestedPairs.length > 0 && !hasTopLevelQuotedItem))) {
             for (const pair of parsedNestedPairs) {
-                recordHeaderPairEntry(out, pair.keyClean, pair.valClean, pair.absStart, pair.absEnd);
+                recordHeaderPairEntry(out, pair.keyClean, pair.valClean, pair.absStart, pair.absEnd, allowTsGenerics);
             }
         } else if (nonEmptyItems.length >= 2) {
             // Node `res.writeHead(status, [key1, val1, key2, val2, ...])` flat header array
@@ -1704,7 +1734,7 @@ function extractHeaderEntriesFromContainer(maskedText, cleanText, baseOffset, ou
                 const valTrimEnd = valItem.clean.trimEnd().length;
                 const absStart = bodyAbsOffset + keyItem.offset + keyLead;
                 const absEnd = Math.max(absStart, bodyAbsOffset + valItem.offset + valTrimEnd - 1);
-                recordHeaderPairEntry(out, keyItem.clean, valItem.clean, absStart, absEnd);
+                recordHeaderPairEntry(out, keyItem.clean, valItem.clean, absStart, absEnd, allowTsGenerics);
                 idx += 2;
             }
         }
@@ -1875,7 +1905,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
             if (bracketOpen !== -1 && bracketClose > bracketOpen && eqIdx !== -1) {
                 const keyClean = slice.cleanText.slice(bracketOpen + 1, bracketClose);
                 const valClean = slice.cleanText.slice(eqIdx + 1);
-                recordHeaderPairEntry(entries, keyClean, valClean, slice.startOffset, slice.closeIdx);
+                recordHeaderPairEntry(entries, keyClean, valClean, slice.startOffset, slice.closeIdx, allowTsGenerics);
             }
             continue;
         }
@@ -1888,7 +1918,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
                 const absStart = bodyAbsOffset + callArgs[0].offset;
                 const valEnd = callArgs[1].offset + Math.max(0, callArgs[1].clean.trimEnd().length - 1);
                 const absEnd = Math.max(absStart, bodyAbsOffset + valEnd);
-                recordHeaderPairEntry(entries, callArgs[0].clean, callArgs[1].clean, absStart, absEnd);
+                recordHeaderPairEntry(entries, callArgs[0].clean, callArgs[1].clean, absStart, absEnd, allowTsGenerics);
                 continue;
             }
             for (const arg of callArgs) {
