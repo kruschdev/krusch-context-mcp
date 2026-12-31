@@ -889,34 +889,112 @@ function hasExecutableModuleImport(maskedSource, cleanSource, specifierPattern) 
     return false;
 }
 
-const MAX_ASSIGNMENT_CONTINUATION_LINES = 16;
-const JS_STMT_START_KW_RE = /^(?:const|var|if|for|while|do|switch|try|catch|finally|return|throw|break|continue|export|enum)\b/;
-const FALLBACK_ASSIGN_PREV_CONT_RE = /(?:\?\?|\|\||&&|\?\.|[?:.<>]|(?<!\+)\+|(?<!-)-|(?<![.$\w])(?:as|satisfies|await|yield|typeof|new))$/;
+const NON_CALLEE_KEYWORDS = new Set([
+    'return', 'yield', 'throw', 'typeof', 'void', 'delete',
+    'in', 'of', 'instanceof', 'new', 'case', 'else', 'do',
+    'as', 'satisfies', 'await'
+]);
 
-function isCompleteJsOrTsExpr(src) {
-    const s = normalizeLineEndings(src).trim();
-    if (!s) return false;
-    if (!stripTypeScriptTypesFn) {
-        return !FALLBACK_ASSIGN_PREV_CONT_RE.test(s);
+function endsWithCalleeExpr(trimmed) {
+    if (!trimmed) return false;
+    const last = trimmed[trimmed.length - 1];
+    if (last === ')' || last === ']') return true;
+    if (!/[\w$]/.test(last)) return false;
+    const m = trimmed.match(/([A-Za-z_$][\w$]*)$/);
+    if (!m) return false;
+    const word = m[1];
+    const beforeWord = trimmed.slice(0, trimmed.length - word.length).trimEnd();
+    if (beforeWord.endsWith('.')) return true;
+    return !NON_CALLEE_KEYWORDS.has(word);
+}
+
+function endsWithValueExpr(trimmed) {
+    if (!trimmed) return false;
+    if (endsWithCalleeExpr(trimmed)) return true;
+    const last = trimmed[trimmed.length - 1];
+    if (last === '"' || last === "'" || last === '`' || last === '}' || /[0-9]/.test(last)) {
+        return true;
     }
-    if (s.length > MAX_TS_TYPE_PROBE_CHARS) return true;
-    const wrappers = [
-        ['const __v = (\n', '\n);'],
-        ['async function* __f() { return (\n', '\n); }'],
-        ['({ __m() { return (\n', '\n); } });'],
-        ['({ async *__m() { return (\n', '\n); } });']
-    ];
-    for (const [pre, suf] of wrappers) {
-        try {
-            const out = stripTypeScriptTypesFn(`${pre}${s}${suf}`);
-            if (out.startsWith(pre) && out.endsWith(suf)) {
-                return true;
-            }
-        } catch {
-            // Try next context wrapper
-        }
+    if (last === '!') {
+        return endsWithValueExpr(trimmed.slice(0, -1).trimEnd());
+    }
+    if (last === '>' && !trimmed.endsWith('=>')) {
+        return true;
     }
     return false;
+}
+
+function isTrailingDivisionSlash(maskedSource, startIdx, lastSlashIdx) {
+    if (lastSlashIdx < startIdx || maskedSource[lastSlashIdx] !== '/') return false;
+    let lineStart = maskedSource.lastIndexOf('\n', lastSlashIdx - 1) + 1;
+    if (lineStart < startIdx) lineStart = startIdx;
+
+    let prevSig = '';
+    let prevWord = '';
+    if (lineStart > startIdx) {
+        const priorTrim = maskedSource.slice(startIdx, lineStart).trimEnd();
+        if (priorTrim) {
+            prevSig = priorTrim[priorTrim.length - 1];
+            if (/[\w$]/.test(prevSig)) {
+                const pm = priorTrim.match(/([A-Za-z_$][\w$]*)$/);
+                if (pm) {
+                    const beforePm = priorTrim.slice(0, priorTrim.length - pm[1].length).trimEnd();
+                    prevWord = beforePm.endsWith('.') ? `.${pm[1]}` : pm[1];
+                }
+            }
+        }
+    }
+
+    let wordBuf = '';
+    const flushWord = () => {
+        if (wordBuf) {
+            prevWord = wordBuf;
+            wordBuf = '';
+        }
+    };
+
+    let j = lineStart;
+    while (j < lastSlashIdx) {
+        const ch = maskedSource[j];
+        if (/[A-Za-z0-9_$]/.test(ch)) {
+            wordBuf = !wordBuf && prevSig === '.' ? `.${ch}` : `${wordBuf}${ch}`;
+            prevSig = ch;
+            j += 1;
+            continue;
+        }
+        flushWord();
+        if (/\s/.test(ch)) {
+            j += 1;
+            continue;
+        }
+        if (ch === '/') {
+            const canStartRegex =
+                prevSig === '' ||
+                '(,[=:{;!&|?+-*~^%>'.includes(prevSig) ||
+                (/[a-zA-Z_$]/.test(prevSig) && JS_REGEX_PREFIX_KEYWORDS.has(prevWord));
+            if (canStartRegex) {
+                let k = j + 1;
+                while (k <= lastSlashIdx && maskedSource[k] === ' ') k += 1;
+                if (k === lastSlashIdx && maskedSource[k] === '/') {
+                    return false;
+                }
+                if (k < lastSlashIdx && maskedSource[k] === '/') {
+                    let afterClose = k + 1;
+                    while (afterClose < lastSlashIdx && /[a-zA-Z]/.test(maskedSource[afterClose])) {
+                        afterClose += 1;
+                    }
+                    prevSig = '/';
+                    prevWord = '';
+                    j = afterClose;
+                    continue;
+                }
+            }
+        }
+        prevSig = ch;
+        prevWord = '';
+        j += 1;
+    }
+    return true;
 }
 
 function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, allowTsGenerics = true, isPython = false) {
@@ -926,7 +1004,8 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
     let bDepth = 0;
     let cDepth = 0;
     let topQuestionDepth = 0;
-    let continuationChecks = 0;
+    let lastNonWsIdx = -1;
+    let lastClosedGenericEnd = -1;
     while (i < len) {
         const ch = maskedSource[i];
         if (ch === '\\') {
@@ -938,12 +1017,15 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                 i += 3;
                 continue;
             }
+            lastNonWsIdx = i;
             i += 1;
             continue;
         }
         if (allowTsGenerics && ch === '<' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
             const closeG = findBalancedTsGenericClose(maskedSource, cleanSource, i, 'setter');
             if (closeG > i) {
+                lastClosedGenericEnd = closeG;
+                lastNonWsIdx = closeG;
                 i = closeG + 1;
                 continue;
             }
@@ -965,7 +1047,11 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                 return Math.max(startIdx, i - 1);
             }
             if (ch === '?') {
-                if (maskedSource[i + 1] === '?' || maskedSource[i + 1] === '.') {
+                if (
+                    maskedSource[i + 1] === '?' ||
+                    (maskedSource[i + 1] === '.' && !/[0-9]/.test(maskedSource[i + 2] || ''))
+                ) {
+                    lastNonWsIdx = i + 1;
                     i += 2;
                     continue;
                 }
@@ -976,26 +1062,69 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                 }
                 topQuestionDepth -= 1;
             } else if (ch === '\n') {
-                if (isPython || continuationChecks >= MAX_ASSIGNMENT_CONTINUATION_LINES) {
+                if (isPython) {
                     return Math.max(startIdx, i - 1);
                 }
-                continuationChecks += 1;
                 let peek = i + 1;
                 while (peek < len && /[ \t\r\n]/.test(maskedSource[peek])) peek += 1;
                 if (peek >= len) return Math.max(startIdx, i - 1);
+                const beforeTrim = maskedSource.slice(startIdx, i).trimEnd();
                 const afterSlice = maskedSource.slice(peek);
-                const beforeClean = cleanSource.slice(startIdx, i).trim();
-                const nextStartsStmt = JS_STMT_START_KW_RE.test(afterSlice);
-                const prevIncomplete = !beforeClean || (!nextStartsStmt && !isCompleteJsOrTsExpr(beforeClean));
+                let prevContinues = false;
+                if (!beforeTrim) {
+                    prevContinues = true;
+                } else if (/(?:\?\?|\|\||&&|\?\.|[?:*%<=~^|&]|(?<!\+)\+|(?<!-)-)$/.test(beforeTrim)) {
+                    prevContinues = true;
+                } else if (
+                    beforeTrim.endsWith('.') &&
+                    !beforeTrim.endsWith('...') &&
+                    !/(?:^|[^\w$.])\d[\d_]*\.$/.test(beforeTrim)
+                ) {
+                    prevContinues = true;
+                } else if (beforeTrim.endsWith('/') && isTrailingDivisionSlash(maskedSource, startIdx, lastNonWsIdx)) {
+                    prevContinues = true;
+                } else if (beforeTrim.endsWith('!') && !endsWithValueExpr(beforeTrim.slice(0, -1).trimEnd())) {
+                    prevContinues = true;
+                } else if (
+                    beforeTrim.endsWith('=>') ||
+                    (
+                        beforeTrim.endsWith('>') &&
+                        lastNonWsIdx !== lastClosedGenericEnd &&
+                        !beforeTrim.endsWith('/>') &&
+                        !/<\/[\w$.-]*>$/.test(beforeTrim)
+                    )
+                ) {
+                    prevContinues = true;
+                } else {
+                    const kwMatch = beforeTrim.match(/(?:^|[^\w$])(as|satisfies|await|typeof|new|void|delete|in|instanceof)$/);
+                    if (kwMatch) {
+                        const kw = kwMatch[1];
+                        const preKw = beforeTrim.slice(0, beforeTrim.length - kw.length).trimEnd();
+                        if (!preKw.endsWith('.')) {
+                            if (kw === 'as' || kw === 'satisfies') {
+                                prevContinues = allowTsGenerics && endsWithValueExpr(preKw);
+                            } else if (kw === 'in' || kw === 'instanceof') {
+                                prevContinues = endsWithValueExpr(preKw);
+                            } else if (kw === 'await') {
+                                prevContinues = !/^(?:const|var|if|for|while|do|switch|try|return|throw|break|continue|export|import)\b/.test(afterSlice);
+                            } else {
+                                prevContinues = true;
+                            }
+                        }
+                    }
+                }
                 const nextContinues =
-                    /^(?:\?\?|\?\.|\?|&&|\|\||\.(?!\.\.)|\+(?!\+)|-(?!-)|\*|%|===|!==|==|!=|<=|>=|<|>)/.test(afterSlice) ||
+                    /^(?:\?\?|\?\.|\?|&&|\|\||\|(?!=)|&(?!=)|\^|\.(?!\.\.)|\+(?!\+)|-(?!-)|\*|%|===|!==|==|!=|<=|>=|<(?!\/|>|[A-Za-z_$][\w$.-]*(?:\s+(?:[A-Za-z_$]|\/>)|\/?>))|>|(?:in|instanceof)\b)/.test(afterSlice) ||
                     (topQuestionDepth > 0 && /^:(?!:)/.test(afterSlice));
-                if (prevIncomplete || nextContinues) {
+                if (prevContinues || nextContinues) {
                     i += 1;
                     continue;
                 }
                 return Math.max(startIdx, i - 1);
             }
+        }
+        if (!/\s/.test(ch)) {
+            lastNonWsIdx = i;
         }
         i += 1;
     }
@@ -1182,7 +1311,7 @@ function isDefinitelyTsTypeArg(arg) {
         if (!isValidTsTypeSyntax(c)) return false;
         if (!isPureJsExpressionSyntax(c)) return true;
     }
-    if (m.includes('?.') || m.includes('~') || m.includes('^')) return false;
+    if (/\?\.(?![0-9])/.test(m) || m.includes('~') || m.includes('^')) return false;
     if (m.startsWith('{') || m.startsWith('[')) return false;
     return (
         TS_PRIMITIVE_TYPE_RE.test(c) ||
@@ -1294,7 +1423,7 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
                     const elemMaskedTail = masked.slice(p, elemEnd);
                     elemCleanTail = clean.slice(p, elemEnd);
                     const startsWithTsAssert = /^(?:as|satisfies)\b/.test(elemMaskedTail);
-                    if (elemMaskedTail.startsWith('?') && !elemMaskedTail.startsWith('??') && !elemMaskedTail.startsWith('?.')) {
+                    if (elemMaskedTail.startsWith('?') && !elemMaskedTail.startsWith('??') && !/^\?\.(?![0-9])/.test(elemMaskedTail)) {
                         postParenKind = 'ternary';
                     } else if (
                         !elemMaskedTail.startsWith('??') &&
@@ -1318,7 +1447,7 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
                             else if (c === '{') tc += 1;
                             else if (c === '}' && tc > 0) tc -= 1;
                             else if (tp === 0 && tb === 0 && tc === 0) {
-                                if (c === '?' && (elemMaskedTail[j + 1] === '?' || elemMaskedTail[j + 1] === '.')) {
+                                if (c === '?' && (elemMaskedTail[j + 1] === '?' || (elemMaskedTail[j + 1] === '.' && !/[0-9]/.test(elemMaskedTail[j + 2] || '')))) {
                                     j += 1;
                                     continue;
                                 }
@@ -1361,6 +1490,8 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
     return false;
 }
 
+const TS_TYPE_CONTEXT_RE = /(?:^|[^\w$.])(?:as|satisfies)\s+(?:[^;={}?,]+?(?<![|&])[|&](?![|&])\s*)?(?:(?:readonly|keyof|typeof|infer|unique|new|abstract)\s+)*[A-Za-z_$][\w$.]*$/;
+
 function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call') {
     if (openIdx <= 0) return -1;
     const isAdjacentIdent = /[\w$]/.test(masked[openIdx - 1]);
@@ -1368,11 +1499,14 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
     const preSlice = masked.slice(Math.max(0, openIdx - 96), openIdx);
     const preTrimmed = preSlice.trimEnd();
     const isOptionalGenericCall = !isAdjacentIdent && !isIndexedGenericCallee && preTrimmed.endsWith('?.');
-    const isSpacedTsTypeAssert = !isAdjacentIdent && !isIndexedGenericCallee && !isOptionalGenericCall && /\s/.test(masked[openIdx - 1]) &&
-        /\b(?:as|satisfies)\s+(?:(?:readonly|keyof|typeof|infer|unique|new|abstract)\s+)*[A-Za-z_$][\w$.]*\s+$/.test(preSlice);
-    if (!isAdjacentIdent && !isIndexedGenericCallee && !isOptionalGenericCall && !isSpacedTsTypeAssert) return -1;
-    const isInTsTypeContext = isSpacedTsTypeAssert ||
-        /\b(?:as|satisfies)\s+(?:(?:readonly|keyof|typeof|infer|unique|new|abstract)\s+)*[A-Za-z_$][\w$.]*$/.test(preTrimmed);
+    const isNonNullGenericCallee = !isAdjacentIdent && !isIndexedGenericCallee && !isOptionalGenericCall &&
+        preTrimmed.endsWith('!') && endsWithCalleeExpr(preTrimmed.slice(0, -1).trimEnd());
+    const isInTsTypeContext = TS_TYPE_CONTEXT_RE.test(preTrimmed);
+    const isSpacedTsTypeAssert = !isAdjacentIdent && !isIndexedGenericCallee && !isOptionalGenericCall && !isNonNullGenericCallee &&
+        /\s/.test(masked[openIdx - 1]) && isInTsTypeContext;
+    const isSpacedGenericCallee = !isAdjacentIdent && !isIndexedGenericCallee && !isOptionalGenericCall && !isNonNullGenericCallee && !isSpacedTsTypeAssert &&
+        /\s/.test(masked[openIdx - 1]) && endsWithCalleeExpr(preTrimmed);
+    if (!isAdjacentIdent && !isIndexedGenericCallee && !isOptionalGenericCall && !isNonNullGenericCallee && !isSpacedTsTypeAssert && !isSpacedGenericCallee) return -1;
 
     let aDepth = 1;
     let pDepth = 0;
@@ -1390,7 +1524,7 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
         if (/\s/.test(ch)) continue;
         if (!isOptionalGenericCall && cDepth === 0) {
             if (ch === '~' || ch === '^' || ch === '!') return -1;
-            if (ch === '?' && masked[i + 1] === '.') return -1;
+            if (ch === '?' && masked[i + 1] === '.' && !/[0-9]/.test(masked[i + 2] || '')) return -1;
         }
         if (!isOptionalGenericCall && pDepth === 0 && bDepth === 0 &&
             ch === '.' && masked[i + 1] === '.' && masked[i + 2] === '.') {
@@ -1519,10 +1653,10 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                         topArgs.some(isDefinitelyTsTypeArg);
                     let nextIdx = i + 1;
                     while (nextIdx < masked.length && /\s/.test(masked[nextIdx])) nextIdx += 1;
-                    if (isOptionalGenericCall) {
+                    if (isOptionalGenericCall || isNonNullGenericCallee) {
                         return (nextIdx < masked.length && masked[nextIdx] === '(') ? i : -1;
                     }
-                    if (isIndexedGenericCallee) {
+                    if (isIndexedGenericCallee || isSpacedGenericCallee) {
                         if (nextIdx >= masked.length || masked[nextIdx] !== '(') return -1;
                         const closeP = findMatchingDelim(masked, nextIdx, '(', ')');
                         const isZeroArgCall = closeP > nextIdx && masked[closeP] === ')' && !masked.slice(nextIdx + 1, closeP).trim();
@@ -1538,10 +1672,14 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                     const tail = masked.slice(nextIdx);
                     if (nextCh === '(') return i;
                     if (nextCh === '[') {
-                        return (isInTsTypeContext && masked[nextIdx + 1] === ']') ? i : -1;
+                        return isInTsTypeContext ? i : -1;
                     }
                     if (',)]}|&?:;'.includes(nextCh)) return i;
                     if (tail.startsWith('=>') || /^(?:as|satisfies)\b/.test(tail)) return i;
+                    if (isInTsTypeContext) {
+                        if (masked.slice(i + 1, nextIdx).includes('\n')) return i;
+                        if ('=!<>+-*/%^'.includes(nextCh) || /^(?:in|instanceof)\b/.test(tail)) return i;
+                    }
                     return -1;
                 }
             }
