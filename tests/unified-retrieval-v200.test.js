@@ -1802,6 +1802,22 @@ test('krusch-context-mcp v2.0.0 End-to-End Unified Retrieval Suite (Pillars 1, 2
             );
             assert.equal(evictChronRes.chronological_order.includes(102), false, 'Evicted item #102 should not remain in chronological_order');
 
+            // 4b. R07-L3 regression: primary body containing literal `> **Lineage History` without structured lineage must NOT be wiped by ceiling clamp
+            const r7Db = new DatabaseSync(r5DbPath);
+            try {
+                r7Db.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, tags, status, supersedes_id, superseded_by, created_at, updated_at) VALUES (301, 'projR7LitLin', 'decision', '> **Lineage History (2 versions)**: Step 1 [#3 SUPERSEDED]: Orion gateway used port 2024. → Step 2 [#4 ACTIVE]: Orion gateway kept port 2024.', '[]', 'ACTIVE', NULL, NULL, '2026-03-01T00:00:00Z', '2026-03-01T00:00:00Z')`).run();
+            } finally {
+                r7Db.close();
+            }
+            const litLinRes = await unifiedRetrieve({
+                query: 'Orion gateway',
+                project: 'projR7LitLin',
+                include_lineage: false,
+                limit_tokens: 80
+            });
+            assert.equal(litLinRes.epistemic_status, 'SUPPORTED', `Literal Lineage History text in primary body must survive clamp: ${litLinRes.content[0].text}`);
+            assert.ok(litLinRes.citations.length === 1 && litLinRes.citations[0].id === 301);
+
             // 5. Static unit verification of buildClippedLineagePayload, formatCluePackedEntry, and :4978 clamp options
             const srcFile = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'src', 'unified-retrieval.js'), 'utf8');
             assert.ok(

@@ -1153,6 +1153,42 @@ test('Pillar 3: Compositional Attribute-Level Epistemic Grounding Suite (evaluat
             assert.equal(conflicts.length, 0, `Calendar year in "${phrase}" must remain suppressed`);
         }
     });
+
+    await t.test('22. R07 Lens 3 regressions: temporal calendar years (as of / for) and 3-word connector walkback depth', () => {
+        // Astra #2: `as of YYYY` and `for YYYY` remain calendar qualifiers even after `of` stripping
+        for (const [a, b] of [
+            ['Orion annual budget: as of 2024, $5000.', 'Orion annual budget: as of 2025, $5000.'],
+            ['Orion annual budget: for 2024, $5000.', 'Orion annual budget: for 2025, $5000.']
+        ]) {
+            const conflicts = detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: a },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: b }
+            ], ['orion', 'budget']);
+            assert.equal(conflicts.length, 0, `Temporal calendar pair "${a}" vs "${b}" must not conflict`);
+        }
+
+        // Astra #3: 3-word connector chains resolve back to explicit metric label `port`
+        for (const [a, b] of [
+            ['Orion gateway port was equal to: 2024.', 'Orion gateway port was equal to: 2025.'],
+            ['Orion gateway port is now at: 2024.', 'Orion gateway port is now at: 2025.']
+        ]) {
+            const conflicts = detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: a },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: b }
+            ], ['orion', 'gateway', 'port']);
+            assert.equal(conflicts.length, 1, `3-word connector pair "${a}" vs "${b}" must detect value_contradiction`);
+            assert.equal(conflicts[0].conflict_type, 'value_contradiction');
+        }
+
+        // Negative controls: substantive intervening nouns (`user`, `IP`) stop the expanded walkback
+        for (const phrase of ['Orion gateway port user is now at: 5', 'Orion gateway port IP is now: 5']) {
+            const conflicts = detectActiveConflicts([
+                { type: 'memory', id: 1, status: 'ACTIVE', created_at: '2026-01-01T00:00:00Z', content: 'Orion gateway port 8080' },
+                { type: 'memory', id: 2, status: 'ACTIVE', created_at: '2026-02-01T00:00:00Z', content: phrase }
+            ], ['orion', 'gateway', 'port']);
+            assert.equal(conflicts.length, 0, `Substantive intervening noun in "${phrase}" must stop label walkback`);
+        }
+    });
 });
 
 
