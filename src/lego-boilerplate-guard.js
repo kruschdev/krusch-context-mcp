@@ -955,27 +955,12 @@ const TS_PRIMITIVE_TYPE_RE = /^(?:string|number|boolean|unknown|any|never|void|n
 const TS_DEFINITE_TYPE_PREFIX_RE = /^(?:keyof|readonly|infer|unique|abstract|import)\b/;
 const TS_UTILITY_GENERIC_RE = /^(?:Record|Partial|Required|Readonly|Pick|Omit|Exclude|Extract|ReturnType|Parameters|Awaited|NonNullable|Promise|Array|Map|Set)\s*</;
 const TS_INDEXED_TYPE_RE = /^[A-Z][\w$]*\s*\[\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[A-Z](?:[0-9]+|[a-z][\w$]*)?|number|string|symbol|keyof\s+[A-Za-z_$][\w$.]*)\s*\]$/;
+const TS_ARRAY_TYPE_RE = /^(?:[A-Za-z_$][\w$.]*(?:<[^<>]*>)?|\([^()]+\))(?:\s*\[\s*\])+$/;
+const JS_CLASS_EXPR_RE = /(?<![.$\w])class(?![\w$])(?!\s*\??\s*:)/;
+const TS_EXTENDS_CLAUSE_RE = /(?<![.$\w])extends(?![\w$])(?!\s*\??\s*:)/;
 const TS_UNION_INTERSECT_TYPE_RE = /(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])\s*[|&](?![|&])|(?<![|&])[|&]\s*(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])|(?<![.$\w])[A-Z](?:[0-9]+|[a-z][\w$]*)?\s*[|&](?![|&])\s*[A-Z](?:[0-9]+|[a-z][\w$]*)?(?![\w$.])/;
 const QUOTED_LITERAL_RE = /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/;
 const PAREN_QUOTED_LITERAL_RE = /^\(\s*(?:"[^"]*"|'[^']*'|`[^`]*`)\s*\)$/;
-
-function stripBraceBodies(maskedStr) {
-    let out = '';
-    let depth = 0;
-    for (let i = 0; i < maskedStr.length; i++) {
-        const ch = maskedStr[i];
-        if (ch === '{') {
-            if (depth === 0) out += '{';
-            depth += 1;
-        } else if (ch === '}') {
-            if (depth > 0) depth -= 1;
-            if (depth === 0) out += '}';
-        } else if (depth === 0) {
-            out += ch;
-        }
-    }
-    return out;
-}
 
 function isDefinitelyTsTypeArg(arg) {
     let m = arg.masked.trim();
@@ -986,14 +971,17 @@ function isDefinitelyTsTypeArg(arg) {
             c = c.slice(1, -1).trim();
         }
     }
-    if (m.startsWith('{') || m.startsWith('[') || m.includes('?.') || m.includes('~') || m.includes('^')) return false;
-    const mTop = stripBraceBodies(m);
+    if (m.includes('?.') || m.includes('~') || m.includes('^')) return false;
+    const hasTsConditional = !JS_CLASS_EXPR_RE.test(m) && TS_EXTENDS_CLAUSE_RE.test(m) && m.includes('?');
+    if (m.startsWith('{')) return hasTsConditional;
+    if (m.startsWith('[')) return false;
     return (
         TS_PRIMITIVE_TYPE_RE.test(c) ||
         TS_DEFINITE_TYPE_PREFIX_RE.test(m) ||
         TS_UTILITY_GENERIC_RE.test(m) ||
         TS_INDEXED_TYPE_RE.test(m) ||
-        (!/(?<![.$\w])class(?![\w$])/.test(mTop) && /(?<![.$\w])extends(?![\w$])/.test(m) && m.includes('?')) ||
+        TS_ARRAY_TYPE_RE.test(m) ||
+        hasTsConditional ||
         m.includes('=>') ||
         TS_UNION_INTERSECT_TYPE_RE.test(m)
     );
@@ -1223,7 +1211,7 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                 return -1;
             }
         }
-        if (!isOptionalGenericCall && cDepth > 0 && pDepth === 0 && bDepth === 0 &&
+        if (!isOptionalGenericCall && pDepth === 0 && bDepth === 0 &&
             ch === '.' && masked[i + 1] === '.' && masked[i + 2] === '.') {
             return -1;
         }

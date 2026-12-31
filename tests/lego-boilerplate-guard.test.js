@@ -1520,6 +1520,51 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R15 FP failed: ${snippet}`);
         }
     });
+
+    await t.test('23. R16-L1 regressions: braced JS class rejection, generic-arg spread rejection, indexed generic array types, and direct object conditional types', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        const mustFlag = [
+            // Carbon P1-1: JS class expression inside braces must not suppress INV-LEGO-SSE
+            'res.writeHead(200, ["X", a<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "Z", c<{ mode: class A extends B { x = cond ? 1 : 2 } }>0, "Y", d>(0)]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", "text/event-stream", "Z", c<{ mode: class A extends B { x = cond ? 1 : 2 } }>0, "Y", d>(0) ? "yes" : "no", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "Z", c<{ mode: class A extends B {}, opt?: 1 }>0, "Y", d>(0)]);',
+            // JS object literal with property named `extends`
+            'res.writeHead(200, ["X", a<b, "Cache-Control", { extends: cond ? 1 : 2 }>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Astra P1-1: runtime spread at top level of generic arg list
+            'res.writeHead(200, ["X-Low", arr[0]<min, ...extra, "Cache-Control", Limits["ttl"]>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X-Low", a<b, ...extra, "Cache-Control", Config["ttl"]>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Astra P1-2: indexed generic callee with array type arg
+            'res.writeHead(200, ["X", readers["policy"]<Config, Rule[]>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", readers["policy"]<Config, ns.Rule[][]>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            // Astra P1-3: direct object conditional type preserves header alignment
+            'res.writeHead(200, ["X", read<Config, T, "Cache-Control", { mode: T extends string ? A : B }>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            // Valid rest-param & variadic-tuple controls
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<(...args: string[]) => void, [...T, string]>(cfg)]]);'
+        ];
+        for (const snippet of mustFlag) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R16 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R16 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R16 FN failed: ${snippet}`);
+        }
+
+        const mustPass = [
+            // Astra P1-3 inverse controls & property named `class`
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", { mode: T extends string ? A : B }>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", { class: T extends string ? A : B }>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of mustPass) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R16 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R16 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R16 FP failed: ${snippet}`);
+        }
+    });
 });
 
 
