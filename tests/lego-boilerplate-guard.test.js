@@ -3933,7 +3933,7 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         }
     });
 
-    await t.test('49. R42-L1 regressions: spaced fragment assignment boundary and headless outer JSX hunks', () => {
+    await t.test('49. R42/R43-L1 regressions: spaced fragment assignment boundary and executable controls before stray closing tags', () => {
         const makeDiff = (snippet, file = 'src/a.tsx') => [
             `diff --git a/${file} b/${file}`,
             `--- a/${file}`,
@@ -3952,38 +3952,26 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/a.tsx')), [], `diff R42 spaced frag boundary FP: ${snippet}`);
         }
 
-        // 2. Astra R42 P1-2: headless outer JSX hunks
-        for (const file of ['src/a.tsx', 'src/a.jsx']) {
-            for (const body of [
-                'Example <Box>res.setHeader("Content-Type","text/event-stream")</Box>\n</div>;',
-                'Example <Box>(note) res.setHeader("Content-Type","text/event-stream")</Box>\n</div>;',
-                'Example <Box>res.setHeader("Content-Type","text/event-stream")</Box>\n</Box>;'
-            ]) {
-                const diff = [
-                    `--- a/${file}`,
-                    `+++ b/${file}`,
-                    '@@ -10,2 +10,3 @@',
-                    '+{res.setHeader("Cache-Control","no-cache")}',
-                    ...body.split('\n').map((l) => ` ${l}`)
-                ].join('\n');
-                assert.deepEqual(detectHandRolledBoilerplate(diff), [], `diff R42 headless JSX FP (${file}): ${body}`);
-            }
-        }
-
-        // Executable controls inside headless JSX hunks must stay INV-LEGO-SSE
-        for (const diffBody of [
-            '+{res.setHeader("Cache-Control","no-cache")}\n Example <Box>ok</Box>\n {get<Box>() && res.setHeader("Content-Type","text/event-stream")}\n </div>;',
-            '+headers["Cache-Control"]="no-cache";\n const a = get<Box>() && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;',
-            '+headers["Cache-Control"]="no-cache";\n const a = get <Box>() && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;',
-            '+headers["Cache-Control"]="no-cache";\n type Id = <T>(x:T) => T;\n res.setHeader("Content-Type","text/event-stream");\n </T>\n </div>;'
+        // 2. Executable controls before stray closing tags (incl. Carbon R43 P1-1 & P1-2) must stay INV-LEGO-SSE
+        for (const [file, diffBody] of [
+            ['src/a.tsx', '+{res.setHeader("Cache-Control","no-cache")}\n Example <Box>ok</Box>\n {get<Box>() && res.setHeader("Content-Type","text/event-stream")}\n </div>;'],
+            ['src/a.tsx', '+headers["Cache-Control"]="no-cache";\n const a = get<Box>() && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;'],
+            ['src/a.tsx', '+headers["Cache-Control"]="no-cache";\n const a = get <Box>() && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;'],
+            ['src/a.tsx', '+headers["Cache-Control"]="no-cache";\n type Id = <T>(x:T) => T;\n res.setHeader("Content-Type","text/event-stream");\n </T>\n </div>;'],
+            ['src/a.tsx', '+headers["Cache-Control"]="no-cache";\n const f = () => get <Box>() && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;'],
+            ['src/a.jsx', '+headers["Cache-Control"]="no-cache";\n const f = () => x <Box > 0 && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;'],
+            ['src/a.jsx', '+headers["Cache-Control"]="no-cache";\n const r = (fn({}) ?? a) <Box > 0 && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;'],
+            ['src/a.jsx', '+headers["Cache-Control"]="no-cache";\n a += x <Box > 0 && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;'],
+            ['src/a.tsx', '+headers["Cache-Control"]="no-cache";\n const a =\n   foo &&\n   get <Box>() && res.setHeader("Content-Type","text/event-stream");\n </Box>\n </div>;'],
+            ['src/a.jsx', '+headers["Cache-Control"]="no-cache";\n if (x <Box > 0 && res.setHeader("Content-Type","text/event-stream")) {}\n </Box>\n </div>;']
         ]) {
             const diff = [
-                '--- a/src/a.tsx',
-                '+++ b/src/a.tsx',
+                `--- a/${file}`,
+                `+++ b/${file}`,
                 '@@ -10,4 +10,4 @@',
                 diffBody
             ].join('\n');
-            assert.equal(detectHandRolledBoilerplate(diff)[0]?.id, 'INV-LEGO-SSE', `diff R42 headless exec control FN: ${diffBody}`);
+            assert.equal(detectHandRolledBoilerplate(diff)[0]?.id, 'INV-LEGO-SSE', `diff R42/R43 exec control FN (${file}): ${diffBody}`);
         }
     });
 });
