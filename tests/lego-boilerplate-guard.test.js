@@ -1812,6 +1812,66 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R20 runtime MIME FN failed: ${snippet}`);
         }
     });
+
+    await t.test('28. R21-L1 regressions: multiline indexed assignment continuations, spread value erasure, and call-result generic callees', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        const mustFlag = [
+            // Astra P1-1: multiline indexed assignments with continuation operators
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = read<"text/event-stream">()\n  ?? "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = read<"text/event-stream">() ??\n  "text/event-stream";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] =\n  read<"text/event-stream">() ? "text/event-stream" : "text/plain";',
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = read<"text/event-stream">()\n  ? "text/event-stream"\n  : "text/plain";',
+            // Astra P1-2 Case A: spread arg with genuine runtime SSE MIME
+            'res.setHeader("Cache-Control", "no-cache");\nres.setHeader("Content-Type", ...[read<"text/event-stream">() ? "text/event-stream" : "text/plain"] as const);',
+            // Astra P1-2 Case B: call-result generic callee with genuine runtime SSE MIME & flat array alignment
+            'res.setHeader("Cache-Control", "no-cache");\nres.setHeader("Content-Type", getReader()<"text/event-stream", string>() ? "text/event-stream" : "text/plain");',
+            'res.writeHead(200, ["X", getReader()<Config, Rule[]>(cfg), "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);',
+            // Runtime JS comparisons after `)` must STILL flag
+            'res.writeHead(200, ["X", (a)<b, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "Y", c>(0)]);',
+            'res.writeHead(200, ["X", getCount()<min, "Content-Type", "text/event-stream", "Cache-Control", "no-cache", "Y", c>(0)]);'
+        ];
+        for (const snippet of mustFlag) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R21 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R21 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R21 FN failed: ${snippet}`);
+        }
+
+        // Unified diff where Cache-Control is context line and multiline Content-Type is added
+        const ctxDiff = [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,2 +1,3 @@',
+            ' headers["Cache-Control"] = "no-cache";',
+            '+headers["Content-Type"] = read<"text/event-stream">()',
+            '+  ?? "text/event-stream";'
+        ].join('\n');
+        assert.equal(detectHandRolledBoilerplate(ctxDiff)[0]?.id, 'INV-LEGO-SSE', 'context-diff R21 FN failed');
+
+        const mustPass = [
+            // Astra P1-1 inverse controls
+            'headers["Cache-Control"] = "no-cache";\nheaders["Content-Type"] = read<"text/event-stream">()\n  ?? "text/plain";',
+            'if (ok) { headers["Cache-Control"] = "no-cache"; headers["Content-Type"] = read<"text/event-stream">() ? "application/json" : "text/plain" }',
+            'headers["Content-Type"] = "application/json"\nheaders["Cache-Control"] = "no-cache"',
+            // Astra P1-2 Case A inverse controls (spread args with non-SSE runtime values)
+            'res.setHeader("Cache-Control", "no-cache");\nres.setHeader("Content-Type",\n  ...[read<"text/event-stream">()\n    ? "application/json" : "text/plain"] as const);',
+            'res.setHeader("Cache-Control", "no-cache");\nres.setHeader("Content-Type", ...[await read<"text/event-stream">() ? "application/json" : "text/plain"] as const);',
+            // Astra P1-2 Case B inverse control (call-result generic callee with non-SSE runtime value)
+            'res.setHeader("Cache-Control", "no-cache");\nres.setHeader("Content-Type",\n  getReader()<"text/event-stream", string>()\n    ? "application/json" : "text/plain");'
+        ];
+        for (const snippet of mustPass) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R21 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R21 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R21 FP failed: ${snippet}`);
+        }
+    });
 });
 
 

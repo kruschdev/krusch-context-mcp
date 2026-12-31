@@ -910,12 +910,33 @@ function findAssignmentEnd(maskedSource, startIdx) {
             continue;
         }
         if (ch === '(') pDepth += 1;
-        else if (ch === ')' && pDepth > 0) pDepth -= 1;
-        else if (ch === '[') bDepth += 1;
-        else if (ch === ']' && bDepth > 0) bDepth -= 1;
-        else if (ch === '{') cDepth += 1;
-        else if (ch === '}' && cDepth > 0) cDepth -= 1;
-        else if ((ch === '\n' || ch === ';') && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+        else if (ch === ')') {
+            if (pDepth === 0) return Math.max(startIdx, i - 1);
+            pDepth -= 1;
+        } else if (ch === '[') bDepth += 1;
+        else if (ch === ']') {
+            if (bDepth === 0) return Math.max(startIdx, i - 1);
+            bDepth -= 1;
+        } else if (ch === '{') cDepth += 1;
+        else if (ch === '}') {
+            if (cDepth === 0) return Math.max(startIdx, i - 1);
+            cDepth -= 1;
+        } else if (ch === ';' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            return Math.max(startIdx, i - 1);
+        } else if (ch === '\n' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            const beforeTrim = maskedSource.slice(startIdx, i).trimEnd();
+            const prevContinues =
+                !beforeTrim ||
+                /(?:\?\?|\|\||&&|\?\.|[?:.,<]|(?<!\+)\+|\b(?:as|satisfies|await|yield|typeof|new))$/.test(beforeTrim);
+            let peek = i + 1;
+            while (peek < len && /[ \t\r\n]/.test(maskedSource[peek])) peek += 1;
+            const afterSlice = maskedSource.slice(peek);
+            const nextContinues =
+                /^(?:\?\?|\?\.|\?|:(?!:)|&&|\|\||\.(?!\.\.)|\+(?!\+)|>|(?:as|satisfies)\s+(?!=))/.test(afterSlice);
+            if (prevContinues || nextContinues) {
+                i += 1;
+                continue;
+            }
             return Math.max(startIdx, i - 1);
         }
         i += 1;
@@ -966,7 +987,7 @@ const TS_DEFINITE_TYPE_PREFIX_RE = /^(?:keyof|readonly|infer|unique|abstract|imp
 const TS_UTILITY_GENERIC_RE = /^(?:Record|Partial|Required|Readonly|Pick|Omit|Exclude|Extract|ReturnType|Parameters|Awaited|NonNullable|Promise|Array|Map|Set)\s*</;
 const TS_INDEXED_TYPE_RE = /^[A-Z][\w$]*\s*\[\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[A-Z](?:[0-9]+|[a-z][\w$]*)?|number|string|symbol|keyof\s+[A-Za-z_$][\w$.]*)\s*\]$/;
 const TS_PRIMITIVE_ARROW_RE = /^\(\s*\)\s*=>\s*(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)$/;
-const TS_ARRAY_TYPE_RE = /^(?:[A-Za-z_$][\w$.]*(?:<[A-Za-z0-9_$,\s.|&[\]]+>)?|\([^()]+\))(?:\s*\[\s*\])+$/;
+const TS_ARRAY_TYPE_RE = /^(?:[A-Za-z_$][\w$.]*(?:<[A-Za-z0-9_$,\s.|&[\]"'`]+>)?|\([^()]+\))(?:\s*\[\s*\])+$/;
 const TS_UNION_INTERSECT_TYPE_RE = /(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])\s*[|&](?![|&])|(?<![|&])[|&]\s*(?:(?<![.$\w])(?:string|number|boolean|unknown|any|never|void|null|undefined|object|symbol|bigint)(?![\w$])|["'`])|(?<![.$\w])[A-Z](?:[0-9]+|[a-z][\w$]*)?\s*[|&](?![|&])\s*[A-Z](?:[0-9]+|[a-z][\w$]*)?(?![\w$.])/;
 const QUOTED_LITERAL_RE = /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/;
 const PAREN_QUOTED_LITERAL_RE = /^\(\s*(?:"[^"]*"|'[^']*'|`[^`]*`)\s*\)$/;
@@ -1068,6 +1089,14 @@ function stripTsTypesFromValueExpr(valClean) {
         ['({ __m() { return (\n', '\n); } });'],
         ['({ async *__m() { return (\n', '\n); } });']
     ];
+    if (s.startsWith('...')) {
+        wrappers.push(
+            ['__f(\n', '\n);'],
+            ['async function* __f() { __g(\n', '\n); }'],
+            ['({ __m() { __g(\n', '\n); } });'],
+            ['({ async *__m() { __g(\n', '\n); } });']
+        );
+    }
     for (const [pre, suf] of wrappers) {
         try {
             const out = stripTypeScriptTypesFn(`${pre}${s}${suf}`);
@@ -1277,7 +1306,7 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
 function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call') {
     if (openIdx <= 0) return -1;
     const isAdjacentIdent = /[\w$]/.test(masked[openIdx - 1]);
-    const isIndexedGenericCallee = !isAdjacentIdent && masked[openIdx - 1] === ']';
+    const isIndexedGenericCallee = !isAdjacentIdent && (masked[openIdx - 1] === ']' || masked[openIdx - 1] === ')');
     const preSlice = masked.slice(Math.max(0, openIdx - 96), openIdx);
     const preTrimmed = preSlice.trimEnd();
     const isOptionalGenericCall = !isAdjacentIdent && !isIndexedGenericCallee && preTrimmed.endsWith('?.');
