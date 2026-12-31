@@ -17,10 +17,10 @@ import crypto from 'node:crypto';
 import { pool } from '../db/pool.js';
 import { getEmbedding, calibrateQuerySimilarity } from './embedding-helper.js';
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { getProjectDb, cosineSimilarity, getParsedEmbedding, encodeEmbeddingBlob, pushProjectMemory, resolveProjectPath, withTransaction } from './sqlite-engine.js';
+import { getProjectDb, cosineSimilarity, getParsedEmbedding, encodeEmbeddingBlob, pushProjectMemory, resolveProjectPath, withTransaction, selectScopedNuggets } from './sqlite-engine.js';
 import { checkNearDuplicateMemory, getStorageMode } from './storage-adapter.js';
 import { generateTagsFromLLM, extractHeuristicTags } from './llm-tags.js';
-import { detectCurrentProject, getWorktreeStatus } from './project-helper.js';
+import { detectCurrentProject, getWorktreeStatus, isValidExplicitProjectName, assertValidExplicitProject } from './project-helper.js';
 import { ensureEpisodeRollups } from './episode-rollup.js';
 import { scanSupersededStaleCode } from './git-alignment-guard.js';
 import { sliceUtf16Safe } from './text-utils.js';
@@ -56,25 +56,13 @@ export const CLOSED_CATEGORIES = createReadOnlySet(['decision', 'bug', 'invarian
 const DECAY_RATE = 0.01;
 const AUTO_TAG = true;
 
-function isValidExplicitProjectName(project) {
-    if (project === undefined || project === null || project === '') return true;
-    if (typeof project !== 'string') return false;
-    const trimmed = project.trim();
-    if (!trimmed) return false;
-    if (trimmed.includes('\0') || trimmed.includes('/') || trimmed.includes('\\')) return false;
-    if (trimmed === '.' || trimmed === '..') return false;
-    const sanitized = trimmed.replace(/[^a-zA-Z0-9_\-\.]/g, '');
-    if (!sanitized || sanitized === '.' || sanitized === '..') return false;
-    return true;
-}
+export { assertValidExplicitProject };
 
-function assertValidExplicitProject(project) {
-    if (project !== undefined && project !== null && !isValidExplicitProjectName(project)) {
-        throw new McpError(
-            ErrorCode.InvalidParams,
-            `Invalid project identifier '${String(project)}'. Project names must not be '.', '..', empty whitespace, or contain path separators.`
-        );
+function projectScopeClause(targetProject, col = 'project') {
+    if (targetProject) {
+        return { sql: `(${col} = ? OR ${col} IS NULL)`, params: [targetProject] };
     }
+    return { sql: `${col} IS NULL`, params: [] };
 }
 
 function clampLimit(limit, defaultVal, min = 1, max = 500) {
@@ -154,6 +142,16 @@ const MAX_RELOC_WALKS_PER_CALL = 8;
 export function triggerBackgroundMemoryPush(targetProject, db, pushFn = pushProjectMemory) {
     Promise.resolve()
         .then(() => pushFn(targetProject, db))
+        .then((res) => {
+            if (res && res.ok === false) {
+                console.error(JSON.stringify({
+                    module: 'memory-engine',
+                    operation: 'pushProjectMemory',
+                    project: targetProject,
+                    error: res.error || 'push returned ok:false'
+                }));
+            }
+        })
         .catch((err) => {
             console.error(JSON.stringify({
                 module: 'memory-engine',
@@ -492,7 +490,14 @@ export function anchorProvenanceToFile(provenance, targetProject) {
         return base;
     }
 
-    const cachedFile = readAnchoredFileCached(absPath);
+    let cachedFile = null;
+    try {
+        cachedFile = readAnchoredFileCached(absPath);
+    } catch {
+        base.is_drifted = true;
+        base.drift_reason = 'file_unreadable';
+        return base;
+    }
     if (!cachedFile) {
         base.is_drifted = true;
         base.drift_reason = 'file_missing';
@@ -859,8 +864,43 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null, options =
         return findRelocatedSpanCandidate(prov.quoted_sentence, prov.file, targetProject);
     };
 
+    const scope = projectScopeClause(targetProject);
     const absPath = resolveAnchoredFilePath(prov.file, targetProject);
-    if (!absPath || !fs.existsSync(absPath)) {
+    let absExists = false;
+    let absUnreadable = false;
+    if (absPath) {
+        try {
+            fs.statSync(absPath);
+            absExists = true;
+        } catch (err) {
+            if (err && err.code && err.code !== 'ENOENT') {
+                absUnreadable = true;
+            }
+        }
+    }
+    if (absUnreadable) {
+        const driftedProv = {
+            ...prov,
+            is_drifted: true,
+            drift_reason: 'file_unreadable'
+        };
+        if (db && row.id && (!prov.is_drifted || prov.drift_reason !== 'file_unreadable')) {
+            try {
+                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ? AND ${scope.sql}`)
+                    .run(JSON.stringify(driftedProv), row.id, ...scope.params);
+            } catch (err) {
+                console.error('[memory-engine] Failed to update provenance:', err);
+                throw err;
+            }
+        }
+        return {
+            anchored: true,
+            is_drifted: true,
+            drift_reason: 'file_unreadable',
+            provenance: driftedProv
+        };
+    }
+    if (!absPath || !absExists) {
         const movedCandidate = resolveMovedCandidate();
         const driftedProv = {
             ...prov,
@@ -872,7 +912,8 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null, options =
         const nextMovedCit = movedCandidate?.citation || null;
         if (db && row.id && (!prov.is_drifted || prevMovedCit !== nextMovedCit || prov.drift_reason !== 'file_missing')) {
             try {
-                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ?`).run(JSON.stringify(driftedProv), row.id);
+                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ? AND ${scope.sql}`)
+                    .run(JSON.stringify(driftedProv), row.id, ...scope.params);
             } catch (err) {
                 console.error('[memory-engine] Failed to update provenance:', err);
                 throw err;
@@ -887,7 +928,31 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null, options =
         };
     }
 
-    const cachedFile = readAnchoredFileCached(absPath);
+    let cachedFile = null;
+    try {
+        cachedFile = readAnchoredFileCached(absPath);
+    } catch {
+        const driftedProv = {
+            ...prov,
+            is_drifted: true,
+            drift_reason: 'file_unreadable'
+        };
+        if (db && row.id && (!prov.is_drifted || prov.drift_reason !== 'file_unreadable')) {
+            try {
+                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ? AND ${scope.sql}`)
+                    .run(JSON.stringify(driftedProv), row.id, ...scope.params);
+            } catch (err) {
+                console.error('[memory-engine] Failed to update provenance:', err);
+                throw err;
+            }
+        }
+        return {
+            anchored: true,
+            is_drifted: true,
+            drift_reason: 'file_unreadable',
+            provenance: driftedProv
+        };
+    }
     if (!cachedFile) {
         return { anchored: true, is_drifted: Boolean(prov.is_drifted), provenance: prov };
     }
@@ -939,7 +1004,8 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null, options =
             };
             if (db && row.id) {
                 try {
-                    db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ?`).run(JSON.stringify(healedProv), row.id);
+                    db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ? AND ${scope.sql}`)
+                        .run(JSON.stringify(healedProv), row.id, ...scope.params);
                 } catch (err) {
                     console.error('[memory-engine] Failed to update provenance:', err);
                     throw err;
@@ -967,7 +1033,8 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null, options =
                     prov.current_hash !== currentHash)
             ) {
                 try {
-                    db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ?`).run(JSON.stringify(driftedProv), row.id);
+                    db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ? AND ${scope.sql}`)
+                        .run(JSON.stringify(driftedProv), row.id, ...scope.params);
                 } catch (err) {
                     console.error('[memory-engine] Failed to update provenance:', err);
                     throw err;
@@ -1000,7 +1067,8 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null, options =
                 prov.current_hash !== currentHash)
         ) {
             try {
-                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ?`).run(JSON.stringify(driftedProv), row.id);
+                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ? AND ${scope.sql}`)
+                    .run(JSON.stringify(driftedProv), row.id, ...scope.params);
             } catch (err) {
                 console.error('Failed to update memory provenance:', err);
                 throw err;
@@ -1020,7 +1088,8 @@ export function evaluateMemorySpanDrift(row, targetProject, db = null, options =
         };
         if (db && row.id) {
             try {
-                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ?`).run(JSON.stringify(healedProv), row.id);
+                db.prepare(`UPDATE ide_agent_memory SET provenance = ?, pg_synced = 0, hydra_synced = 0 WHERE id = ? AND ${scope.sql}`)
+                    .run(JSON.stringify(healedProv), row.id, ...scope.params);
             } catch (err) {
                 console.error('Failed to update memory provenance:', err);
                 throw err;
@@ -1098,8 +1167,9 @@ export async function addMemory({
     const db = await getProjectDb(targetProject);
 
     let resolvedCategory = category;
+    const scope = projectScopeClause(targetProject);
     if (supersedes_id && db) {
-        const targetRow = db.prepare(`SELECT id, category, status, superseded_by FROM ide_agent_memory WHERE id = ?`).get(supersedes_id);
+        const targetRow = db.prepare(`SELECT id, category, status, superseded_by FROM ide_agent_memory WHERE id = ? AND ${scope.sql}`).get(supersedes_id, ...scope.params);
         if (!targetRow) {
             throw new McpError(
                 ErrorCode.InvalidParams,
@@ -1134,7 +1204,7 @@ export async function addMemory({
                 threshold: 0.85
             });
         } else if (db) {
-            nearDup = checkOfflineLexicalDuplicate(db, content, 0.82, normCat);
+            nearDup = checkOfflineLexicalDuplicate(db, content, 0.82, normCat, targetProject);
         }
     }
 
@@ -1169,8 +1239,8 @@ export async function addMemory({
                 const upd = db.prepare(`
                     UPDATE ide_agent_memory
                     SET status = 'SUPERSEDED', superseded_by = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP
-                    WHERE id = ? AND status = 'ACTIVE' AND superseded_by IS NULL
-                `).run(insertedId, supersedes_id);
+                    WHERE id = ? AND status = 'ACTIVE' AND superseded_by IS NULL AND ${scope.sql}
+                `).run(insertedId, supersedes_id, ...scope.params);
                 if (upd.changes === 0) {
                     throw new McpError(
                         ErrorCode.InvalidParams,
@@ -1221,17 +1291,22 @@ export async function addMemory({
 /**
  * Deterministic token-Jaccard near-duplicate detector for Zero-GPU offline writes.
  */
-function checkOfflineLexicalDuplicate(db, content, threshold = 0.82, category = null) {
+function checkOfflineLexicalDuplicate(db, content, threshold = 0.82, category = null, project = null) {
     const tokenize = (str) => new Set(
         String(str || '').toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length >= 3)
     );
     const targetTokens = tokenize(content);
     if (targetTokens.size === 0) return null;
 
-    const sql = category
-        ? `SELECT id, category, content FROM ide_agent_memory WHERE status = 'ACTIVE' AND category = ? ORDER BY id DESC LIMIT 300`
-        : `SELECT id, category, content FROM ide_agent_memory WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 300`;
-    const rows = category ? db.prepare(sql).all(category) : db.prepare(sql).all();
+    const scope = projectScopeClause(project);
+    const clauses = [`status = 'ACTIVE'`, scope.sql];
+    const params = [...scope.params];
+    if (category) {
+        clauses.push(`category = ?`);
+        params.push(category);
+    }
+    const sql = `SELECT id, category, content FROM ide_agent_memory WHERE ${clauses.join(' AND ')} ORDER BY id DESC LIMIT 300`;
+    const rows = db.prepare(sql).all(...params);
 
     let best = null;
     let maxSim = 0;
@@ -1262,21 +1337,22 @@ export async function backfillMissingEmbeddings({ project, active_project, limit
     if (!db) return { backfilledCount: 0, remainingNullCount: 0 };
 
     const safeLimit = clampLimit(limit, 25, 1, 500);
+    const scope = projectScopeClause(targetProject);
     const hasEmbBlob = hasMemoryColumn(db, 'embedding_blob');
     const nullEmbPred = hasEmbBlob ? `embedding IS NULL AND embedding_blob IS NULL` : `embedding IS NULL`;
     const nullRows = db.prepare(`
         SELECT id, content
         FROM ide_agent_memory
-        WHERE status = 'ACTIVE' AND ${nullEmbPred}
+        WHERE status = 'ACTIVE' AND ${nullEmbPred} AND ${scope.sql}
         ORDER BY id DESC
         LIMIT ?
-    `).all(safeLimit);
+    `).all(...scope.params, safeLimit);
 
     let backfilledCount = 0;
     const updStmt = db.prepare(`
         UPDATE ide_agent_memory
         SET embedding = ?, embedding_blob = ?, pg_synced = 0
-        WHERE id = ? AND status = 'ACTIVE' AND ${nullEmbPred} AND content = ?
+        WHERE id = ? AND status = 'ACTIVE' AND ${nullEmbPred} AND content = ? AND ${scope.sql}
     `);
 
     for (const row of nullRows) {
@@ -1285,7 +1361,7 @@ export async function backfillMissingEmbeddings({ project, active_project, limit
         const blob = isValidVecType && vec.length > 0 ? encodeEmbeddingBlob(vec) : null;
         if (blob) {
             const vecStr = `[${Array.from(vec).join(',')}]`;
-            const info = updStmt.run(vecStr, blob, row.id, row.content);
+            const info = updStmt.run(vecStr, blob, row.id, row.content, ...scope.params);
             if (info.changes > 0) {
                 backfilledCount++;
             }
@@ -1301,8 +1377,8 @@ export async function backfillMissingEmbeddings({ project, active_project, limit
     const remRow = db.prepare(`
         SELECT count(*) as count
         FROM ide_agent_memory
-        WHERE status = 'ACTIVE' AND ${nullEmbPred}
-    `).get();
+        WHERE status = 'ACTIVE' AND ${nullEmbPred} AND ${scope.sql}
+    `).get(...scope.params);
 
     const remCount = remRow ? remRow.count : 0;
     return {
@@ -1327,7 +1403,8 @@ export async function supersedeMemory({ id, target_id, category, content, projec
     const db = await getProjectDb(targetProject);
     if (!db) throw new McpError(ErrorCode.InternalError, "Failed to access local database");
 
-    const targetRow = db.prepare(`SELECT id, category, status, superseded_by FROM ide_agent_memory WHERE id = ?`).get(resolvedTargetId);
+    const scope = projectScopeClause(targetProject);
+    const targetRow = db.prepare(`SELECT id, category, status, superseded_by FROM ide_agent_memory WHERE id = ? AND ${scope.sql}`).get(resolvedTargetId, ...scope.params);
     if (!targetRow) {
         throw new McpError(
             ErrorCode.InvalidParams,
@@ -1379,14 +1456,15 @@ export async function invalidateMemory({ id, target_id, reason, project, active_
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (db) {
+        const scope = projectScopeClause(targetProject);
         const info = db.prepare(`
             UPDATE ide_agent_memory 
             SET status = 'INVALIDATED', invalidated_reason = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND status = 'ACTIVE' AND superseded_by IS NULL
-        `).run(reason.trim(), resolvedId);
+            WHERE id = ? AND status = 'ACTIVE' AND superseded_by IS NULL AND ${scope.sql}
+        `).run(reason.trim(), resolvedId, ...scope.params);
 
         if (info.changes === 0) {
-            const existing = db.prepare(`SELECT id, status, superseded_by, invalidated_reason FROM ide_agent_memory WHERE id = ?`).get(resolvedId);
+            const existing = db.prepare(`SELECT id, status, superseded_by, invalidated_reason FROM ide_agent_memory WHERE id = ? AND ${scope.sql}`).get(resolvedId, ...scope.params);
             if (!existing) {
                 throw new McpError(
                     ErrorCode.InvalidParams,
@@ -1444,9 +1522,10 @@ export async function searchMemory({
     const db = await getProjectDb(targetProject);
     if (!db) return { content: [{ type: "text", text: "No memories found (database unavailable)." }] };
 
+    const scope = projectScopeClause(targetProject);
     let sql = `SELECT id, category, content, tags, status, supersedes_id, superseded_by, created_at, embedding, embedding_blob FROM ide_agent_memory`;
-    const conditions = [];
-    const params = [];
+    const conditions = [scope.sql];
+    const params = [...scope.params];
 
     if (!include_superseded) {
         conditions.push(`status = 'ACTIVE'`);
@@ -1588,11 +1667,12 @@ export async function touchMemory({ id, target_id, project, active_project } = {
     const db = await getProjectDb(targetProject);
     if (!db) throw new McpError(ErrorCode.InternalError, "Database unavailable");
 
+    const scope = projectScopeClause(targetProject);
     const hasLastAcc = hasMemoryColumn(db, 'last_accessed_at');
     const sql = hasLastAcc
-        ? `UPDATE ide_agent_memory SET last_accessed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP, pg_synced = 0 WHERE id = ? AND status = 'ACTIVE'`
-        : `UPDATE ide_agent_memory SET updated_at = CURRENT_TIMESTAMP, pg_synced = 0 WHERE id = ? AND status = 'ACTIVE'`;
-    const info = db.prepare(sql).run(resolvedId);
+        ? `UPDATE ide_agent_memory SET last_accessed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP, pg_synced = 0 WHERE id = ? AND status = 'ACTIVE' AND ${scope.sql}`
+        : `UPDATE ide_agent_memory SET updated_at = CURRENT_TIMESTAMP, pg_synced = 0 WHERE id = ? AND status = 'ACTIVE' AND ${scope.sql}`;
+    const info = db.prepare(sql).run(resolvedId, ...scope.params);
     if (info.changes === 0) {
         throw new McpError(
             ErrorCode.InvalidParams,
@@ -1612,12 +1692,14 @@ export async function touchMemory({ id, target_id, project, active_project } = {
 /**
  * Returns memories unreferenced or older than 30 days for decay review, prioritizing non-invariant records.
  */
-export async function getStaleMemories({ project, days = 30, limit = 10 } = {}) {
+export async function getStaleMemories({ project, category, days = 30, limit = 10 } = {}) {
     assertValidExplicitProject(project);
     const targetProject = project || detectCurrentProject();
+    const normCat = category ? normalizeCategory(category) : null;
     const db = await getProjectDb(targetProject);
     if (!db) return [];
 
+    const scope = projectScopeClause(targetProject);
     const safeLimit = clampLimit(limit, 10, 1, 500);
     const hasLastAcc = hasMemoryColumn(db, 'last_accessed_at');
     const tsExpr = hasLastAcc
@@ -1625,15 +1707,21 @@ export async function getStaleMemories({ project, days = 30, limit = 10 } = {}) 
         : `created_at`;
     const fetchPool = Math.max(safeLimit, 30);
 
+    const catClause = normCat ? ` AND category = ?` : '';
+    const params = [...scope.params];
+    if (normCat) params.push(normCat);
+    params.push(days, fetchPool);
+
     const rows = db.prepare(`
         SELECT id, category, content, provenance, created_at, updated_at
         FROM ide_agent_memory
         WHERE status = 'ACTIVE'
+          AND ${scope.sql}${catClause}
           AND ${tsExpr} < datetime('now', '-' || ? || ' days')
         ORDER BY CASE WHEN category = 'invariant' THEN 1 ELSE 0 END ASC,
                  ${tsExpr} ASC
         LIMIT ?
-    `).all(days, fetchPool);
+    `).all(...params);
 
     if (!targetProject || targetProject === 'default' || targetProject === 'homelab' || /^(test_|smoke_)/i.test(String(targetProject))) {
         return rows.slice(0, safeLimit);
@@ -1655,9 +1743,11 @@ export async function getStaleMemories({ project, days = 30, limit = 10 } = {}) 
  * Compiles a consolidated project state briefing with KruschNexus INV-12 span drift verification
  * and bounded token-budget compaction.
  */
-export async function compileProjectState({ project, active_project, max_tokens, reserve_chars = 0 } = {}) {
+export async function compileProjectState({ project, active_project, category, max_tokens, reserve_chars = 0 } = {}) {
     assertValidExplicitProject(project ?? active_project);
     const targetProject = project || active_project || detectCurrentProject();
+    const normFilterCat = category ? normalizeCategory(category) : null;
+    const scope = projectScopeClause(targetProject);
     const db = await getProjectDb(targetProject);
     const rawMaxTokens = Number(max_tokens) || Number(process.env.KRUSCH_STATE_MAX_TOKENS) || 2400;
     const maxStateTokens = Math.max(1, Math.floor(rawMaxTokens));
@@ -1681,34 +1771,46 @@ export async function compileProjectState({ project, active_project, max_tokens,
         const catStmt = db.prepare(`
             SELECT id, category, content, status, invalidated_reason, provenance, created_at
             FROM ide_agent_memory
-            WHERE status = 'ACTIVE' AND category = ?
+            WHERE status = 'ACTIVE' AND category = ? AND ${scope.sql}
             ORDER BY created_at DESC, id DESC
             LIMIT ?
         `);
         const activeRows = [];
-        for (const cat of CLOSED_CATEGORIES) {
-            const catRows = catStmt.all(cat, perCatLimit);
+        const catsToQuery = normFilterCat ? [normFilterCat] : [...CLOSED_CATEGORIES];
+        for (const cat of catsToQuery) {
+            const catRows = catStmt.all(cat, ...scope.params, perCatLimit);
             for (const r of catRows) activeRows.push(r);
         }
-        try {
-            const otherRows = db.prepare(`
+        if (!normFilterCat) {
+            try {
+                const otherRows = db.prepare(`
+                    SELECT id, category, content, status, invalidated_reason, provenance, created_at
+                    FROM ide_agent_memory
+                    WHERE status = 'ACTIVE'
+                      AND ${scope.sql}
+                      AND category NOT IN ('decision', 'bug', 'invariant', 'lesson', 'blocker')
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 20
+                `).all(...scope.params);
+                for (const r of otherRows) activeRows.push(r);
+            } catch {}
+        }
+
+        const invRows = normFilterCat
+            ? db.prepare(`
                 SELECT id, category, content, status, invalidated_reason, provenance, created_at
                 FROM ide_agent_memory
-                WHERE status = 'ACTIVE'
-                  AND category NOT IN ('decision', 'bug', 'invariant', 'lesson', 'blocker')
-                ORDER BY created_at DESC, id DESC
-                LIMIT 20
-            `).all();
-            for (const r of otherRows) activeRows.push(r);
-        } catch {}
-
-        const invRows = db.prepare(`
-            SELECT id, category, content, status, invalidated_reason, provenance, created_at
-            FROM ide_agent_memory
-            WHERE status = 'INVALIDATED'
-            ORDER BY updated_at DESC, id DESC
-            LIMIT 5
-        `).all();
+                WHERE status = 'INVALIDATED' AND category = ? AND ${scope.sql}
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 5
+            `).all(normFilterCat, ...scope.params)
+            : db.prepare(`
+                SELECT id, category, content, status, invalidated_reason, provenance, created_at
+                FROM ide_agent_memory
+                WHERE status = 'INVALIDATED' AND ${scope.sql}
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 5
+            `).all(...scope.params);
         for (const r of invRows) invalidated.push(r);
 
         const seenContents = new Set();
@@ -1738,14 +1840,22 @@ export async function compileProjectState({ project, active_project, max_tokens,
                 if (fs.existsSync(jeanDbPath)) {
                     const jeanDb = await getProjectDb('jean-sre');
                     if (jeanDb) {
-                        const prefixPattern = `[${String(targetProject).toLowerCase()}]%`;
-                        const jeanRows = jeanDb.prepare(`
-                            SELECT id, category, content, status, provenance, created_at
-                            FROM ide_agent_memory
-                            WHERE status = 'ACTIVE' AND LOWER(content) LIKE ?
-                            ORDER BY created_at DESC, id DESC
-                            LIMIT 10
-                        `).all(prefixPattern);
+                        const prefixLiteral = `[${String(targetProject).toLowerCase()}]`;
+                        const jeanRows = normFilterCat
+                            ? jeanDb.prepare(`
+                                SELECT id, category, content, status, provenance, created_at
+                                FROM ide_agent_memory
+                                WHERE status = 'ACTIVE' AND category = ? AND substr(LOWER(content), 1, length(?)) = ?
+                                ORDER BY created_at DESC, id DESC
+                                LIMIT 10
+                            `).all(normFilterCat, prefixLiteral, prefixLiteral)
+                            : jeanDb.prepare(`
+                                SELECT id, category, content, status, provenance, created_at
+                                FROM ide_agent_memory
+                                WHERE status = 'ACTIVE' AND substr(LOWER(content), 1, length(?)) = ?
+                                ORDER BY created_at DESC, id DESC
+                                LIMIT 10
+                            `).all(prefixLiteral, prefixLiteral);
                         for (const jr of jeanRows) {
                             const normContent = String(jr.content || '').trim();
                             if (seenContents.has(normContent)) continue;
@@ -1768,33 +1878,31 @@ export async function compileProjectState({ project, active_project, max_tokens,
         bugs = sortByProjectAffinity(bugs, targetProject);
         lessons = sortByProjectAffinity(lessons, targetProject);
 
-        const nugRows = db.prepare(
-            `SELECT key, value, kind FROM ide_agent_nuggets WHERE (project = ? OR project IS NULL) ORDER BY updated_at ASC`
-        ).all(targetProject);
-        const nugMap = new Map();
-        for (const n of nugRows) nugMap.set(n.key, n);
-        for (const n of nugMap.values()) {
-            const lowerKey = String(n.key || '').toLowerCase();
-            if (lowerKey === 'handoff' || lowerKey.startsWith('handoff:')) {
-                handoffs.push(n);
-            } else {
-                nuggets.push(n);
+        if (!normFilterCat) {
+            const selectedNugs = selectScopedNuggets(db, targetProject);
+            for (const n of selectedNugs) {
+                const lowerKey = String(n.key || '').toLowerCase();
+                if (lowerKey === 'handoff' || lowerKey.startsWith('handoff:')) {
+                    handoffs.push(n);
+                } else {
+                    nuggets.push(n);
+                }
             }
-        }
-        if (targetProject && targetProject !== 'default' && targetProject !== 'homelab' && !/^(test_|smoke_)/i.test(String(targetProject))) {
-            const projLower = String(targetProject).toLowerCase();
-            nuggets = nuggets
-                .map((n, idx) => {
-                    const hay = `${n.key || ''} ${n.value || ''}`.toLowerCase();
-                    const aff = hay.includes(projLower) ? 2 : 1;
-                    return { n, idx, aff };
-                })
-                .sort((a, b) => (b.aff - a.aff) || (b.idx - a.idx))
-                .map(x => x.n);
+            if (targetProject && targetProject !== 'default' && targetProject !== 'homelab' && !/^(test_|smoke_)/i.test(String(targetProject))) {
+                const projLower = String(targetProject).toLowerCase();
+                nuggets = nuggets
+                    .map((n, idx) => {
+                        const hay = `${n.key || ''} ${n.value || ''}`.toLowerCase();
+                        const aff = hay.includes(projLower) ? 2 : 1;
+                        return { n, idx, aff };
+                    })
+                    .sort((a, b) => (b.aff - a.aff) || (a.idx - b.idx))
+                    .map(x => x.n);
+            }
         }
     }
 
-    const stale = await getStaleMemories({ project: targetProject, days: 30 });
+    const stale = await getStaleMemories({ project: targetProject, category: normFilterCat || undefined, days: 30 });
     const formatSpanBadge = (r) => {
         if (!r._drift?.anchored) return '';
         const cit = r._drift.provenance?.citation || r._drift.provenance?.file || 'file';
@@ -2018,11 +2126,12 @@ export async function getHealthStats({ project } = {}) {
     const categoryCounts = {};
 
     if (db) {
+        const scope = projectScopeClause(targetProject);
         const hasEmbBlob = hasMemoryColumn(db, 'embedding_blob');
         const unembExpr = hasEmbBlob
             ? `(embedding IS NULL AND embedding_blob IS NULL)`
             : `(embedding IS NULL)`;
-        const memRows = db.prepare(`SELECT id, category, status, provenance, ${unembExpr} AS is_unembedded FROM ide_agent_memory`).all();
+        const memRows = db.prepare(`SELECT id, category, status, provenance, ${unembExpr} AS is_unembedded FROM ide_agent_memory WHERE ${scope.sql}`).all(...scope.params);
         const relocBudget = { remaining: MAX_RELOC_WALKS_PER_CALL };
         for (const r of memRows) {
             const normStatus = String(r.status || 'ACTIVE').toUpperCase();
@@ -2044,7 +2153,7 @@ export async function getHealthStats({ project } = {}) {
                 invalidatedCount++;
             }
         }
-        const nugRow = db.prepare(`SELECT count(*) as count FROM ide_agent_nuggets`).get();
+        const nugRow = db.prepare(`SELECT count(*) as count FROM ide_agent_nuggets WHERE ${scope.sql}`).get(...scope.params);
         nuggetCount = nugRow ? nugRow.count : 0;
 
         try {
@@ -2060,8 +2169,9 @@ export async function getHealthStats({ project } = {}) {
             SELECT count(*) as count
             FROM ide_agent_memory
             WHERE status = 'ACTIVE'
+              AND ${scope.sql}
               AND ${tsExpr} < datetime('now', '-30 days')
-        `).get();
+        `).get(...scope.params);
         staleCount = staleRow ? staleRow.count : 0;
     }
 
@@ -2159,11 +2269,12 @@ export async function listMemories({ category, project, active_project, limit = 
     const db = await getProjectDb(targetProject);
     if (!db) return { content: [{ type: "text", text: "Database not available." }] };
 
+    const scope = projectScopeClause(targetProject);
     const safeLimit = clampLimit(limit, 10, 1, 500);
-    let sql = `SELECT id, category, content, tags, status, created_at FROM ide_agent_memory`;
-    const params = [];
+    let sql = `SELECT id, category, content, tags, status, created_at FROM ide_agent_memory WHERE ${scope.sql}`;
+    const params = [...scope.params];
     if (category) {
-        sql += ` WHERE category = ?`;
+        sql += ` AND category = ?`;
         params.push(normalizeCategory(category));
     }
     sql += ` ORDER BY created_at DESC LIMIT ?`;
@@ -2190,7 +2301,8 @@ export async function deleteMemory({ id, project, active_project } = {}) {
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (db) {
-        const info = db.prepare(`DELETE FROM ide_agent_memory WHERE id = ?`).run(id);
+        const scope = projectScopeClause(targetProject);
+        const info = db.prepare(`DELETE FROM ide_agent_memory WHERE id = ? AND ${scope.sql}`).run(id, ...scope.params);
         if (info.changes === 0) {
             return {
                 notFound: true,
@@ -2220,7 +2332,8 @@ export async function updateMemory({ id, content, tags, project, active_project,
     const targetProject = project || active_project || detectCurrentProject();
     const db = await getProjectDb(targetProject);
     if (db) {
-        const existing = db.prepare(`SELECT id FROM ide_agent_memory WHERE id = ?`).get(id);
+        const scope = projectScopeClause(targetProject);
+        const existing = db.prepare(`SELECT id FROM ide_agent_memory WHERE id = ? AND ${scope.sql}`).get(id, ...scope.params);
         if (!existing) {
             return {
                 notFound: true,
@@ -2230,8 +2343,11 @@ export async function updateMemory({ id, content, tags, project, active_project,
         const emb = _embedding !== undefined ? _embedding : await getEmbedding(content);
         const embStr = emb ? `[${Array.from(emb).join(',')}]` : null;
         const embBlob = emb ? encodeEmbeddingBlob(emb) : null;
-        const tagStr = tags ? JSON.stringify(tags) : null;
-        const info = db.prepare(`UPDATE ide_agent_memory SET content = ?, tags = ?, embedding = ?, embedding_blob = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(content, tagStr, embStr, embBlob, id);
+        const info = tags !== undefined
+            ? db.prepare(`UPDATE ide_agent_memory SET content = ?, tags = ?, embedding = ?, embedding_blob = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND ${scope.sql}`)
+                .run(content, tags === null ? null : JSON.stringify(tags), embStr, embBlob, id, ...scope.params)
+            : db.prepare(`UPDATE ide_agent_memory SET content = ?, embedding = ?, embedding_blob = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND ${scope.sql}`)
+                .run(content, embStr, embBlob, id, ...scope.params);
         if (info.changes === 0) {
             return {
                 notFound: true,
@@ -2255,7 +2371,8 @@ export async function consolidateMemories({ category, project, active_project, t
     const db = await getProjectDb(targetProject);
     if (!db) return { content: [{ type: "text", text: "Database unavailable" }] };
 
-    const rows = db.prepare(`SELECT id, content, embedding, embedding_blob FROM ide_agent_memory WHERE category = ? AND status = 'ACTIVE' ORDER BY id ASC`).all(normCat);
+    const scope = projectScopeClause(targetProject);
+    const rows = db.prepare(`SELECT id, content, embedding, embedding_blob FROM ide_agent_memory WHERE category = ? AND status = 'ACTIVE' AND ${scope.sql} ORDER BY id ASC`).all(normCat, ...scope.params);
     const pairs = [];
 
     for (let i = 0; i < rows.length; i++) {
@@ -2303,13 +2420,13 @@ export async function consolidateMemories({ category, project, active_project, t
     }
 
     let mergedCount = 0;
-    const updStmt = db.prepare(`UPDATE ide_agent_memory SET status = 'SUPERSEDED', superseded_by = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'ACTIVE' AND superseded_by IS NULL`);
+    const updStmt = db.prepare(`UPDATE ide_agent_memory SET status = 'SUPERSEDED', superseded_by = ?, pg_synced = 0, hydra_synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'ACTIVE' AND superseded_by IS NULL AND ${scope.sql}`);
     withTransaction(db, () => {
         const dropIds = [...rootMap.keys()].sort((a, b) => a - b);
         for (const dropId of dropIds) {
             const rootId = findRoot(dropId);
             if (rootId === dropId) continue;
-            const res = updStmt.run(rootId, dropId);
+            const res = updStmt.run(rootId, dropId, ...scope.params);
             if (res.changes > 0) mergedCount++;
         }
     });

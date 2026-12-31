@@ -1,12 +1,13 @@
 import { pool } from '../db/pool.js';
 import { getEmbedding } from './embedding-helper.js';
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { getProjectDb, cosineSimilarity, getParsedEmbedding, pushProjectMemory, parseUtcTimestamp } from './sqlite-engine.js';
+import { getProjectDb, cosineSimilarity, getParsedEmbedding, pushProjectMemory, parseUtcTimestamp, withDbSyncLock } from './sqlite-engine.js';
 import { getStorageMode } from './storage-adapter.js';
-import { detectCurrentProject } from './project-helper.js';
+import { detectCurrentProject, assertValidExplicitProject, MAX_PROJECT_NAME_LENGTH } from './project-helper.js';
 import { scanForSecretLeak } from './memory-engine.js';
 
 const VALID_KINDS = new Set(['project', 'user', 'agent']);
+const MAX_NUGGET_KEY_LENGTH = MAX_PROJECT_NAME_LENGTH;
 
 function isPgEnvConfigured() {
     return Boolean(process.env.DATABASE_URL || process.env.DBOS_DATABASE_URL || process.env.DB_PASSWORD);
@@ -17,11 +18,50 @@ function isPermanentPgError(err) {
     return code.startsWith('22') || code.startsWith('23') || code.startsWith('42');
 }
 
-function shouldQueryLocalSqlite(targetProject, kinds, pgFailed = false) {
+function shouldQueryLocalSqlite(targetProject, kinds, pgFailed = false, mode = getStorageMode()) {
     if (!targetProject) return false;
     if (!Array.isArray(kinds) || kinds.length === 0) return true;
-    if (pgFailed) return kinds.some((k) => VALID_KINDS.has(k));
+    if (pgFailed || mode === 'sqlite') return kinds.some((k) => VALID_KINDS.has(k));
     return kinds.includes('project');
+}
+
+function isDirtyLocalNugget(row) {
+    return String(row?.source || '').startsWith('sqlite:') && Number(row?.pg_synced ?? 1) === 0;
+}
+
+function pickAuthoritativeNugget(prev, curr) {
+    if (!prev) return curr;
+    const prevDirty = isDirtyLocalNugget(prev);
+    const currDirty = isDirtyLocalNugget(curr);
+    const prevMs = toUtcMs(prev.updated_at);
+    const currMs = toUtcMs(curr.updated_at);
+
+    // Unsynced local edit wins unless remote has a strictly newer timestamp
+    if (prevDirty && !currDirty) {
+        return currMs > prevMs ? curr : prev;
+    }
+    if (currDirty && !prevDirty) {
+        return prevMs > currMs ? prev : curr;
+    }
+    // Same sync state: prefer strictly newer revision timestamp; on tie prefer remote PG over local cache
+    if (currMs !== prevMs) {
+        return currMs > prevMs ? curr : prev;
+    }
+    const prevIsRemote = !String(prev.source || '').startsWith('sqlite:');
+    const currIsRemote = !String(curr.source || '').startsWith('sqlite:');
+    if (currIsRemote && !prevIsRemote) return curr;
+    return prev;
+}
+
+function clearNuggetTombstone(localDb, key, scopeProject) {
+    if (!localDb) return;
+    try {
+        if (scopeProject) {
+            localDb.prepare(`DELETE FROM ide_agent_nugget_tombstones WHERE key = ? AND project = ?`).run(key, scopeProject);
+        } else {
+            localDb.prepare(`DELETE FROM ide_agent_nugget_tombstones WHERE key = ? AND project IS NULL`).run(key);
+        }
+    } catch {}
 }
 
 function resolveDefaultNuggetProject(project, active_project) {
@@ -67,8 +107,13 @@ function toUtcMs(raw) {
  * @returns {Promise<{content: Array}>} MCP tool response
  */
 export async function nuggetRemember({ key, value, content, kind = 'project', active_project, project, _embedding, _pool = pool }) {
+    assertValidExplicitProject(project);
+    assertValidExplicitProject(active_project);
     const resolvedValue = value ?? content;
     if (!key || !resolvedValue) throw new McpError(ErrorCode.InvalidParams, "Missing key or value");
+    if (String(key).length > MAX_NUGGET_KEY_LENGTH) {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid key: must be <= ${MAX_NUGGET_KEY_LENGTH} characters.`);
+    }
     if (!VALID_KINDS.has(kind)) throw new McpError(ErrorCode.InvalidParams, `Invalid kind: ${kind}. Must be one of: ${[...VALID_KINDS].join(', ')}`);
 
     const leakedSecretType = scanForSecretLeak(String(resolvedValue)) || scanForSecretLeak(String(key));
@@ -96,6 +141,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                 ON CONFLICT (COALESCE(project, ''), key) DO UPDATE 
                 SET project = excluded.project, value = excluded.value, kind = excluded.kind, embedding = excluded.embedding, updated_at = CURRENT_TIMESTAMP, pg_synced = 0
             `).run(key, targetProject, resolvedValue, kind, embeddingStr);
+            clearNuggetTombstone(localDb, key, targetProject);
             
             // Asynchronous write-behind (Compute Cache -> Object Storage)
             pushProjectMemory(targetProject, localDb, _pool).catch(e =>
@@ -104,6 +150,20 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
 
             return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/context.db) for project '${targetProject}': '${key}'` }] };
         }
+    }
+
+    // Snapshot local cache row BEFORE awaiting the remote PG upsert so pre-existing outage edits
+    // are replaced by the recovered PG write, while concurrent local edits made *during* the await survive.
+    let preSnapshot = null;
+    if (pgProject) {
+        try {
+            const snapDb = await getProjectDb(pgProject);
+            if (snapDb) {
+                preSnapshot = snapDb.prepare(
+                    `SELECT value, kind, embedding, updated_at, pg_synced FROM ide_agent_nuggets WHERE key = ? AND project = ? LIMIT 1`
+                ).get(key, pgProject) || null;
+            }
+        } catch {}
     }
 
     let client = null;
@@ -134,23 +194,58 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                 throw dupErr;
             }
         }
-        // Refresh local SQLite cache after successful PG upsert without clobbering newer dirty local edits
+        // Refresh local SQLite cache after successful PG upsert:
+        // replace clean rows OR rows still matching preSnapshot; preserve edits made concurrently during PG await.
         if (pgProject) {
             try {
                 const localDb = await getProjectDb(pgProject);
                 if (localDb) {
-                    localDb.prepare(`
-                        INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
-                        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
-                        ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
-                        SET project = excluded.project,
-                            value = excluded.value,
-                            kind = excluded.kind,
-                            embedding = excluded.embedding,
-                            updated_at = CURRENT_TIMESTAMP,
-                            pg_synced = 1
-                        WHERE COALESCE(ide_agent_nuggets.pg_synced, 0) = 1
-                    `).run(key, pgProject, resolvedValue, kind, embeddingStr);
+                    if (preSnapshot) {
+                        localDb.prepare(`
+                            INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
+                            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
+                            ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                            SET project = excluded.project,
+                                value = excluded.value,
+                                kind = excluded.kind,
+                                embedding = excluded.embedding,
+                                updated_at = CURRENT_TIMESTAMP,
+                                pg_synced = 1
+                            WHERE COALESCE(ide_agent_nuggets.pg_synced, 0) = 1
+                               OR (
+                                   ide_agent_nuggets.value = ?
+                                   AND ide_agent_nuggets.kind = ?
+                                   AND COALESCE(ide_agent_nuggets.embedding, '') = COALESCE(?, '')
+                                   AND COALESCE(ide_agent_nuggets.updated_at, '') = COALESCE(?, '')
+                                   AND COALESCE(ide_agent_nuggets.pg_synced, 0) = ?
+                               )
+                        `).run(
+                            key,
+                            pgProject,
+                            resolvedValue,
+                            kind,
+                            embeddingStr,
+                            preSnapshot.value,
+                            preSnapshot.kind,
+                            preSnapshot.embedding ?? null,
+                            preSnapshot.updated_at ?? null,
+                            Number(preSnapshot.pg_synced ?? 0)
+                        );
+                    } else {
+                        localDb.prepare(`
+                            INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
+                            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
+                            ON CONFLICT (COALESCE(project, ''), key) DO UPDATE
+                            SET project = excluded.project,
+                                value = excluded.value,
+                                kind = excluded.kind,
+                                embedding = excluded.embedding,
+                                updated_at = CURRENT_TIMESTAMP,
+                                pg_synced = 1
+                            WHERE COALESCE(ide_agent_nuggets.pg_synced, 0) = 1
+                        `).run(key, pgProject, resolvedValue, kind, embeddingStr);
+                    }
+                    clearNuggetTombstone(localDb, key, pgProject);
                 }
             } catch (cacheErr) {
                 console.warn(`[nuggets-engine] Local cache refresh skipped for '${pgProject}/${key}': ${cacheErr?.message || cacheErr}`);
@@ -181,12 +276,14 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
     const fallbackProject = targetProject || defaultProject;
     const localDb = await getProjectDb(fallbackProject);
     if (localDb) {
+        // Preserve global NULL scope for user/agent nuggets; never coerce them into fallbackProject
         localDb.prepare(`
             INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, created_at, updated_at, pg_synced)
             VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)
             ON CONFLICT (COALESCE(project, ''), key) DO UPDATE 
             SET project = excluded.project, value = excluded.value, kind = excluded.kind, embedding = excluded.embedding, updated_at = CURRENT_TIMESTAMP, pg_synced = 0
-        `).run(key, pgProject ?? fallbackProject, resolvedValue, kind, embeddingStr);
+        `).run(key, pgProject, resolvedValue, kind, embeddingStr);
+        clearNuggetTombstone(localDb, key, pgProject);
         return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/context.db) [PG fallback]: '${key}'` }] };
     }
     throw pgErr;
@@ -204,6 +301,8 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
  * @returns {Promise<{content: Array}>} MCP tool response
  */
 export async function nuggetNudges({ query, context, kinds, limit = 3, active_project, project, _embedding, _pool = pool }) {
+    assertValidExplicitProject(project);
+    assertValidExplicitProject(active_project);
     const resolvedQuery = query ?? context;
     if (!resolvedQuery && !_embedding) throw new McpError(ErrorCode.InvalidParams, "Missing query or embedding");
     const safeLimit = validatePositiveLimit(limit, 3);
@@ -225,7 +324,7 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
 
             const params = [embeddingStr];
             let sql = `
-                SELECT key, project, value, kind, created_at, (embedding <=> $1::vector) as distance, 'global' as source
+                SELECT key, project, value, kind, created_at, updated_at, (embedding <=> $1::vector) as distance, 'global' as source
                 FROM ide_agent_nuggets
                 WHERE embedding IS NOT NULL
             `;
@@ -256,11 +355,11 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
         }
     }
 
-    // 2. Fetch from Local SQLite (scoped to project + global NULL rows; includes all valid kinds on PG outage)
-    if (shouldQueryLocalSqlite(targetProject, kinds, Boolean(pgError))) {
+    // 2. Fetch from Local SQLite (scoped to project + global NULL rows; includes all valid kinds in sqlite mode or on PG outage)
+    if (shouldQueryLocalSqlite(targetProject, kinds, Boolean(pgError), mode)) {
         const localDb = await getProjectDb(targetProject);
         if (localDb) {
-            let sql = `SELECT key, project, value, kind, created_at, embedding FROM ide_agent_nuggets WHERE (project = ? OR project IS NULL)`;
+            let sql = `SELECT key, project, value, kind, created_at, updated_at, pg_synced, embedding FROM ide_agent_nuggets WHERE (project = ? OR project IS NULL)`;
             const params = [targetProject];
             const hasKindsFilter = Array.isArray(kinds) && kinds.length > 0;
             if (hasKindsFilter) {
@@ -280,10 +379,12 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
                         const similarity = cosineSimilarity(embeddingArray, dbEmbedding);
                         combinedResults.push({
                             key: row.key,
-                            project: row.project ?? targetProject,
+                            project: row.project ?? null,
                             value: row.value,
                             kind: row.kind,
                             created_at: row.created_at,
+                            updated_at: row.updated_at,
+                            pg_synced: row.pg_synced,
                             distance: 1 - similarity,
                             source: `sqlite:${targetProject}`
                         });
@@ -296,10 +397,12 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
                     if (hits > 0) {
                         combinedResults.push({
                             key: row.key,
-                            project: row.project ?? targetProject,
+                            project: row.project ?? null,
                             value: row.value,
                             kind: row.kind,
                             created_at: row.created_at,
+                            updated_at: row.updated_at,
+                            pg_synced: row.pg_synced,
                             distance: Math.max(0.05, 1 - (hits / qTokens.length)),
                             source: `sqlite:${targetProject}`
                         });
@@ -309,14 +412,12 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
         }
     }
 
-    // 3. Deduplicate by (scope, key), sort by distance, and limit
+    // 3. Resolve authoritative version per (scope, key) by sync state & revision BEFORE semantic scoring
     const deduped = new Map();
     for (const r of combinedResults) {
         const dk = nuggetDedupKey(r, targetProject);
         const prev = deduped.get(dk);
-        if (!prev || Number(r.distance) < Number(prev.distance)) {
-            deduped.set(dk, r);
-        }
+        deduped.set(dk, pickAuthoritativeNugget(prev, r));
     }
     combinedResults = [...deduped.values()]
         .sort((a, b) => Number(a.distance) - Number(b.distance))
@@ -348,20 +449,25 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
  * @returns {Promise<{content: Array}>} MCP tool response
  */
 export async function nuggetForget({ key, active_project, project, _pool = pool }) {
+    assertValidExplicitProject(project);
+    assertValidExplicitProject(active_project);
     if (!key) throw new McpError(ErrorCode.InvalidParams, "Missing key");
 
     const mode = getStorageMode();
-    const isExplicitGlobal = project === null || active_project === null;
+    const isExplicitGlobal = project !== undefined ? project === null : active_project === null;
     const explicitProject = project || active_project || null;
     const targetProject = isExplicitGlobal ? null : (explicitProject || detectCurrentProject() || 'default');
     let deletedSqlite = false;
     let deletedPg = false;
     let pgError = null;
 
-    // 1. Delete from SQLite using exact project equality (reserve IS NULL for explicitly global deletions)
     const sqliteLookupProject = targetProject || detectCurrentProject() || 'default';
-    if (sqliteLookupProject) {
-        const localDb = await getProjectDb(sqliteLookupProject);
+    const localDb = sqliteLookupProject ? await getProjectDb(sqliteLookupProject) : null;
+    const isEphemeralDefaultPool = _pool === pool && /^(test_|smoke_)/i.test(String(targetProject || sqliteLookupProject || ''));
+    const shouldDeletePg = !isEphemeralDefaultPool && (mode === 'postgres' || isPgEnvConfigured() || _pool !== pool);
+
+    // Serialize deletion on the same DB sync lock as push/pull and persist deletion tombstone until acknowledged
+    await withDbSyncLock(localDb, sqliteLookupProject, async () => {
         if (localDb) {
             const res = targetProject
                 ? localDb.prepare(`DELETE FROM ide_agent_nuggets WHERE key = ? AND project = ?`).run(key, targetProject)
@@ -369,22 +475,31 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
             if (res.changes > 0) {
                 deletedSqlite = true;
             }
-        }
-    }
-
-    // 2. Also delete from Postgres when configured, in postgres mode, or when a mock pool is injected
-    if (mode === 'postgres' || !explicitProject || _pool !== pool || isPgEnvConfigured()) {
-        try {
-            const res = targetProject
-                ? await _pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project = $2 RETURNING key`, [key, targetProject])
-                : await _pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL RETURNING key`, [key]);
-            if (res && res.rowCount > 0) {
-                deletedPg = true;
+            if (shouldDeletePg) {
+                try {
+                    localDb.prepare(`
+                        INSERT INTO ide_agent_nugget_tombstones (key, project, deleted_at)
+                        VALUES (?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT (COALESCE(project, ''), key) DO UPDATE SET deleted_at = CURRENT_TIMESTAMP
+                    `).run(key, targetProject);
+                } catch {}
             }
-        } catch (err) {
-            pgError = err?.message || String(err);
         }
-    }
+
+        if (shouldDeletePg) {
+            try {
+                const res = targetProject
+                    ? await _pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project = $2 RETURNING key`, [key, targetProject])
+                    : await _pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL RETURNING key`, [key]);
+                if (res && res.rowCount > 0) {
+                    deletedPg = true;
+                }
+                clearNuggetTombstone(localDb, key, targetProject);
+            } catch (err) {
+                pgError = err?.message || String(err);
+            }
+        }
+    });
 
     if (deletedSqlite && pgError) {
         return { content: [{ type: "text", text: `[krusch-context] ⚠️ Deleted nugget '${key}' locally from SQLite (.agent/context.db), but PostgreSQL delete failed (${pgError}); it may reappear on next sync.` }] };
@@ -413,6 +528,8 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
  * @returns {Promise<{content: Array}>} MCP tool response
  */
 export async function nuggetList({ kinds, active_project, project, _pool = pool }) {
+    assertValidExplicitProject(project);
+    assertValidExplicitProject(active_project);
     const mode = getStorageMode();
     const targetProject = resolveDefaultNuggetProject(project, active_project);
     let combinedResults = [];
@@ -455,8 +572,8 @@ export async function nuggetList({ kinds, active_project, project, _pool = pool 
         }
     }
 
-    // 2. Fetch from Local SQLite (scoped to project + global NULL rows; includes all valid kinds on PG outage)
-    if (shouldQueryLocalSqlite(targetProject, kinds, Boolean(pgError))) {
+    // 2. Fetch from Local SQLite (scoped to project + global NULL rows; includes all valid kinds in sqlite mode or on PG outage)
+    if (shouldQueryLocalSqlite(targetProject, kinds, Boolean(pgError), mode)) {
         try {
             const localDb = await getProjectDb(targetProject);
             if (localDb) {

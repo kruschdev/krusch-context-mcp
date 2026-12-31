@@ -1030,6 +1030,159 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
     }
   });
 
+  await t.test('12. Dual-Audit R01 Lens 2 regressions: shared SQLite isolation, jean-sre literal prefix, nugget precedence, category filter, ENOTDIR drift, updateMemory tags, ok:false background push', async () => {
+    const {
+      updateMemory,
+      listMemories,
+      deleteMemory,
+      touchMemory,
+      consolidateMemories,
+      backfillMissingEmbeddings,
+      anchorProvenanceToFile,
+      evaluateMemorySpanDrift,
+      triggerBackgroundMemoryPush
+    } = await import('../src/memory-engine.js');
+    const { getProjectDb, resolveProjectPath, selectScopedNuggets } = await import('../src/sqlite-engine.js');
+    const { checkNearDuplicateMemory } = await import('../src/storage-adapter.js');
+
+    const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-l2-shared-'));
+    const sharedDb = path.join(sharedDir, 'shared.db');
+    const prevSqlitePath = process.env.SQLITE_PATH;
+    const prevProjDir = process.env.KRUSCH_PROJECTS_DIR;
+    const fakeProjRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-l2-projs-'));
+    try {
+      process.env.SQLITE_PATH = sharedDb;
+      process.env.KRUSCH_PROJECTS_DIR = fakeProjRoot;
+      closeAllDatabases();
+
+      // 1. Shared SQLite cross-project isolation
+      const embA = [1, 0, 0, 0];
+      const memA = await addMemory({
+        category: 'invariant',
+        content: 'SECRET_A_INVARIANT isolate project A data strictly',
+        tags: ['keep-tag'],
+        project: 'test_proj_a',
+        force: true,
+        _embedding: embA
+      });
+      await addMemory({
+        category: 'decision',
+        content: 'PROJ_A_DECISION only visible to project A',
+        project: 'test_proj_a',
+        force: true,
+        _embedding: [0, 1, 0, 0]
+      });
+      const dbA = await getProjectDb('test_proj_a');
+      dbA.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, updated_at) VALUES ('style', 'test_proj_a', 'proj-tabs', 'project', '2026-01-01 00:00:00')`).run();
+      dbA.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, updated_at) VALUES ('style', NULL, 'global-spaces', 'user', '2026-12-01 00:00:00')`).run();
+
+      // Cross-project reads/counts/dup-check must NOT see project A
+      const stateB = await compileProjectState({ project: 'test_proj_b' });
+      assert.equal(stateB.content[0].text.includes('SECRET_A_INVARIANT'), false, 'Project B state must not leak project A memory');
+      assert.equal(stateB.content[0].text.includes('PROJ_A_DECISION'), false, 'Project B state must not leak project A decision');
+      const dupB = await checkNearDuplicateMemory({ project: 'test_proj_b', category: 'invariant', embedding: embA, threshold: 0.85 });
+      assert.equal(dupB, null, 'Project B dup check must not match project A memory');
+      const searchB = await searchMemory({ query: 'SECRET_A_INVARIANT', project: 'test_proj_b', _embedding: embA });
+      assert.ok(searchB.content[0].text.includes('(0 results)'), 'Project B search must return 0 results and not leak project A');
+      const listB = await listMemories({ project: 'test_proj_b' });
+      assert.equal(listB.content[0].text.includes('SECRET_A_INVARIANT'), false, 'Project B list must not leak project A');
+      const healthB = await getHealthStats({ project: 'test_proj_b' });
+      assert.equal(healthB.stats.activeCount, 0, 'Project B health activeCount must not count project A');
+      assert.equal(healthB.stats.nuggetCount, 1, 'Project B health nuggetCount must count only global NULL nugget, not project A');
+
+      // Cross-project mutations must NOT modify project A
+      await assert.rejects(() => invalidateMemory({ id: memA.id, reason: 'cross-proj attack', project: 'test_proj_b' }), /not found/i);
+      await assert.rejects(() => supersedeMemory({ id: memA.id, content: 'hijack', project: 'test_proj_b', _embedding: embA }), /not found/i);
+      await assert.rejects(() => touchMemory({ id: memA.id, project: 'test_proj_b' }), /not found/i);
+      const updB = await updateMemory({ id: memA.id, content: 'hijack', project: 'test_proj_b', _embedding: embA });
+      assert.equal(updB.notFound, true);
+      const delB = await deleteMemory({ id: memA.id, project: 'test_proj_b' });
+      assert.equal(delB.notFound, true);
+      const bfB = await backfillMissingEmbeddings({ project: 'test_proj_b', _embedFn: async () => embA });
+      assert.equal(bfB.remainingNullCount, 0);
+      await consolidateMemories({ category: 'invariant', project: 'test_proj_b' });
+      assert.equal(dbA.prepare(`SELECT status, content FROM ide_agent_memory WHERE id = ?`).get(memA.id).status, 'ACTIVE');
+
+      // 2. Deterministic project-over-global nugget precedence & compileProjectState category filter
+      const scopedA = selectScopedNuggets(dbA, 'test_proj_a');
+      const styleNug = scopedA.find((n) => n.key === 'style');
+      assert.equal(styleNug?.value, 'proj-tabs', 'Project nugget must beat newer global nugget');
+      const stateA = await compileProjectState({ project: 'test_proj_a' });
+      assert.ok(stateA.content[0].text.includes('proj-tabs'), 'Compiled state must prefer project nugget');
+      assert.equal(stateA.content[0].text.includes('global-spaces'), false, 'Newer global nugget must not overwrite project nugget');
+
+      const catOnlyState = await compileProjectState({ project: 'test_proj_a', category: 'invariant' });
+      assert.ok(catOnlyState.content[0].text.includes('SECRET_A_INVARIANT'));
+      assert.equal(catOnlyState.content[0].text.includes('PROJ_A_DECISION'), false, 'category filter must exclude other categories');
+      assert.equal(catOnlyState.content[0].text.includes('proj-tabs'), false, 'category filter must exclude nuggets');
+
+      // 3. updateMemory preserves existing tags when tags is omitted (undefined)
+      await updateMemory({ id: memA.id, content: 'SECRET_A_INVARIANT updated text', project: 'test_proj_a', _embedding: embA });
+      assert.equal(
+        dbA.prepare(`SELECT tags FROM ide_agent_memory WHERE id = ?`).get(memA.id).tags,
+        '["keep-tag"]',
+        'Omitting tags in updateMemory must preserve existing tags'
+      );
+      await updateMemory({ id: memA.id, content: 'SECRET_A_INVARIANT cleared tags', tags: null, project: 'test_proj_a', _embedding: embA });
+      assert.equal(
+        dbA.prepare(`SELECT tags FROM ide_agent_memory WHERE id = ?`).get(memA.id).tags,
+        null,
+        'Explicit tags: null must clear tags'
+      );
+
+      // 4. jean-sre literal prefix check (team_one must NOT match [team-one])
+      delete process.env.SQLITE_PATH;
+      closeAllDatabases();
+      const jeanProjDir = path.join(fakeProjRoot, 'jean-sre');
+      fs.mkdirSync(path.join(jeanProjDir, '.agent'), { recursive: true });
+      const jeanDb = await getProjectDb('jean-sre');
+      jeanDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, status) VALUES ('jean-sre', 'invariant', '[team-one] private hyphen audit rule', 'ACTIVE')`).run();
+      jeanDb.prepare(`INSERT INTO ide_agent_memory (project, category, content, status) VALUES ('jean-sre', 'invariant', '[team_one] matching underscore audit rule', 'ACTIVE')`).run();
+      const teamOneState = await compileProjectState({ project: 'team_one' });
+      assert.ok(teamOneState.content[0].text.includes('matching underscore audit rule'));
+      assert.equal(teamOneState.content[0].text.includes('private hyphen audit rule'), false, 'LIKE wildcard _ must not match hyphen');
+
+      // 5. Non-ENOENT filesystem error (ENOTDIR) degrades cleanly to file_unreadable
+      const teamRoot = resolveProjectPath('team_one');
+      fs.mkdirSync(teamRoot, { recursive: true });
+      const blockingFile = path.join(teamRoot, 'not_a_dir');
+      fs.writeFileSync(blockingFile, 'plain file', 'utf8');
+      const enotdirAnchor = anchorProvenanceToFile({ file: 'not_a_dir/child.js' }, 'team_one');
+      assert.equal(enotdirAnchor.is_drifted, true);
+      assert.equal(enotdirAnchor.drift_reason, 'file_unreadable');
+      const enotdirDrift = evaluateMemorySpanDrift(
+        { id: 1, provenance: JSON.stringify({ file: 'not_a_dir/child.js', is_drifted: false }) },
+        'team_one',
+        null
+      );
+      assert.equal(enotdirDrift.is_drifted, true);
+      assert.equal(enotdirDrift.drift_reason, 'file_unreadable');
+
+      // 6. triggerBackgroundMemoryPush logs resolved { ok: false } explicitly
+      const captured = [];
+      const origErr = console.error;
+      console.error = (...args) => captured.push(args.join(' '));
+      try {
+        triggerBackgroundMemoryPush('team_one', null, async () => ({ ok: false, error: 'simulated push ok:false' }));
+        await new Promise((r) => setTimeout(r, 25));
+      } finally {
+        console.error = origErr;
+      }
+      assert.ok(
+        captured.some((line) => line.includes('"operation":"pushProjectMemory"') && line.includes('simulated push ok:false')),
+        'triggerBackgroundMemoryPush must log resolved { ok: false } responses'
+      );
+    } finally {
+      closeAllDatabases();
+      if (prevSqlitePath === undefined) delete process.env.SQLITE_PATH;
+      else process.env.SQLITE_PATH = prevSqlitePath;
+      if (prevProjDir === undefined) delete process.env.KRUSCH_PROJECTS_DIR;
+      else process.env.KRUSCH_PROJECTS_DIR = prevProjDir;
+      fs.rmSync(sharedDir, { recursive: true, force: true });
+      fs.rmSync(fakeProjRoot, { recursive: true, force: true });
+    }
+  });
+
   t.after(async () => {
     closeAllDatabases();
     try {

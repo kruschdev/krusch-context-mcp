@@ -228,12 +228,19 @@ export async function checkNearDuplicateMemory({ project, category, embedding, t
                     const pgHit = res.rows[0];
                     const localDb = await getProjectDb(project);
                     if (localDb) {
-                        const localRow = localDb.prepare(`
-                            SELECT id, content, category, status
-                            FROM ide_agent_memory
-                            WHERE pg_id = ?
-                            LIMIT 1
-                        `).get(pgHit.id);
+                        const localRow = project
+                            ? localDb.prepare(`
+                                SELECT id, content, category, status
+                                FROM ide_agent_memory
+                                WHERE pg_id = ? AND (project = ? OR project IS NULL)
+                                LIMIT 1
+                            `).get(pgHit.id, project)
+                            : localDb.prepare(`
+                                SELECT id, content, category, status
+                                FROM ide_agent_memory
+                                WHERE pg_id = ? AND project IS NULL
+                                LIMIT 1
+                            `).get(pgHit.id);
                         const isUsableLocal =
                             localRow &&
                             String(localRow.status || 'ACTIVE').toUpperCase() === 'ACTIVE' &&
@@ -266,6 +273,12 @@ export async function checkNearDuplicateMemory({ project, category, embedding, t
 
     const sqlClauses = [`status = 'ACTIVE'`];
     const sqlParams = [];
+    if (project) {
+        sqlClauses.push(`(project = ? OR project IS NULL)`);
+        sqlParams.push(project);
+    } else {
+        sqlClauses.push(`project IS NULL`);
+    }
     if (pgSucceeded) {
         sqlClauses.push(`(pg_id IS NULL OR COALESCE(pg_synced, 0) = 0)`);
     }

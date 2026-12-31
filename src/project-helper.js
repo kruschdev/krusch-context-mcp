@@ -5,6 +5,47 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+
+export const MAX_PROJECT_NAME_LENGTH = 128;
+
+/**
+ * Validates an explicit project identifier against length, traversal, separator, and wildcard rules.
+ * Empty/null/undefined values are allowed here to signal default/global scope.
+ * @param {unknown} project
+ * @returns {boolean}
+ */
+export function isValidExplicitProjectName(project) {
+  if (project === undefined || project === null || project === '') return true;
+  if (typeof project !== 'string') return false;
+  const trimmed = project.trim();
+  if (!trimmed || trimmed.length > MAX_PROJECT_NAME_LENGTH) return false;
+  if (
+    trimmed.includes('\0') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('%')
+  ) {
+    return false;
+  }
+  if (trimmed === '.' || trimmed === '..') return false;
+  const sanitized = trimmed.replace(/[^a-zA-Z0-9_\-\.]/g, '');
+  if (!sanitized || sanitized === '.' || sanitized === '..') return false;
+  return true;
+}
+
+/**
+ * Throws McpError(InvalidParams) when an explicit project identifier is invalid.
+ * @param {unknown} project
+ */
+export function assertValidExplicitProject(project) {
+  if (project !== undefined && project !== null && !isValidExplicitProjectName(project)) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `Invalid project identifier '${String(project)}'. Project names must be <= ${MAX_PROJECT_NAME_LENGTH} characters and must not be '.', '..', empty whitespace, or contain path separators or '%' wildcards.`
+    );
+  }
+}
 
 /**
  * Walks up parent directories from startDir to locate the nearest .git root.

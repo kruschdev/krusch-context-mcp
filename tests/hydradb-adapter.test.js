@@ -126,8 +126,12 @@ test('krusch-context-mcp HydraDB bridge: pushes superseding relations.ids and me
         assert.ok(ingestedPayloads.length >= 1);
 
         const combinedIngestBody = ingestedPayloads.map((p) => p.rawBody).join('\n');
+        const m1Row = db.prepare(`SELECT sync_uuid FROM ide_agent_memory WHERE id = ?`).get(m1.id);
+        const m2Row = db.prepare(`SELECT sync_uuid FROM ide_agent_memory WHERE id = ?`).get(m2.id);
+        assert.ok(m1Row?.sync_uuid && m2Row?.sync_uuid, 'Expected durable sync_uuid on both memories');
         assert.match(combinedIngestBody, /SUPERSEDES/);
-        assert.match(combinedIngestBody, new RegExp(`${projectName}-mem-${m1.id}`));
+        assert.match(combinedIngestBody, new RegExp(`${projectName}-mem-${m1Row.sync_uuid}`));
+        assert.match(combinedIngestBody, new RegExp(`${projectName}-mem-${m2Row.sync_uuid}`));
 
         const remoteQuery = await queryHydraProjectContext(
             projectName,
@@ -162,5 +166,46 @@ test('krusch-context-mcp HydraDB bridge: pushes superseding relations.ids and me
         } catch {}
 
         await mock.close();
+    }
+});
+
+test('HydraDB bridge: independent replicas with local id=1 emit disjoint sync_uuid doc IDs and escape LIKE wildcards', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const { ensureCanonicalSqliteSchema } = await import('../src/sqlite-engine.js');
+    const prevAllow = process.env.HYDRADB_ALLOW_TEST_PUSH;
+    process.env.HYDRADB_ALLOW_TEST_PUSH = 'true';
+    const replicaA = new DatabaseSync(':memory:');
+    const replicaB = new DatabaseSync(':memory:');
+    const pushedItems = [];
+    const fakeClient = {
+        isConfigured: () => true,
+        async ingestAppKnowledge(items) {
+            pushedItems.push(...items);
+            return { accepted: true };
+        }
+    };
+    try {
+        ensureCanonicalSqliteSchema(replicaA);
+        ensureCanonicalSqliteSchema(replicaB);
+        replicaA.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, sync_uuid, hydra_synced) VALUES (1, 'team_alpha', 'decision', 'replica A rule', 'ACTIVE', '11111111-aaaa-4aaa-8aaa-111111111111', 0)`).run();
+        replicaB.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, sync_uuid, hydra_synced) VALUES (1, 'team_alpha', 'decision', 'replica B rule', 'ACTIVE', '22222222-bbbb-4bbb-8bbb-222222222222', 0)`).run();
+        // Wildcard check: 'teamXalpha-mem-old' must be requeued because '_' in 'team_alpha' is escaped literally
+        replicaA.prepare(`INSERT INTO ide_agent_memory (id, project, category, content, status, sync_uuid, hydra_id, hydra_synced) VALUES (2, 'team_alpha', 'lesson', 'wildcard old col', 'ACTIVE', '33333333-cccc-4ccc-8ccc-333333333333', 'teamXalpha-mem-old', 1)`).run();
+
+        await pushHydraProjectMemory('team_alpha', replicaA, fakeClient);
+        await pushHydraProjectMemory('team_alpha', replicaB, fakeClient);
+
+        const idA = pushedItems.find((i) => i.content.text === 'replica A rule')?.id;
+        const idB = pushedItems.find((i) => i.content.text === 'replica B rule')?.id;
+        const idWildcard = pushedItems.find((i) => i.content.text === 'wildcard old col')?.id;
+        assert.ok(idA && idB && idA !== idB, `Expected disjoint replica IDs, got ${idA} and ${idB}`);
+        assert.equal(idA, 'team_alpha-mem-11111111-aaaa-4aaa-8aaa-111111111111');
+        assert.equal(idB, 'team_alpha-mem-22222222-bbbb-4bbb-8bbb-222222222222');
+        assert.equal(idWildcard, 'team_alpha-mem-33333333-cccc-4ccc-8ccc-333333333333', 'Escaped LIKE must requeue teamXalpha-mem-old');
+    } finally {
+        if (prevAllow === undefined) delete process.env.HYDRADB_ALLOW_TEST_PUSH;
+        else process.env.HYDRADB_ALLOW_TEST_PUSH = prevAllow;
+        replicaA.close();
+        replicaB.close();
     }
 });

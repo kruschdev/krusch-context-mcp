@@ -42,10 +42,10 @@ DROP INDEX IF EXISTS idx_memory_embedding;
 DROP INDEX IF EXISTS idx_nuggets_embedding;
 
 -- 2. Alter column types (pgvector requires clearing before dimension change)
-UPDATE ide_agent_memory SET embedding = NULL;
+UPDATE ide_agent_memory SET embedding = NULL, updated_at = CURRENT_TIMESTAMP;
 ALTER TABLE ide_agent_memory ALTER COLUMN embedding TYPE vector(:target_dim);
 
-UPDATE ide_agent_nuggets SET embedding = NULL;
+UPDATE ide_agent_nuggets SET embedding = NULL, updated_at = CURRENT_TIMESTAMP;
 ALTER TABLE ide_agent_nuggets ALTER COLUMN embedding TYPE vector(:target_dim);
 
 -- 3. Recreate HNSW indexes

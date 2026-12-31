@@ -964,12 +964,27 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
                 'A-pg-fresh'
             );
 
-            // Dirty local edit must NOT be clobbered by PG upsert cache refresh
-            db.prepare(`UPDATE ide_agent_nuggets SET value = 'A-dirty', pg_synced = 0 WHERE project = 'test_proj_a' AND key = 'theme'`).run();
-            await nuggetRemember({ key: 'theme', value: 'A-pg-older', project: 'test_proj_a', _embedding: [1, 0, 0, 0], _pool: okPgPool });
+            // Pre-existing outage edit (unchanged during PG await) IS replaced by the recovered PG write
+            db.prepare(`UPDATE ide_agent_nuggets SET value = 'A-outage-old', pg_synced = 0 WHERE project = 'test_proj_a' AND key = 'theme'`).run();
+            await nuggetRemember({ key: 'theme', value: 'A-pg-recovered', project: 'test_proj_a', _embedding: [1, 0, 0, 0], _pool: okPgPool });
+            const afterRecovered = db.prepare(`SELECT value, pg_synced FROM ide_agent_nuggets WHERE project = 'test_proj_a' AND key = 'theme'`).get();
+            assert.strictEqual(afterRecovered.value, 'A-pg-recovered');
+            assert.strictEqual(Number(afterRecovered.pg_synced), 1);
+
+            // Concurrent local edit made DURING the PG await MUST NOT be clobbered by cache refresh
+            const racePgPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async () => {
+                        db.prepare(`UPDATE ide_agent_nuggets SET value = 'A-during-await-dirty', pg_synced = 0 WHERE project = 'test_proj_a' AND key = 'theme'`).run();
+                        return { rows: [{ id: 1 }], rowCount: 1 };
+                    }
+                })
+            };
+            await nuggetRemember({ key: 'theme', value: 'A-pg-stale-in-flight', project: 'test_proj_a', _embedding: [1, 0, 0, 0], _pool: racePgPool });
             assert.strictEqual(
                 db.prepare(`SELECT value FROM ide_agent_nuggets WHERE project = 'test_proj_a' AND key = 'theme'`).get().value,
-                'A-dirty'
+                'A-during-await-dirty'
             );
 
             // PG outage fallback stores kind:'user' locally and kinds:['user'] read finds it
@@ -1096,9 +1111,239 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
             const pull2 = await pullProjectMemory('proj_uuid', db, uuidPullPool);
             assert.strictEqual(pull2.ok, true);
             assert.strictEqual(pull2.pulledCount, 0);
-            assert.strictEqual(pullCursors[1], pulledUuid, 'Follow-up UUID pull must resume from persisted UUID cursor');
+            assert.strictEqual(
+                pullCursors[1],
+                '00000000-0000-0000-0000-000000000000',
+                'ID-only legacy UUID schema must rescan from nil UUID so newly inserted lower UUIDs are never skipped'
+            );
         } finally {
             db.close();
+        }
+    });
+
+    await t.test('Dual-Audit R01 Lens 2 regressions: OCC, global nugget push/fallback/dedup/forget, lineage backfill, changed pg_id, sync_uuid parity, overlap lookback, dim mismatch, schema retry & SAVEPOINT isolation', async () => {
+        const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-l2-sync-'));
+        const sharedDbFile = path.join(sharedDir, 'shared.db');
+        const prevPath = process.env.SQLITE_PATH;
+        const prevMode = getStorageMode();
+        const db = new DatabaseSync(':memory:');
+        try {
+            ensureCanonicalSqliteSchema(db);
+
+            // 1. SQLite sync_uuid unique index parity allows same sync_uuid across distinct projects
+            db.prepare(`INSERT INTO ide_agent_memory (project, category, content, status, sync_uuid) VALUES ('proj_a', 'lesson', 'same uuid A', 'ACTIVE', 'shared-uuid-1')`).run();
+            db.prepare(`INSERT INTO ide_agent_memory (project, category, content, status, sync_uuid) VALUES ('proj_b', 'lesson', 'same uuid B', 'ACTIVE', 'shared-uuid-1')`).run();
+            assert.strictEqual(db.prepare(`SELECT COUNT(*) AS c FROM ide_agent_memory WHERE sync_uuid = 'shared-uuid-1'`).get().c, 2);
+
+            // 2. Nugget validation rejects traversal, %, and >128 char project/key
+            await assert.rejects(() => nuggetRemember({ key: 'k', value: 'v', project: '../escape' }), /Invalid project identifier/);
+            await assert.rejects(() => nuggetRemember({ key: 'k', value: 'v', project: 'bad%name' }), /Invalid project identifier/);
+            await assert.rejects(() => nuggetRemember({ key: 'k', value: 'v', project: 'p'.repeat(129) }), /Invalid project identifier/);
+            await assert.rejects(() => nuggetRemember({ key: 'k'.repeat(129), value: 'v', project: 'test_ok' }), /<= 128/);
+            await assert.rejects(() => nuggetList({ project: '../escape' }), /Invalid project identifier/);
+            await assert.rejects(() => nuggetNudges({ query: 'q', project: '../escape' }), /Invalid project identifier/);
+            await assert.rejects(() => nuggetForget({ key: 'k', project: '../escape' }), /Invalid project identifier/);
+
+            // 3. Global nugget outage fallback keeps project IS NULL and is readable in sqlite mode
+            process.env.SQLITE_PATH = sharedDbFile;
+            closeAllDatabases();
+            setStorageMode('sqlite');
+            const downPool = { connect: async () => { throw new Error('pg offline'); } };
+            await nuggetRemember({ key: 'theme', value: 'proj-dark', kind: 'project', project: 'test_nug_scope', _embedding: [1, 0, 0, 0], _pool: downPool });
+            await nuggetRemember({ key: 'theme', value: 'user-light', kind: 'user', project: 'test_nug_scope', _embedding: [1, 0, 0, 0], _pool: downPool });
+            const nDb = await getProjectDb('test_nug_scope');
+            const scopeRows = nDb.prepare(`SELECT project, value, kind FROM ide_agent_nuggets WHERE key = 'theme' ORDER BY kind`).all();
+            assert.deepStrictEqual(
+                scopeRows.map((r) => [r.project, r.value, r.kind]),
+                [['test_nug_scope', 'proj-dark', 'project'], [null, 'user-light', 'user']]
+            );
+            const userList = await nuggetList({ project: 'test_nug_scope', kinds: ['user'], _pool: downPool });
+            assert.ok(userList.content[0].text.includes('theme'));
+            const userNudge = await nuggetNudges({ query: 'user-light', project: 'test_nug_scope', kinds: ['user'], _embedding: [1, 0, 0, 0], _pool: downPool });
+            assert.ok(userNudge.content[0].text.includes('user-light'));
+
+            // 4. nuggetNudges global dedup & authoritative revision beats closer stale embedding distance
+            setStorageMode('postgres');
+            nDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced) VALUES ('global_k', NULL, 'global old', 'user', '[1,0,0,0]', '2026-01-01 00:00:00', 1)`).run();
+            nDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced) VALUES ('fresh_k', 'test_nug_scope', 'stale-local', 'project', '[1,0,0,0]', '2026-01-01 00:00:00', 1)`).run();
+            const authPool = {
+                connect: async () => ({
+                    release() {},
+                    query: async () => ({
+                        rows: [
+                            { key: 'global_k', project: null, value: 'global remote', kind: 'user', distance: 0.2, created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:00:00Z', source: 'global' },
+                            { key: 'fresh_k', project: 'test_nug_scope', value: 'fresh-remote', kind: 'project', distance: 0.5, created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:00:00Z', source: 'global' }
+                        ]
+                    })
+                })
+            };
+            const authNudges = await nuggetNudges({ query: 'test', project: 'test_nug_scope', limit: 5, _embedding: [1, 0, 0, 0], _pool: authPool });
+            const authText = authNudges.content[0].text;
+            assert.strictEqual((authText.match(/global_k/g) || []).length, 1, 'Global nugget must deduplicate to 1 entry');
+            assert.ok(authText.includes('fresh-remote') && !authText.includes('stale-local'), 'Newer remote revision must beat closer stale cache value');
+
+            // 5. nuggetForget: explicit project takes precedence over active_project: null
+            nDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, pg_synced) VALUES ('shared_del', 'test_nug_scope', 'proj-val', 'project', 1)`).run();
+            nDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, pg_synced) VALUES ('shared_del', NULL, 'global-val', 'user', 1)`).run();
+            setStorageMode('sqlite');
+            await nuggetForget({ key: 'shared_del', project: 'test_nug_scope', active_project: null });
+            const leftShared = nDb.prepare(`SELECT project, value FROM ide_agent_nuggets WHERE key = 'shared_del'`).all();
+            assert.strictEqual(leftShared.length, 1);
+            assert.strictEqual(leftShared[0].project, null, 'project must take precedence over active_project: null');
+
+            // 6. pushProjectMemory: does NOT coerce global NULL nuggets, enforces OCC + lifecycle guard, uses server updated_at on INSERT, isolates 22001 bad row, retries on 42P10
+            const pushDb = new DatabaseSync(':memory:');
+            try {
+                ensureCanonicalSqliteSchema(pushDb);
+                pushDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, pg_synced) VALUES ('g_only', NULL, 'gv', 'user', 0)`).run();
+                pushDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, pg_synced) VALUES ('p_only', 'proj_occ', 'pv', 'project', 0)`).run();
+                pushDb.prepare(`INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, sync_uuid, pg_synced, remote_updated_at, created_at, updated_at) VALUES (1, 'proj_occ', '50', 'invariant', 'stale active edit', 'ACTIVE', 'u-occ-1', 0, '2026-01-01T00:00:00.000Z', '2026-01-01 00:00:00', '2026-01-02 00:00:00')`).run();
+                pushDb.prepare(`INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, sync_uuid, pg_synced, created_at, updated_at) VALUES (2, 'proj_occ', NULL, 'lesson', 'delayed offline insert', 'ACTIVE', 'u-del-2', 0, '2025-12-10 00:00:00', '2025-12-10 00:00:00')`).run();
+                pushDb.prepare(`INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, sync_uuid, pg_synced, embedding) VALUES (3, 'proj_occ', NULL, 'lesson', 'oversized bad row', 'ACTIVE', 'u-bad-3', 0, '[1,2]')`).run();
+
+                const nugPushParams = [];
+                let sawOccWhere = false;
+                let sawLifecycleGuard = false;
+                let sawServerUpdatedAt = false;
+                let schemaAttempts = 0;
+                let threw42P10Once = false;
+                const occPool = {
+                    connect: async () => ({
+                        release() {},
+                        query: async (sql, params) => {
+                            if (sql.includes('information_schema.columns')) {
+                                schemaAttempts += 1;
+                                return { rows: mockSchemaRows };
+                            }
+                            if (sql.includes('pg_indexes')) return { rows: mockIdxRows };
+                            if (sql.includes('pg_attribute')) return { rows: [{ vec_type: 'vector(4)' }] };
+                            if (sql.startsWith('BEGIN') || sql.startsWith('COMMIT') || sql.startsWith('ROLLBACK') || sql.startsWith('SAVEPOINT') || sql.startsWith('RELEASE')) {
+                                return { rows: [], rowCount: 0 };
+                            }
+                            if (sql.includes('INSERT INTO ide_agent_memory')) {
+                                if (!threw42P10Once) {
+                                    threw42P10Once = true;
+                                    const err = new Error('conflict constraint changed');
+                                    err.code = '42P10';
+                                    throw err;
+                                }
+                                if (params[2] === 'oversized bad row') {
+                                    const err = new Error('value too long');
+                                    err.code = '22001';
+                                    throw err;
+                                }
+                                sawServerUpdatedAt = sql.includes('CURRENT_TIMESTAMP');
+                                return { rows: [{ id: '99', updated_at_cursor: '2026-12-20T00:00:00.000Z' }], rowCount: 1 };
+                            }
+                            if (sql.includes('UPDATE ide_agent_memory')) {
+                                sawOccWhere = sql.includes('updated_at <= $');
+                                sawLifecycleGuard = sql.includes("status IN ('INVALIDATED', 'SUPERSEDED')");
+                                return { rows: [], rowCount: 0 }; // remote newer -> OCC conflict
+                            }
+                            if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                                nugPushParams.push(params);
+                                return { rows: [{ id: 1 }], rowCount: 1 };
+                            }
+                            return { rows: [], rowCount: 0 };
+                        }
+                    })
+                };
+                const resPush = await pushProjectMemory('proj_occ', pushDb, occPool);
+                assert.strictEqual(resPush.ok, true);
+                assert.strictEqual(schemaAttempts >= 2, true, '42P10 must invalidate schema cache and retry once');
+                assert.strictEqual(sawServerUpdatedAt, true, 'INSERT must assign server-side updated_at = CURRENT_TIMESTAMP');
+                assert.strictEqual(sawOccWhere, true, 'Dirty UPDATE must guard updated_at <= remote_updated_at');
+                assert.strictEqual(sawLifecycleGuard, true, 'Dirty UPDATE must protect terminal remote lifecycle states');
+                assert.strictEqual(resPush.conflicts?.length, 1, 'rowCount=0 OCC miss must report conflict');
+                assert.strictEqual(resPush.skippedRows?.length, 1, '22001 bad row must be isolated via SAVEPOINT');
+                assert.strictEqual(pushDb.prepare(`SELECT pg_synced FROM ide_agent_memory WHERE id = 2`).get().pg_synced, 1, 'Valid row must commit despite isolated bad row');
+                assert.strictEqual(pushDb.prepare(`SELECT pg_synced FROM ide_agent_memory WHERE id = 3`).get().pg_synced, 0, 'Bad 22001 row must remain dirty');
+                assert.strictEqual(nugPushParams.find((p) => p[1] === 'g_only')[0], null, 'Global nugget must push with project=null');
+                assert.strictEqual(pushDb.prepare(`SELECT project FROM ide_agent_nuggets WHERE key = 'g_only'`).get().project, null, 'Global nugget local project must stay NULL');
+
+                // 7. Bounded-pull lineage backfill (child arrives in page 1, parent in page 2) + changed pg_id reconciliation + overlap lookback
+                const linDb = new DatabaseSync(':memory:');
+                try {
+                    ensureCanonicalSqliteSchema(linDb);
+                    linDb.prepare(`INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, sync_uuid, pg_synced) VALUES (1, 'proj_lin', '2', 'lesson', 'moved old', 'ACTIVE', 'uuid-moved', 1)`).run();
+                    const pageRows = [
+                        { id: '20', category: 'decision', content: 'child row', tags: null, embedding: null, status: 'ACTIVE', supersedes_id: 10, superseded_by: null, sync_uuid: 'uuid-child', updated_at: '2026-01-01T10:01:00.000Z', updated_at_cursor: '2026-01-01T10:01:00.000Z' },
+                        { id: '10', category: 'decision', content: 'parent row', tags: null, embedding: null, status: 'SUPERSEDED', supersedes_id: null, superseded_by: 20, sync_uuid: 'uuid-parent', updated_at: '2026-01-01T10:05:00.000Z', updated_at_cursor: '2026-01-01T10:05:00.000Z' },
+                        { id: '7', category: 'lesson', content: 'moved new', tags: null, embedding: null, status: 'ACTIVE', supersedes_id: null, superseded_by: null, sync_uuid: 'uuid-moved', updated_at: '2026-01-01T10:06:00.000Z', updated_at_cursor: '2026-01-01T10:06:00.000Z' }
+                    ];
+                    const linQueries = [];
+                    const linPool = {
+                        connect: async () => ({
+                            release() {},
+                            query: async (sql, params) => {
+                                if (sql.includes('information_schema.columns')) return { rows: mockSchemaRows };
+                                if (sql.includes('pg_indexes')) return { rows: mockIdxRows };
+                                if (sql.includes('FROM ide_agent_memory')) {
+                                    linQueries.push(params);
+                                    const [, cTs, , lim] = params;
+                                    const cMs = parseUtcTimestamp(cTs).getTime();
+                                    return { rows: pageRows.filter((r) => parseUtcTimestamp(r.updated_at).getTime() > cMs).slice(0, lim) };
+                                }
+                                if (sql.includes('FROM ide_agent_nuggets')) return { rows: [] };
+                                return { rows: [] };
+                            }
+                        })
+                    };
+                    await pullProjectMemory('proj_lin', linDb, linPool, { maxRows: 1 });
+                    await pullProjectMemory('proj_lin', linDb, linPool, { maxRows: 1 });
+                    await pullProjectMemory('proj_lin', linDb, linPool, { maxRows: 5 });
+                    const childRow = linDb.prepare(`SELECT id, supersedes_id, pg_supersedes_id FROM ide_agent_memory WHERE sync_uuid = 'uuid-child'`).get();
+                    const parentRow = linDb.prepare(`SELECT id, superseded_by, pg_superseded_by FROM ide_agent_memory WHERE sync_uuid = 'uuid-parent'`).get();
+                    assert.strictEqual(childRow.supersedes_id, parentRow.id, 'Child supersedes_id must backfill when parent arrives in later bounded pull');
+                    assert.strictEqual(parentRow.superseded_by, childRow.id, 'Parent superseded_by must link to child');
+                    const movedRow = linDb.prepare(`SELECT pg_id, content FROM ide_agent_memory WHERE sync_uuid = 'uuid-moved'`).get();
+                    assert.strictEqual(String(movedRow.pg_id), '7', 'Changed remote pg_id for existing sync_uuid must reconcile');
+                    assert.strictEqual(movedRow.content, 'moved new', 'Reconciled row must receive updated remote content');
+
+                    // Next incremental pull with has_more=0 must apply 5000ms lookback overlap
+                    await pullProjectMemory('proj_lin', linDb, linPool);
+                    const lastPullCursorMs = parseUtcTimestamp(linQueries[linQueries.length - 1][1]).getTime();
+                    const savedCursorMs = parseUtcTimestamp('2026-01-01T10:06:00.000Z').getTime();
+                    assert.strictEqual(savedCursorMs - lastPullCursorMs, 5000, 'Incremental pull must apply 5000ms lookback overlap');
+                } finally {
+                    linDb.close();
+                }
+
+                // 8. Dimension mismatch nulling on pull clears incompatible local vector
+                const dimDb = new DatabaseSync(':memory:');
+                try {
+                    ensureCanonicalSqliteSchema(dimDb);
+                    dimDb.prepare(`INSERT INTO ide_agent_memory (project, pg_id, category, content, status, embedding, sync_uuid, pg_synced) VALUES ('proj_dim', '1', 'lesson', 'dim row', 'ACTIVE', '[1,2,3,4]', 'u-dim-1', 1)`).run();
+                    const dimPool = {
+                        connect: async () => ({
+                            release() {},
+                            query: async (sql) => {
+                                if (sql.includes('information_schema.columns')) return { rows: mockSchemaRows };
+                                if (sql.includes('pg_indexes')) return { rows: mockIdxRows };
+                                if (sql.includes('pg_attribute')) return { rows: [{ vec_type: 'vector(1536)' }] };
+                                if (sql.includes('FROM ide_agent_memory')) {
+                                    return { rows: [{ id: '1', category: 'lesson', content: 'dim row', tags: null, embedding: null, status: 'ACTIVE', sync_uuid: 'u-dim-1', updated_at: '2026-01-02T00:00:00.000Z', updated_at_cursor: '2026-01-02T00:00:00.000Z' }] };
+                                }
+                                if (sql.includes('FROM ide_agent_nuggets')) return { rows: [] };
+                                return { rows: [] };
+                            }
+                        })
+                    };
+                    await pullProjectMemory('proj_dim', dimDb, dimPool);
+                    assert.strictEqual(dimDb.prepare(`SELECT embedding FROM ide_agent_memory WHERE pg_id = '1'`).get().embedding, null);
+                } finally {
+                    dimDb.close();
+                }
+            } finally {
+                pushDb.close();
+            }
+        } finally {
+            db.close();
+            setStorageMode(prevMode);
+            closeAllDatabases();
+            if (prevPath === undefined) delete process.env.SQLITE_PATH;
+            else process.env.SQLITE_PATH = prevPath;
+            fs.rmSync(sharedDir, { recursive: true, force: true });
         }
     });
 });
