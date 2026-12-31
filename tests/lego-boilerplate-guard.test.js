@@ -3191,6 +3191,111 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
         assert.equal(detectHandRolledBoilerplate(closeTagSlashSse, 'src/sse.tsx')[0]?.id, 'INV-LEGO-SSE');
         assert.equal(detectHandRolledBoilerplate(makeDiff(closeTagSlashSse, 'src/sse.tsx'))[0]?.id, 'INV-LEGO-SSE');
     });
+
+    await t.test('40. R33-L1 regressions: O(log N) 3-counter delim solver, JSX text closers, JSX comments/fragments/partial diffs, opener attrs/await/void, and TSX satisfies/as attr termination', () => {
+        const makeDiff = (snippet, file = 'src/sse.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -1,1 +1,1 @@',
+            ...snippet.split('\n').map((line) => `+${line}`)
+        ].join('\n');
+
+        // 1. Carbon/Astra P1-1: O(log N) 3-counter delim solver on repeated cross-kind mismatches
+        const r33PerfCases = [
+            ['tsx (<span>[</span>) x4000', `headers["Cache-Control"]="no-cache";\n${'headers["X"] = (<span>[</span>);\n'.repeat(4000)}const s="text/event-stream";`, 'src/sse.tsx'],
+            ['tsx obj (<div>[</div>) x2000', `headers["Cache-Control"]="no-cache";\nconst o = {\n${'headers["X"] = (<div>[</div>);\n'.repeat(2000)}}\nconst s="text/event-stream";`, 'src/sse.tsx'],
+            ['js ([) x2000', `headers["Cache-Control"]="no-cache";\n${'headers["X"] = ( [ );\n'.repeat(2000)}const s="text/event-stream";`, 'src/sse.js'],
+            ['js [(] x2000', `headers["Cache-Control"]="no-cache";\n${'headers["X"] = [ ( ];\n'.repeat(2000)}const s="text/event-stream";`, 'src/sse.js'],
+            ['js {(} x2000', `headers["Cache-Control"]="no-cache";\n${'headers["X"] = { ( };\n'.repeat(2000)}const s="text/event-stream";`, 'src/sse.js']
+        ];
+        for (const [label, snippet, fp] of r33PerfCases) {
+            const t0 = Date.now();
+            detectHandRolledBoilerplate(snippet, fp);
+            assert.ok(Date.now() - t0 < 300, `R33 perf ${label} exceeded 300ms (${Date.now() - t0}ms)`);
+        }
+        assert.equal(
+            detectHandRolledBoilerplate('headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = ([a)] + "text/event-stream";', 'src/sse.js')[0]?.id,
+            'INV-LEGO-SSE'
+        );
+
+        // 2. Astra P1-2: literal JSX text closer inside enclosing call expression
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = choose(<span>]</span>, "text/event-stream");',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = choose(<span>}</span>, "text/event-stream");'
+        ]) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.jsx')[0]?.id, 'INV-LEGO-SSE', `.jsx R33 text-closer FN: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.tsx')[0]?.id, 'INV-LEGO-SSE', `.tsx R33 text-closer FN: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeDiff(snippet, 'src/sse.tsx'))[0]?.id, 'INV-LEGO-SSE', `diff R33 text-closer FN: ${snippet}`);
+        }
+
+        // 3. Astra P1-3: JSX comments must not expose commented-out code
+        const jsxComment = 'const v = <div><span>ok</span>{/* new pg.Pool() */}</div>;';
+        assert.deepEqual(detectHandRolledBoilerplate(jsxComment, 'src/db.jsx'), []);
+        assert.deepEqual(detectHandRolledBoilerplate(jsxComment, 'src/db.tsx'), []);
+        assert.deepEqual(detectHandRolledBoilerplate(makeDiff(jsxComment, 'src/db.tsx')), []);
+
+        // 4. Astra P1-4: fragment closing tag </> must not mask executable code
+        const jsxFragment = 'const v = <><span>ok</span>{render(new pg.Pool())}</>;';
+        assert.equal(detectHandRolledBoilerplate(jsxFragment, 'src/db.jsx')[0]?.id, 'INV-LEGO-DB');
+        assert.equal(detectHandRolledBoilerplate(jsxFragment, 'src/db.tsx')[0]?.id, 'INV-LEGO-DB');
+        assert.equal(detectHandRolledBoilerplate(makeDiff(jsxFragment, 'src/db.tsx'))[0]?.id, 'INV-LEGO-DB');
+
+        // 5. Astra P1-5: partial unified diff hunks without opening <main>
+        const partialDiff = (addedLine, file = 'src/page.tsx') => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            '@@ -9,4 +9,4 @@',
+            '   <p>hi</p>',
+            '     <hr />',
+            '-  </main>;',
+            `+${addedLine}`,
+            ' }'
+        ].join('\n');
+        for (const file of ['src/page.jsx', 'src/page.tsx']) {
+            assert.deepEqual(detectHandRolledBoilerplate(partialDiff('  </main>; // new pg.Pool()', file)), [], `${file} partial diff comment FP`);
+            assert.equal(detectHandRolledBoilerplate(partialDiff('  </main>; new pg.Pool(); // pool', file))[0]?.id, 'INV-LEGO-DB', `${file} partial diff code FN`);
+        }
+
+        // 6. Carbon P1-2: valid TSX opener attrs (comments, template literals, regexes) and await/void openers
+        const validTsxComments = [
+            'const el = <div /* ; */>ok</div> /* new pg.Pool() */;',
+            'const el = <div /* < */>ok</div> /* new pg.Pool() */;',
+            'const el = <div // x < y\n  className="a">ok</div> /* new pg.Pool() */;',
+            'const el = <div title={`a}b;c`}>ok</div> /* new pg.Pool() */;',
+            'const el = <div title={`a}b;c`}>ok</div> // new pg.Pool()',
+            'const el = <div onClick={() => /}/.test(x) && a < b}>ok</div> /* new pg.Pool() */;',
+            'const el = <Box<string> /* ; */ a="1">ok</Box> /* new pg.Pool() */;',
+            'async function f() { const a = [await <div>ok</div>,// new pg.Pool()\n 1]; }',
+            'const a = void <div>ok</div>+/* new pg.Pool() */1;',
+            'async function f() { const a = [await <g>ok</g>,/* new pg.Pool() */1]; }',
+            'async function f() { const a = (await <g>ok</g>)/* new pg.Pool() */; }',
+            'async function f() { const a = await <g>ok</g>+/* new pg.Pool() */1; }'
+        ];
+        for (const snippet of validTsxComments) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/db.tsx'), [], `.tsx R33 opener comment FP: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeDiff(snippet, 'src/db.tsx')), [], `diff R33 opener comment FP: ${snippet}`);
+        }
+
+        // 7. Astra P1-6 & Carbon Note: TSX satisfies/as assertions vs valid JSX boolean/as attrs
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = size\n<limit satisfies boolean ? "text/event-stream" : "text/plain";',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = size\n<limit as boolean ? "text/event-stream" : "text/plain";',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"] = a\n<b<c> d-e as number ? "text/event-stream" : "text/plain";'
+        ]) {
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.tsx')[0]?.id, 'INV-LEGO-SSE', `.tsx R33 tsx-assert FN: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeDiff(snippet, 'src/sse.tsx'))[0]?.id, 'INV-LEGO-SSE', `diff R33 tsx-assert FN: ${snippet}`);
+        }
+        for (const snippet of [
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]="text/plain"\n<Box as="section">{"text/event-stream"}</Box>;',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]="text/plain"\n<Box disabled autoFocus>{"text/event-stream"}</Box>;',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]="text/plain"\n<Box disabled autoFocus /> + "text/event-stream";',
+            'headers["Cache-Control"]="no-cache";\nheaders["Content-Type"]="text/plain"\n<Box disabled {...props}>{"text/event-stream"}</Box>;'
+        ]) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.tsx'), [], `.tsx R33 jsx-attr FP: ${snippet}`);
+        }
+    });
 });
 
 

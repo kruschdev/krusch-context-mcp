@@ -123,7 +123,7 @@ function scanJsxAttrNameEnd(str, startIdx, len = str.length) {
     return idx;
 }
 
-function buildBalancedDelimMap(src) {
+function buildBalancedDelimMap(src, allowJsx = false) {
     const closeByOpen = new Map();
     const stack = [];
     for (let i = 0; i < src.length; i += 1) {
@@ -141,7 +141,7 @@ function buildBalancedDelimMap(src) {
                 ) {
                     stack.pop();
                     closeByOpen.set(topIdx, i);
-                } else {
+                } else if (!allowJsx) {
                     stack.length = 0;
                 }
             }
@@ -150,66 +150,78 @@ function buildBalancedDelimMap(src) {
     return { closeByOpen, unclosedInfo: null };
 }
 
-function buildSingleDelimCloseMap(src, openCh, closeCh) {
-    const map = new Map();
-    const stack = [];
-    for (let i = 0; i < src.length; i += 1) {
-        const ch = src[i];
-        if (ch === openCh) {
-            stack.push(i);
-        } else if (ch === closeCh && stack.length > 0) {
-            map.set(stack.pop(), i);
-        }
+function firstAtOrAfter(arr, targetIdx) {
+    if (!arr || arr.length === 0) return -1;
+    if (arr[arr.length - 1] < targetIdx) return -1;
+    let lo = 0;
+    let hi = arr.length - 1;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (arr[mid] < targetIdx) lo = mid + 1;
+        else hi = mid;
     }
-    return map;
-}
-
-function buildNextUnmatchedClose(src, openCh, closeCh) {
-    const n = src.length;
-    const nextDrop = new Int32Array(n).fill(-1);
-    const balArr = new Int32Array(n + 1);
-    const buckets = new Map();
-    let bal = 0;
-    for (let j = 0; j < n; j += 1) {
-        let arr = buckets.get(bal);
-        if (!arr) {
-            arr = [];
-            buckets.set(bal, arr);
-        }
-        arr.push(j);
-        const ch = src[j];
-        if (ch === openCh) {
-            bal += 1;
-        } else if (ch === closeCh) {
-            bal -= 1;
-            const dropArr = buckets.get(bal + 1);
-            if (dropArr) {
-                for (let k = 0; k < dropArr.length; k += 1) {
-                    nextDrop[dropArr[k]] = j;
-                }
-                buckets.delete(bal + 1);
-            }
-        }
-        balArr[j + 1] = bal;
-    }
-    return { nextDrop, bal: balArr };
+    return arr[lo];
 }
 
 function getUnclosedDelimInfo(src, delimInfo) {
     if (!delimInfo.unclosedInfo) {
-        const pInfo = buildNextUnmatchedClose(src, '(', ')');
-        const bInfo = buildNextUnmatchedClose(src, '[', ']');
-        const cInfo = buildNextUnmatchedClose(src, '{', '}');
+        const n = src.length;
+        const pBal = new Int32Array(n + 1);
+        const bBal = new Int32Array(n + 1);
+        const cBal = new Int32Array(n + 1);
+        const pCloseByBal = new Map();
+        const bCloseByBal = new Map();
+        const cCloseByBal = new Map();
+        const tripleCloseByBal = new Map();
+        let p = 0;
+        let b = 0;
+        let c = 0;
+        for (let j = 0; j < n; j += 1) {
+            const ch = src[j];
+            let closed = false;
+            if (ch === '(') {
+                p += 1;
+            } else if (ch === ')') {
+                p -= 1;
+                closed = true;
+                let arr = pCloseByBal.get(p);
+                if (!arr) { arr = []; pCloseByBal.set(p, arr); }
+                arr.push(j);
+            } else if (ch === '[') {
+                b += 1;
+            } else if (ch === ']') {
+                b -= 1;
+                closed = true;
+                let arr = bCloseByBal.get(b);
+                if (!arr) { arr = []; bCloseByBal.set(b, arr); }
+                arr.push(j);
+            } else if (ch === '{') {
+                c += 1;
+            } else if (ch === '}') {
+                c -= 1;
+                closed = true;
+                let arr = cCloseByBal.get(c);
+                if (!arr) { arr = []; cCloseByBal.set(c, arr); }
+                arr.push(j);
+            }
+            pBal[j + 1] = p;
+            bBal[j + 1] = b;
+            cBal[j + 1] = c;
+            if (closed) {
+                const key = `${p},${b},${c}`;
+                let arr = tripleCloseByBal.get(key);
+                if (!arr) { arr = []; tripleCloseByBal.set(key, arr); }
+                arr.push(j);
+            }
+        }
         delimInfo.unclosedInfo = {
-            pClose: buildSingleDelimCloseMap(src, '(', ')'),
-            bClose: buildSingleDelimCloseMap(src, '[', ']'),
-            cClose: buildSingleDelimCloseMap(src, '{', '}'),
-            pNextDrop: pInfo.nextDrop,
-            bNextDrop: bInfo.nextDrop,
-            cNextDrop: cInfo.nextDrop,
-            pBal: pInfo.bal,
-            bBal: bInfo.bal,
-            cBal: cInfo.bal
+            pBal,
+            bBal,
+            cBal,
+            pCloseByBal,
+            bCloseByBal,
+            cCloseByBal,
+            tripleCloseByBal
         };
     }
     return delimInfo.unclosedInfo;
@@ -230,7 +242,8 @@ function hasOpenTagInRange(openPositionsByTag, tagName, minExclusive, maxExclusi
 }
 
 const DEFINITE_JSX_PREFIX_KEYWORDS = new Set([
-    'return', 'throw', 'case', 'else', 'do', 'typeof', 'delete', 'in', 'instanceof'
+    'return', 'throw', 'case', 'else', 'do', 'typeof', 'delete', 'in', 'instanceof',
+    'await', 'void', 'yield'
 ]);
 
 function isDefiniteJsxOpener(src, ltIdx) {
@@ -326,117 +339,40 @@ function buildFlagsOnlyOpenTagIndex(src) {
     return openPositionsByTag;
 }
 
-function peekJsxOpenerTagName(text, ltIdx, jsxGenericArgsCache, budgetRef) {
-    const len = text.length;
-    if (ltIdx < 0 || ltIdx + 1 >= len || text[ltIdx] !== '<') return null;
-    if (text[ltIdx + 1] === '>') return '';
-    if (!isIdentStartAt(text, ltIdx + 1)) return null;
-    const firstCode = text.charCodeAt(ltIdx + 1);
-    const firstStep =
-        firstCode >= 0xD800 && firstCode <= 0xDBFF &&
-        ltIdx + 2 < len &&
-        text.charCodeAt(ltIdx + 2) >= 0xDC00 && text.charCodeAt(ltIdx + 2) <= 0xDFFF
-            ? 2
-            : 1;
-    const tEnd = scanJsxNameEnd(text, ltIdx + 1 + firstStep, len, true);
-    const tagName = text.slice(ltIdx + 1, tEnd);
-    const chAfter = tEnd < len ? text[tEnd] : '';
-    if (chAfter === '>') return tagName;
-    const scanAttrs = (startPos) => {
-        let scan = startPos;
-        let attrBraceDepth = 0;
-        while (scan < len && budgetRef.remaining > 0) {
-            const sc = text[scan];
-            if (sc === "'" || sc === '"') {
-                const quote = sc;
-                scan += 1;
-                budgetRef.remaining -= 1;
-                while (scan < len && budgetRef.remaining > 0) {
-                    if (text[scan] === '\\' && scan + 1 < len) {
-                        scan += 2;
-                        budgetRef.remaining -= 2;
-                        continue;
-                    }
-                    const qCh = text[scan];
-                    scan += 1;
-                    budgetRef.remaining -= 1;
-                    if (qCh === quote) break;
-                }
-                continue;
-            }
-            if (sc === '{') {
-                attrBraceDepth += 1;
-            } else if (sc === '}' && attrBraceDepth > 0) {
-                attrBraceDepth -= 1;
-            } else if (attrBraceDepth === 0) {
-                if (sc === ';' || sc === '<') return null;
-                if (sc === '>') {
-                    return text[scan - 1] !== '/' ? tagName : null;
-                }
-            }
-            scan += 1;
-            budgetRef.remaining -= 1;
-        }
-        return null;
-    };
-    if (chAfter === '<' && text[tEnd + 1] !== '<') {
-        const closeTypeG = findJsxGenericArgsEnd(text, tEnd, jsxGenericArgsCache);
-        if (closeTypeG <= tEnd) return null;
-        let afterTypeG = closeTypeG + 1;
-        while (afterTypeG < len && /\s/.test(text[afterTypeG])) afterTypeG += 1;
-        if (text[afterTypeG] === '>') return tagName;
-        if (afterTypeG === closeTypeG + 1) return null;
-        return scanAttrs(afterTypeG);
-    }
-    if (/\s/.test(chAfter)) {
-        let firstAttr = tEnd;
-        while (firstAttr < len && /\s/.test(text[firstAttr])) firstAttr += 1;
-        if (text[firstAttr] === '>') return tagName;
-        return scanAttrs(firstAttr);
-    }
-    return null;
-}
-
-function hasValidJsxAttrAt(src, attrStart, len, openerIdx, matchedBareJsxOpeners) {
-    if (attrStart >= len || !isIdentStartAt(src, attrStart)) return false;
-    const code = src.charCodeAt(attrStart);
-    const step =
-        code >= 0xD800 && code <= 0xDBFF &&
-        attrStart + 1 < len &&
-        src.charCodeAt(attrStart + 1) >= 0xDC00 && src.charCodeAt(attrStart + 1) <= 0xDFFF
-            ? 2
-            : 1;
-    const attrEnd = scanJsxAttrNameEnd(src, attrStart + step, len);
-    const attrWord = src.slice(attrStart, attrEnd);
-    let afterAttr = attrEnd;
-    while (afterAttr < len && /\s/.test(src[afterAttr])) afterAttr += 1;
-    const aaCh = afterAttr < len ? src[afterAttr] : '';
-    const isAttrEq = aaCh === '=' && src[afterAttr + 1] !== '=' && src[afterAttr + 1] !== '>';
-    if (attrWord === 'in' || attrWord === 'instanceof') {
-        return isAttrEq;
-    }
-    if (isAttrEq || (aaCh === '/' && src[afterAttr + 1] === '>') || aaCh === '{') {
-        return true;
-    }
-    if (aaCh === '>') {
-        return Boolean(matchedBareJsxOpeners && matchedBareJsxOpeners.has(openerIdx));
-    }
-    if (afterAttr > attrEnd && isIdentStartAt(src, afterAttr)) {
-        const nextCode = src.charCodeAt(afterAttr);
-        const nextStep =
-            nextCode >= 0xD800 && nextCode <= 0xDBFF &&
-            afterAttr + 1 < len &&
-            src.charCodeAt(afterAttr + 1) >= 0xDC00 && src.charCodeAt(afterAttr + 1) <= 0xDFFF
+function hasValidJsxAttrAt(src, attrStart, len, openerIdx, matchedBareJsxOpeners, allowTsGenerics = false) {
+    let pos = attrStart;
+    while (pos < len && isIdentStartAt(src, pos)) {
+        const code = src.charCodeAt(pos);
+        const step =
+            code >= 0xD800 && code <= 0xDBFF &&
+            pos + 1 < len &&
+            src.charCodeAt(pos + 1) >= 0xDC00 && src.charCodeAt(pos + 1) <= 0xDFFF
                 ? 2
                 : 1;
-        const nextEnd = scanJsxAttrNameEnd(src, afterAttr + nextStep, len);
-        const nextWord = src.slice(afterAttr, nextEnd);
-        if (nextWord === 'in' || nextWord === 'instanceof') {
-            let eqPeek = nextEnd;
-            while (eqPeek < len && /\s/.test(src[eqPeek])) eqPeek += 1;
-            return eqPeek < len && src[eqPeek] === '=' && src[eqPeek + 1] !== '=' && src[eqPeek + 1] !== '>';
+        const attrEnd = scanJsxAttrNameEnd(src, pos + step, len);
+        const attrWord = src.slice(pos, attrEnd);
+        let afterAttr = attrEnd;
+        while (afterAttr < len && /\s/.test(src[afterAttr])) afterAttr += 1;
+        const aaCh = afterAttr < len ? src[afterAttr] : '';
+        const isAttrEq = aaCh === '=' && src[afterAttr + 1] !== '=' && src[afterAttr + 1] !== '>';
+        const isForbiddenBareKw =
+            attrWord === 'in' ||
+            attrWord === 'instanceof' ||
+            (allowTsGenerics && (attrWord === 'as' || attrWord === 'satisfies'));
+        if (isForbiddenBareKw) {
+            return isAttrEq;
         }
-        return true;
+        if (isAttrEq || (aaCh === '/' && src[afterAttr + 1] === '>') || aaCh === '{') {
+            return true;
+        }
+        if (aaCh === '>') {
+            return Boolean(matchedBareJsxOpeners && matchedBareJsxOpeners.has(openerIdx));
+        }
+        if (afterAttr > attrEnd && isIdentStartAt(src, afterAttr)) {
+            pos = afterAttr;
+            continue;
+        }
+        return false;
     }
     return false;
 }
@@ -515,8 +451,7 @@ function matchClosingTagJsRegexEnd(src, openLtIdx, cEnd, allowTsGenerics, scanCa
         delimInfo = null,
         openStacks = null,
         curCloseTagName = '',
-        hasOpenTag = false,
-        unstrippedComments = false
+        hasOpenTag = false
     } = opts;
     let entry = suffixCache.get(regexEnd);
     if (!entry) {
@@ -634,12 +569,6 @@ function matchClosingTagJsRegexEnd(src, openLtIdx, cEnd, allowTsGenerics, scanCa
         const openStackLen = openStacks ? (openStacks.get(entry.closeTagName)?.length || 0) : 0;
         const remainingOpenForCloseTag = openStackLen - (entry.closeTagName === curCloseTagName ? 1 : 0);
         if (remainingOpenForCloseTag > 0 || hasOpenTagInRange(openPositionsByTag, entry.closeTagName, cEnd, entry.closeSlash)) {
-            return -1;
-        }
-    }
-    if (unstrippedComments && hasOpenTag) {
-        const nextAfterSlash = src[entry.closeSlash + 1];
-        if ((nextAfterSlash === '*' || nextAfterSlash === '/') && (entry.closeSlash === cEnd + 1 || /[\s;]/.test(src[entry.closeSlash - 1]))) {
             return -1;
         }
     }
@@ -833,12 +762,6 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
     let lastWordPrevWasIdent = false;
     let lastWordWasForOf = false;
     const regexScanCache = createJsRegexScanCache();
-    const jsxOpenStacks = allowJsx && !isPython ? new Map() : null;
-    const closeRegexSuffixCache = allowJsx && !isPython ? createCloseTagRegexSuffixCache() : null;
-    const jsxGenericArgsCache = allowJsx && !isPython ? createJsxGenericArgsCache() : null;
-    const attrBudget = allowJsx && !isPython ? { remaining: Math.max(65536, len * 2) } : null;
-    let lazyDelimInfo = null;
-    let lazyOpenPositionsByTag = null;
 
     const templateBraceStack = [];
 
@@ -995,36 +918,7 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
         const jsxCloseTagInfo = isAfterSingleLt && ch === '/' ? findSyntacticJsxCloseTagEnd(text, i - 1) : null;
         if (jsxCloseTagInfo) {
             flushWord();
-            const { cEnd, tagName } = jsxCloseTagInfo;
-            const stack = jsxOpenStacks.get(tagName);
-            const topEntry = stack && stack.length > 0 ? stack[stack.length - 1] : null;
-            let matchedRxEnd = -1;
-            if (!(topEntry && topEntry.definite) && tryScanJsRegex(text, i, regexScanCache) > cEnd) {
-                if (!lazyDelimInfo) lazyDelimInfo = buildBalancedDelimMap(text);
-                if (!lazyOpenPositionsByTag) lazyOpenPositionsByTag = buildFlagsOnlyOpenTagIndex(text);
-                matchedRxEnd = matchClosingTagJsRegexEnd(text, i - 1, cEnd, allowTsPostfixBang, regexScanCache, closeRegexSuffixCache, {
-                    openPositionsByTag: lazyOpenPositionsByTag,
-                    delimInfo: lazyDelimInfo,
-                    openStacks: jsxOpenStacks,
-                    curCloseTagName: tagName,
-                    hasOpenTag: Boolean(topEntry),
-                    unstrippedComments: true
-                });
-            }
-            if (matchedRxEnd > cEnd) {
-                out += text.slice(i, matchedRxEnd);
-                lastSigChar = '"';
-                lastSigWasIdent = false;
-                lastSigWasPostfixBang = false;
-                sawNewlineSinceSig = false;
-                lastCloseParenWasControl = false;
-                lastWord = '';
-                prevNonWsWord = '';
-                lastWordWasForOf = false;
-                i = matchedRxEnd;
-                continue;
-            }
-            if (topEntry) stack.pop();
+            const { cEnd } = jsxCloseTagInfo;
             out += text.slice(i, cEnd + 1);
             lastSigChar = '"';
             lastSigWasIdent = false;
@@ -1284,17 +1178,6 @@ function stripCodeComments(source = '', { isPython = false, allowTsPostfixBang =
         if (/\s/.test(ch)) {
             if (isLineTerminatorCh(ch)) sawNewlineSinceSig = true;
         } else {
-        if (allowJsx && !isPython && ch === '<') {
-            const openedTag = peekJsxOpenerTagName(text, i, jsxGenericArgsCache, attrBudget);
-            if (openedTag !== null) {
-                let stack = jsxOpenStacks.get(openedTag);
-                if (!stack) {
-                    stack = [];
-                    jsxOpenStacks.set(openedTag, stack);
-                }
-                stack.push({ definite: isDefiniteJsxOpener(text, i) });
-            }
-        }
         if (!isPython && parenStack.length > 0) {
                 const topParen = parenStack[parenStack.length - 1];
                 if (ch === '{') topParen.braceDepth += 1;
@@ -1346,12 +1229,6 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
     let lastWordWasForOf = false;
     const templateBraceStack = [];
     const regexScanCache = createJsRegexScanCache();
-    const jsxOpenStacks = allowJsx && !isPython ? new Map() : null;
-    const closeRegexSuffixCache = allowJsx && !isPython ? createCloseTagRegexSuffixCache() : null;
-    const jsxGenericArgsCache = allowJsx && !isPython ? createJsxGenericArgsCache() : null;
-    const attrBudget = allowJsx && !isPython ? { remaining: Math.max(65536, len * 2) } : null;
-    let lazyDelimInfo = null;
-    let lazyOpenPositionsByTag = null;
 
     const isAtForTopLevel = () => {
         if (parenStack.length === 0) return false;
@@ -1465,38 +1342,7 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
         const jsxCloseTagInfo = isAfterSingleLt && ch === '/' ? findSyntacticJsxCloseTagEnd(text, i - 1) : null;
         if (jsxCloseTagInfo) {
             flushWord();
-            const { cEnd, tagName } = jsxCloseTagInfo;
-            const stack = jsxOpenStacks.get(tagName);
-            const topEntry = stack && stack.length > 0 ? stack[stack.length - 1] : null;
-            let matchedRxEnd = -1;
-            if (!(topEntry && topEntry.definite) && tryScanJsRegex(text, i, regexScanCache) > cEnd) {
-                if (!lazyDelimInfo) lazyDelimInfo = buildBalancedDelimMap(text);
-                if (!lazyOpenPositionsByTag) lazyOpenPositionsByTag = buildFlagsOnlyOpenTagIndex(text);
-                matchedRxEnd = matchClosingTagJsRegexEnd(text, i - 1, cEnd, allowTsPostfixBang, regexScanCache, closeRegexSuffixCache, {
-                    openPositionsByTag: lazyOpenPositionsByTag,
-                    delimInfo: lazyDelimInfo,
-                    openStacks: jsxOpenStacks,
-                    curCloseTagName: tagName,
-                    hasOpenTag: Boolean(topEntry),
-                    unstrippedComments: false
-                });
-            }
-            if (matchedRxEnd > cEnd) {
-                let closeSlash = matchedRxEnd - 1;
-                while (closeSlash > i + 1 && text[closeSlash] !== '/') closeSlash -= 1;
-                out += '/' + ' '.repeat(Math.max(0, closeSlash - i - 1)) + text.slice(closeSlash, matchedRxEnd);
-                lastSigChar = '"';
-                lastSigWasIdent = false;
-                lastSigWasPostfixBang = false;
-                sawNewlineSinceSig = false;
-                lastCloseParenWasControl = false;
-                lastWord = '';
-                prevNonWsWord = '';
-                lastWordWasForOf = false;
-                i = matchedRxEnd;
-                continue;
-            }
-            if (topEntry) stack.pop();
+            const { cEnd } = jsxCloseTagInfo;
             out += text.slice(i, cEnd + 1);
             lastSigChar = '"';
             lastSigWasIdent = false;
@@ -1803,17 +1649,6 @@ function maskStringLiterals(source = '', { isPython = false, keepQuotedStrings =
         if (/\s/.test(ch)) {
             if (isLineTerminatorCh(ch)) sawNewlineSinceSig = true;
         } else {
-        if (allowJsx && !isPython && ch === '<') {
-            const openedTag = peekJsxOpenerTagName(text, i, jsxGenericArgsCache, attrBudget);
-            if (openedTag !== null) {
-                let stack = jsxOpenStacks.get(openedTag);
-                if (!stack) {
-                    stack = [];
-                    jsxOpenStacks.set(openedTag, stack);
-                }
-                stack.push({ definite: isDefiniteJsxOpener(text, i) });
-            }
-        }
         if (!isPython && parenStack.length > 0) {
                 const topParen = parenStack[parenStack.length - 1];
                 if (ch === '{') topParen.braceDepth += 1;
@@ -3070,58 +2905,22 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                 }
                 if (pDepth === 0 && bDepth === 0 && cDepth === 0) {
                     const u = getUnclosedDelimInfo(maskedSource, delimInfo);
+                    const p0 = u.pBal[i];
+                    const b0 = u.bBal[i];
+                    const c0 = u.cBal[i];
                     const pickMin = (a, b) => (a >= 0 && (b < 0 || a < b)) ? a : b;
-                    if (ch === '(') {
-                        if (!u.pClose.has(i)) {
-                            const firstStop = pickMin(u.bNextDrop[i], u.cNextDrop[i]);
-                            return finishAt(firstStop >= 0 ? firstStop : len);
-                        }
-                        const pEnd = u.pClose.get(i);
-                        const earlyB = (u.bNextDrop[i] >= 0 && u.bNextDrop[i] < pEnd) ? u.bNextDrop[i] : -1;
-                        const earlyC = (u.cNextDrop[i] >= 0 && u.cNextDrop[i] < pEnd) ? u.cNextDrop[i] : -1;
-                        const earlyStop = pickMin(earlyB, earlyC);
-                        if (earlyStop >= 0) return finishAt(earlyStop);
-                        bDepth = u.bBal[pEnd + 1] - u.bBal[i];
-                        cDepth = u.cBal[pEnd + 1] - u.cBal[i];
-                        lastNonWsIdx = pEnd;
-                        nonBangNonWsIdx = pEnd;
-                        i = pEnd + 1;
+                    const pUnder = firstAtOrAfter(u.pCloseByBal.get(p0 - 1), i + 1);
+                    const bUnder = firstAtOrAfter(u.bCloseByBal.get(b0 - 1), i + 1);
+                    const cUnder = firstAtOrAfter(u.cCloseByBal.get(c0 - 1), i + 1);
+                    const stopPos = pickMin(pUnder, pickMin(bUnder, cUnder));
+                    const zeroPos = firstAtOrAfter(u.tripleCloseByBal.get(`${p0},${b0},${c0}`), i + 1);
+                    if (zeroPos >= 0 && (stopPos < 0 || zeroPos < stopPos)) {
+                        lastNonWsIdx = zeroPos;
+                        nonBangNonWsIdx = zeroPos;
+                        i = zeroPos + 1;
                         continue;
                     }
-                    if (ch === '[') {
-                        if (!u.bClose.has(i)) {
-                            const firstStop = pickMin(u.pNextDrop[i], u.cNextDrop[i]);
-                            return finishAt(firstStop >= 0 ? firstStop : len);
-                        }
-                        const bEnd = u.bClose.get(i);
-                        const earlyP = (u.pNextDrop[i] >= 0 && u.pNextDrop[i] < bEnd) ? u.pNextDrop[i] : -1;
-                        const earlyC = (u.cNextDrop[i] >= 0 && u.cNextDrop[i] < bEnd) ? u.cNextDrop[i] : -1;
-                        const earlyStop = pickMin(earlyP, earlyC);
-                        if (earlyStop >= 0) return finishAt(earlyStop);
-                        pDepth = u.pBal[bEnd + 1] - u.pBal[i];
-                        cDepth = u.cBal[bEnd + 1] - u.cBal[i];
-                        lastNonWsIdx = bEnd;
-                        nonBangNonWsIdx = bEnd;
-                        i = bEnd + 1;
-                        continue;
-                    }
-                    if (ch === '{') {
-                        if (!u.cClose.has(i)) {
-                            const firstStop = pickMin(u.pNextDrop[i], u.bNextDrop[i]);
-                            return finishAt(firstStop >= 0 ? firstStop : len);
-                        }
-                        const cEnd = u.cClose.get(i);
-                        const earlyP = (u.pNextDrop[i] >= 0 && u.pNextDrop[i] < cEnd) ? u.pNextDrop[i] : -1;
-                        const earlyB = (u.bNextDrop[i] >= 0 && u.bNextDrop[i] < cEnd) ? u.bNextDrop[i] : -1;
-                        const earlyStop = pickMin(earlyP, earlyB);
-                        if (earlyStop >= 0) return finishAt(earlyStop);
-                        pDepth = u.pBal[cEnd + 1] - u.pBal[i];
-                        bDepth = u.bBal[cEnd + 1] - u.bBal[i];
-                        lastNonWsIdx = cEnd;
-                        nonBangNonWsIdx = cEnd;
-                        i = cEnd + 1;
-                        continue;
-                    }
+                    return finishAt(stopPos >= 0 ? stopPos : len);
                 }
             }
             if (ch === '(') pDepth += 1;
@@ -3345,7 +3144,7 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                                     const gNext = afterG < len ? maskedSource[afterG] : '';
                                     const hasValidAttr =
                                         afterG > closeTypeG + 1 &&
-                                        hasValidJsxAttrAt(maskedSource, afterG, len, peek, matchedBareJsxOpeners);
+                                        hasValidJsxAttrAt(maskedSource, afterG, len, peek, matchedBareJsxOpeners, allowTsGenerics);
                                     ltContinues = !(
                                         (gNext === '/' && maskedSource[afterG + 1] === '>') ||
                                         gNext === '{' ||
@@ -3364,7 +3163,7 @@ function findAssignmentEnd(maskedSource, startIdx, cleanSource = maskedSource, a
                                 } else if (aCh === '{' || (aCh === '/' && maskedSource[aStart + 1] === '>')) {
                                     ltContinues = false;
                                 } else if (isIdentStartAt(maskedSource, aStart)) {
-                                    ltContinues = !hasValidJsxAttrAt(maskedSource, aStart, len, peek, matchedBareJsxOpeners);
+                                    ltContinues = !hasValidJsxAttrAt(maskedSource, aStart, len, peek, matchedBareJsxOpeners, allowTsGenerics);
                                 } else {
                                     ltContinues = true;
                                 }
@@ -4426,7 +4225,7 @@ function hasExecutableSseHeaderBoilerplate(maskedSurviving, cleanSurviving, adde
 
     // 4. Indexed header assignments (supports multiline balanced delimiters & backslash continuations)
     const lastGtIdx = allowTsGenerics ? maskedSurviving.lastIndexOf('>') : -1;
-    const delimInfo = buildBalancedDelimMap(maskedSurviving);
+    const delimInfo = buildBalancedDelimMap(maskedSurviving, allowJsx);
     const closeRegexScanCache = createJsRegexScanCache();
     const closeRegexSuffixCache = createCloseTagRegexSuffixCache();
     const jsxGenericArgsCache = createJsxGenericArgsCache(delimInfo);
