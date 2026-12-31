@@ -1426,6 +1426,58 @@ test('Lego Boilerplate Guard (INV-LEGO-01..06)', async (t) => {
             assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R13 FP failed: ${snippet}`);
         }
     });
+
+    await t.test('21. R14-L1 regressions: nested generic commas in delimStack, cDepth-scoped class property types, runtime ?./~ operators, and zero-arg generic calls', () => {
+        const makeTsDiff = (snippet) => [
+            'diff --git a/src/sse.ts b/src/sse.ts',
+            '--- a/src/sse.ts',
+            '+++ b/src/sse.ts',
+            '@@ -1,1 +1,1 @@',
+            `+${snippet}`
+        ].join('\n');
+
+        const mustFlag = [
+            // Carbon P1-1 & Astra P1-1: nested generic comma inside parenthesized conditional type in Headers tuple
+            'new Headers([["Content-Type", "text/event-stream"], ["Cache-Control", read<(T extends Record<string, unknown> ? A : B), string>(cfg)]]);',
+            // Control: runtime ternary after nested generic inside paren
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (Record<T extends U ? A : B, string>, fast ? 0 : 1)>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Astra P1-2: dynamic logical cache value with definitive runtime syntax
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (cfg?.ttl)>(0) && cfg.policy || fallback, "Content-Type", "text/event-stream"]);',
+            // Astra P1-3: assertion exemption must not suppress genuine MIME header when preceding expr has runtime syntax
+            'res.writeHead(200, ["X", a<b, "Content-Type", (cfg?.ttl)>(0) as number && "text/event-stream" || "text/plain", "Cache-Control", "no-cache"]);',
+            'res.writeHead(200, ["X", a<b, "Content-Type", (cfg?.ttl)>(0) satisfies number && "text/event-stream" || "text/plain", "Cache-Control", "no-cache"]);',
+            // Astra P1-4: runtime bitwise complement / logical NOT
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (~Disabled & Active)>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", a<b, "Cache-Control", (!Disabled & Active)>(0) ? "no-cache" : "public", "Content-Type", "text/event-stream"]);',
+            // Astra P1-5: zero-arg generic call preserves real header alignment
+            'res.writeHead(200, ["X", read<Config, T, "Cache-Control", Policy>() ? "yes" : "no", "Content-Type", "text/event-stream", "Cache-Control", "no-cache"]);'
+        ];
+        for (const snippet of mustFlag) {
+            assert.equal(detectHandRolledBoilerplate(snippet, '')[0]?.id, 'INV-LEGO-SSE', `raw R14 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(snippet, 'src/sse.ts')[0]?.id, 'INV-LEGO-SSE', `.ts R14 FN failed: ${snippet}`);
+            assert.equal(detectHandRolledBoilerplate(makeTsDiff(snippet))[0]?.id, 'INV-LEGO-SSE', `ts diff R14 FN failed: ${snippet}`);
+        }
+
+        const mustPass = [
+            // Carbon P1-1: nested generic comma inside parenthesized conditional type
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", (T extends Record<string, unknown> ? string : number)>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", ((T extends Map<K, V> ? A : B))>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", (T extends Pick<A, B> ? C : D)>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", (Record<T extends U ? A : B, string>)>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            // Carbon P1-2: cDepth-scoped `class` property names in conditional types
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", T extends { class: string } ? "a" : "b">(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", T extends { a: 1 } ? { class: string } : { b: 2 }>(cfg) ? "yes" : "no", "Content-Type", "text/event-stream"]);',
+            // Mapped-type `as` inside `{...}` flat-array control
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", { [K in keyof T as string]: number }>(cfg), "Content-Type", "text/event-stream"]);',
+            // Astra P1-5: zero-arg generic call cannot be a JS comparison operand
+            'res.writeHead(200, ["X", read<Config, "Cache-Control", Policy>() ? "yes" : "no", "Content-Type", "text/event-stream"]);'
+        ];
+        for (const snippet of mustPass) {
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, ''), [], `raw R14 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(snippet, 'src/sse.ts'), [], `.ts R14 FP failed: ${snippet}`);
+            assert.deepEqual(detectHandRolledBoilerplate(makeTsDiff(snippet)), [], `ts diff R14 FP failed: ${snippet}`);
+        }
+    });
 });
 
 

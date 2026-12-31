@@ -959,6 +959,24 @@ const TS_UNION_INTERSECT_TYPE_RE = /(?:(?<![.$\w])(?:string|number|boolean|unkno
 const QUOTED_LITERAL_RE = /^(?:"[^"]*"|'[^']*'|`[^`]*`)$/;
 const PAREN_QUOTED_LITERAL_RE = /^\(\s*(?:"[^"]*"|'[^']*'|`[^`]*`)\s*\)$/;
 
+function stripBraceBodies(maskedStr) {
+    let out = '';
+    let depth = 0;
+    for (let i = 0; i < maskedStr.length; i++) {
+        const ch = maskedStr[i];
+        if (ch === '{') {
+            if (depth === 0) out += '{';
+            depth += 1;
+        } else if (ch === '}') {
+            if (depth > 0) depth -= 1;
+            if (depth === 0) out += '}';
+        } else if (depth === 0) {
+            out += ch;
+        }
+    }
+    return out;
+}
+
 function isDefinitelyTsTypeArg(arg) {
     let m = arg.masked.trim();
     let c = arg.clean.trim();
@@ -968,13 +986,14 @@ function isDefinitelyTsTypeArg(arg) {
             c = c.slice(1, -1).trim();
         }
     }
-    if (m.startsWith('{') || m.startsWith('[') || m.includes('?.')) return false;
+    if (m.startsWith('{') || m.startsWith('[') || m.includes('?.') || m.includes('~') || m.includes('^')) return false;
+    const mTop = stripBraceBodies(m);
     return (
         TS_PRIMITIVE_TYPE_RE.test(c) ||
         TS_DEFINITE_TYPE_PREFIX_RE.test(m) ||
         TS_UTILITY_GENERIC_RE.test(m) ||
         TS_INDEXED_TYPE_RE.test(m) ||
-        (!/(?<![.$\w])class(?![\w$])/.test(m) && /(?<![.$\w])extends(?![\w$])/.test(m) && m.includes('?')) ||
+        (!/(?<![.$\w])class(?![\w$])/.test(mTop) && /(?<![.$\w])extends(?![\w$])/.test(mTop) && mTop.includes('?')) ||
         m.includes('=>') ||
         TS_UNION_INTERSECT_TYPE_RE.test(m)
     );
@@ -1023,6 +1042,12 @@ function hasSwallowedRuntimeSseBoundary(topArgs, contextKind, masked, clean, ope
         return false;
     }
     if (topArgs.length < 3) return false;
+    if (nextIdx < masked.length && masked[nextIdx] === '(') {
+        const closeP = findMatchingDelim(masked, nextIdx, '(', ')');
+        if (closeP > nextIdx && masked[closeP] === ')' && !masked.slice(nextIdx + 1, closeP).trim()) {
+            return false;
+        }
+    }
 
     const classifySseKey = (cleanArg) => {
         if (!QUOTED_LITERAL_RE.test(cleanArg)) return null;
@@ -1166,6 +1191,10 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
     for (let i = openIdx + 1; i < masked.length; i++) {
         const ch = masked[i];
         if (/\s/.test(ch)) continue;
+        if (!isOptionalGenericCall && cDepth === 0) {
+            if (ch === '~' || ch === '^' || ch === '!') return -1;
+            if (ch === '?' && masked[i + 1] === '.') return -1;
+        }
         if (
             !isOptionalGenericCall &&
             cDepth === 0 &&
@@ -1189,7 +1218,7 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
             let peek = i + kwLen;
             while (peek < masked.length && /\s/.test(masked[peek])) peek += 1;
             const afterKw = peek < masked.length ? masked[peek] : '';
-            if (afterKw && !':,)?]>'.includes(afterKw)) {
+            if (afterKw && !':,)?]>|&'.includes(afterKw)) {
                 return -1;
             }
         }
@@ -1220,7 +1249,7 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
                 while (peek < masked.length && /\s/.test(masked[peek])) peek += 1;
                 const nextAfterQ = peek < masked.length ? masked[peek] : '';
                 const isOptionalToken =
-                    nextAfterQ === ':' || nextAfterQ === ',' || nextAfterQ === ')' || nextAfterQ === ']' || nextAfterQ === '.';
+                    nextAfterQ === ':' || nextAfterQ === ',' || nextAfterQ === ')' || nextAfterQ === ']';
                 if (!isOptionalToken && !delimStack[delimStack.length - 1].hasExtends) {
                     return -1;
                 }
@@ -1269,27 +1298,33 @@ function findBalancedTsGenericClose(masked, clean, openIdx, contextKind = 'call'
         }
         else if (ch === ')') {
             if (pDepth === 0) return -1;
-            if (delimStack.length > 0 && delimStack[delimStack.length - 1].kind === '(') delimStack.pop();
+            if (delimStack.length === 0 || delimStack[delimStack.length - 1].kind !== '(') return -1;
+            delimStack.pop();
             pDepth -= 1;
         } else if (ch === '[') {
             delimStack.push({ kind: '[', hasExtends: false });
             bDepth += 1;
         } else if (ch === ']') {
             if (bDepth === 0) return -1;
-            if (delimStack.length > 0 && delimStack[delimStack.length - 1].kind === '[') delimStack.pop();
+            if (delimStack.length === 0 || delimStack[delimStack.length - 1].kind !== '[') return -1;
+            delimStack.pop();
             bDepth -= 1;
         } else if (ch === '{') cDepth += 1;
         else if (ch === '}') {
             if (cDepth === 0) return -1;
             cDepth -= 1;
         } else if (ch === '<') {
+            delimStack.push({ kind: '<', hasExtends: false });
             aDepth += 1;
         } else if (ch === '>') {
             if (prevNonWs === '=') {
                 // Skip arrow token `=>` inside generic parameter list
             } else {
                 aDepth -= 1;
-                if (aDepth === 0) {
+                if (aDepth > 0) {
+                    if (delimStack.length === 0 || delimStack[delimStack.length - 1].kind !== '<') return -1;
+                    delimStack.pop();
+                } else if (aDepth === 0) {
                     topArgs.push({
                         masked: masked.slice(topArgStart, i).trim(),
                         clean: clean.slice(topArgStart, i).trim()
