@@ -1708,13 +1708,24 @@ function _evaluateGlobalAckUpdate(existing, incoming) {
             if (incoming.op === 'remember' && existing.op === 'forget') {
                 return { decision: 'superseded', nextRow: existing };
             }
+            const pickNewerTs = (exTs, incTs) => {
+                if (!exTs) return incTs ?? null;
+                if (!incTs) return exTs;
+                const exUs = parsePgTimestampMicros(exTs);
+                const incUs = parsePgTimestampMicros(incTs);
+                if (exUs !== null && incUs !== null) {
+                    return incUs >= exUs ? incTs : exTs;
+                }
+                if (incUs !== null) return incTs;
+                return exTs;
+            };
             return {
                 decision: 'apply',
                 nextRow: {
                     op: incoming.op,
                     gen: incoming.gen,
-                    opTs: incoming.opTs ?? existing.opTs ?? null,
-                    remoteUpdatedAt: incoming.remoteUpdatedAt ?? existing.remoteUpdatedAt ?? null,
+                    opTs: pickNewerTs(existing.opTs, incoming.opTs),
+                    remoteUpdatedAt: pickNewerTs(existing.remoteUpdatedAt, incoming.remoteUpdatedAt),
                     provisional: false
                 }
             };

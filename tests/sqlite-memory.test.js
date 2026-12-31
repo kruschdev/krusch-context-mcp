@@ -5571,6 +5571,71 @@ test('Dual-Audit R05 Lens 2 regressions: all 7 SQLite/nugget P1 invariants', asy
                         leg16.close();
                     }
                 }
+
+                // R17-L2 Regressions (Astra P1-1: monotonic same-gen timestamp coalescing on cross-revision stat-marker upgrade)
+                {
+                    const { recordGlobalNuggetAckOpWithStatus } = await import('../src/sqlite-engine.js');
+                    const r17Root = path.join(tmpDir, 'r17_upgrade_projects');
+                    fs.mkdirSync(path.join(r17Root, 'proj_r17_upg'), { recursive: true });
+                    const leg17Path = path.join(r17Root, '.krusch-global-nuggets.db');
+                    const leg17 = new DatabaseSync(leg17Path);
+                    leg17.exec(`
+                        CREATE TABLE ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                        CREATE TABLE ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);
+                        CREATE TABLE ide_agent_global_nugget_legacy (key TEXT PRIMARY KEY, remote_updated_at TEXT NOT NULL);
+                    `);
+                    leg17.prepare(`INSERT INTO ide_agent_global_nugget_meta VALUES (1, 30, 0)`).run();
+                    leg17.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r17_upg', 'forget', 30, '2039-02-01T00:00:03.000000Z', NULL, 0)`).run();
+                    leg17.prepare(`INSERT INTO ide_agent_global_nugget_ops VALUES ('g_r17_rem_fgt', 'forget', 30, '2039-02-01T00:00:03.000000Z', NULL, 0)`).run();
+                    leg17.close();
+                    const leg17Stat = fs.statSync(leg17Path);
+                    const leg17Canon = fs.realpathSync(leg17Path);
+
+                    delete process.env.KRUSCH_GLOBAL_STATE_PATH;
+                    process.env.KRUSCH_PROJECTS_DIR = r17Root;
+                    const shared17Path = path.join(tmpDir, 'r17_upgrade_shared.db');
+                    process.env.SQLITE_PATH = shared17Path;
+                    closeAllDatabases();
+                    const db17 = await getProjectDb('proj_r17_upg', { hydrate: false });
+                    const target17Canon = fs.realpathSync(shared17Path);
+                    // Seed pre-1718fb7 stat-based marker + committed forget(30, T8) + remember(30, T8) + dirty provisional remember(-1, T5)
+                    db17.exec(`
+                        CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_imports (pair_key TEXT PRIMARY KEY, imported_at TEXT DEFAULT CURRENT_TIMESTAMP);
+                        CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_meta (id INTEGER PRIMARY KEY CHECK (id = 1), last_op_gen INTEGER NOT NULL DEFAULT 0, last_op_ts_ms INTEGER NOT NULL DEFAULT 0);
+                        CREATE TABLE IF NOT EXISTS ide_agent_global_nugget_ops (key TEXT PRIMARY KEY, op TEXT NOT NULL, op_gen INTEGER NOT NULL, op_ts TEXT, remote_updated_at TEXT, provisional INTEGER NOT NULL DEFAULT 0);
+                    `);
+                    db17.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_imports (pair_key) VALUES (?)`).run(`${target17Canon}::${leg17Canon}::${leg17Stat.mtimeMs}::${leg17Stat.size}`);
+                    db17.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_meta VALUES (1, 30, 0)`).run();
+                    db17.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_ops VALUES ('g_r17_upg', 'forget', 30, '2039-02-01T00:00:08.000Z', NULL, 0)`).run();
+                    db17.prepare(`INSERT OR REPLACE INTO ide_agent_global_nugget_ops VALUES ('g_r17_rem_fgt', 'remember', 30, '2039-02-01T00:00:08.000Z', '2039-02-01T00:00:08.000Z', 0)`).run();
+                    db17.prepare(`
+                        INSERT OR REPLACE INTO ide_agent_nuggets (key, project, value, kind, embedding, updated_at, pg_synced, op_gen)
+                        VALUES ('g_r17_upg', NULL, 'dirty-stale-t5', 'user', '[1,0,0,0]', '2039-02-01T00:00:05.000000Z', 0, -1)
+                    `).run();
+
+                    // Reopen to trigger one-time cross-revision import from stat-based marker to SHA-256 marker
+                    closeAllDatabases();
+                    const db17Reopen = await getProjectDb('proj_r17_upg', { hydrate: false });
+                    assert.strictEqual(inspectGlobalNuggetLedger(db17Reopen).legacyImportOk, true);
+                    const ack17 = getGlobalNuggetAckOp('g_r17_upg', db17Reopen);
+                    assert.strictEqual(ack17?.op, 'forget');
+                    assert.strictEqual(ack17?.gen, 30);
+                    assert.strictEqual(ack17?.opTs, '2039-02-01T00:00:08.000Z', 'Cross-revision reimport must preserve newer committed T8 over legacy T3');
+                    const st17 = new Map();
+                    const push17 = await pushProjectMemory('proj_r17_upg', db17Reopen, makeStorePool(st17));
+                    assert.strictEqual(push17.pushedCount, 0, 'Dirty provisional remember(-1, T5) must be retired and NOT pushed');
+                    assert.strictEqual(st17.has('g_r17_upg'), false);
+
+                    // Same-gen remember(30, T8) -> forget(30, T3) upgrades op to forget while keeping opTs === T8
+                    const ack17Upgrade = getGlobalNuggetAckOp('g_r17_rem_fgt', db17Reopen);
+                    assert.strictEqual(ack17Upgrade?.op, 'forget', 'Same-gen forget must override remember');
+                    assert.strictEqual(ack17Upgrade?.opTs, '2039-02-01T00:00:08.000Z', 'Same-gen forget(T3) must preserve newer remember opTs(T8)');
+
+                    // Forward advance T3 -> T8 still works
+                    assert.strictEqual(recordGlobalNuggetAckOpWithStatus('g_r17_fwd', 'forget', 30, '2039-02-01T00:00:03.000000Z', null, db17Reopen).persisted, true);
+                    assert.strictEqual(recordGlobalNuggetAckOpWithStatus('g_r17_fwd', 'forget', 30, '2039-02-01T00:00:08.000000Z', null, db17Reopen).persisted, true);
+                    assert.strictEqual(getGlobalNuggetAckOp('g_r17_fwd', db17Reopen)?.opTs, '2039-02-01T00:00:08.000Z', 'Forward same-gen timestamp advance T3 -> T8 must still apply');
+                }
             } finally {
                 setStorageMode(prevMode);
                 if (prevGlobalState === undefined) delete process.env.KRUSCH_GLOBAL_STATE_PATH;
