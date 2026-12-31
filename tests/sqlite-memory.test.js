@@ -17,6 +17,7 @@ import {
     closeAllDatabases,
     isSqliteCorruptionError,
     withTransaction,
+    withDbSyncLock,
     cosineSimilarity,
     encodeEmbeddingBlob,
     decodeEmbeddingBlob,
@@ -2246,6 +2247,519 @@ test('Wave 2A regressions: PG sync parity, resolveLocalRef, UTC timestamps, nugg
             closeAllDatabases();
             if (prevPath === undefined) delete process.env.SQLITE_PATH;
             else process.env.SQLITE_PATH = prevPath;
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    await t.test('Dual-Audit R04 Lens 2 regressions (Carbon #1-#2, Astra #1, #3-#6, #8-#9)', async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r04-l2-'));
+        const prevPath = process.env.SQLITE_PATH;
+        const prevMode = getStorageMode();
+        const prevProjDir = process.env.KRUSCH_PROJECTS_DIR;
+        const baseSchemaRows = [
+            { column_name: 'id', data_type: 'bigint', udt_name: 'int8' },
+            { column_name: 'project', data_type: 'text', udt_name: 'text' },
+            { column_name: 'category', data_type: 'text', udt_name: 'text' },
+            { column_name: 'content', data_type: 'text', udt_name: 'text' },
+            { column_name: 'tags', data_type: 'text', udt_name: 'text' },
+            { column_name: 'embedding', data_type: 'USER-DEFINED', udt_name: 'vector' },
+            { column_name: 'status', data_type: 'text', udt_name: 'text' },
+            { column_name: 'supersedes_id', data_type: 'bigint', udt_name: 'int8' },
+            { column_name: 'superseded_by', data_type: 'bigint', udt_name: 'int8' },
+            { column_name: 'invalidated_reason', data_type: 'text', udt_name: 'text' },
+            { column_name: 'provenance', data_type: 'jsonb', udt_name: 'jsonb' },
+            { column_name: 'valid_until', data_type: 'timestamp with time zone', udt_name: 'timestamptz' },
+            { column_name: 'sync_uuid', data_type: 'text', udt_name: 'text' },
+            { column_name: 'created_at', data_type: 'timestamp with time zone', udt_name: 'timestamptz' },
+            { column_name: 'updated_at', data_type: 'timestamp with time zone', udt_name: 'timestamptz' }
+        ];
+        const baseIdxRows = [
+            { indexname: 'idx_agent_memory_project_sync_uuid', indexdef: 'CREATE UNIQUE INDEX idx_agent_memory_project_sync_uuid ON ide_agent_memory (COALESCE(project, \'\'), sync_uuid)' },
+            { indexname: 'idx_agent_nuggets_project_key', indexdef: 'CREATE UNIQUE INDEX idx_agent_nuggets_project_key ON ide_agent_nuggets (COALESCE(project, \'\'), key)' }
+        ];
+
+        try {
+            // 1. [Astra #1] Legacy pg_id IS NOT NULL + sync_uuid IS NULL row keeps sync_uuid NULL on DB init and adopts remote UUID in-place
+            {
+                const legacyDbFile = path.join(tmpDir, 'legacy_init.db');
+                const seedDb = new DatabaseSync(legacyDbFile);
+                ensureCanonicalSqliteSchema(seedDb);
+                seedDb.prepare(`
+                    INSERT INTO ide_agent_memory (id, project, pg_id, category, content, status, sync_uuid, pg_synced)
+                    VALUES (42, 'proj_leg_init', '100', 'lesson', 'legacy mapped row', 'ACTIVE', NULL, 1)
+                `).run();
+                seedDb.close();
+
+                setStorageMode('sqlite');
+                process.env.SQLITE_PATH = legacyDbFile;
+                closeAllDatabases();
+                const reopened = await getProjectDb('proj_leg_init');
+                const beforePull = reopened.prepare(`SELECT id, pg_id, sync_uuid, pg_synced FROM ide_agent_memory WHERE id = 42`).get();
+                assert.strictEqual(beforePull.sync_uuid, null, 'DB init must defer random sync_uuid backfill for mapped legacy rows (pg_id IS NOT NULL)');
+
+                const adoptPool = {
+                    connect: async () => ({
+                        release() {},
+                        query: async (sql) => {
+                            if (sql.includes('information_schema.columns')) return { rows: baseSchemaRows };
+                            if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                            if (sql.includes('format_type(a.atttypid')) return { rows: [{ table_name: 'ide_agent_memory', vec_type: 'vector(4)' }, { table_name: 'ide_agent_nuggets', vec_type: 'vector(4)' }] };
+                            if (sql.includes('FROM ide_agent_memory')) {
+                                return {
+                                    rows: [{
+                                        id: '100',
+                                        category: 'lesson',
+                                        content: 'legacy mapped row',
+                                        tags: null,
+                                        embedding: null,
+                                        status: 'ACTIVE',
+                                        sync_uuid: 'remote-uuid-A',
+                                        updated_at: '2026-06-01T00:00:00.000Z',
+                                        updated_at_cursor: '2026-06-01T00:00:00.000Z'
+                                    }]
+                                };
+                            }
+                            return { rows: [] };
+                        }
+                    })
+                };
+                const pullRes = await pullProjectMemory('proj_leg_init', reopened, adoptPool);
+                assert.strictEqual(pullRes.ok, true);
+                const allRows = reopened.prepare(`SELECT id, pg_id, sync_uuid, pg_synced FROM ide_agent_memory`).all();
+                assert.strictEqual(allRows.length, 1, 'Legacy holder must adopt remote sync_uuid in-place without inserting a duplicate');
+                assert.strictEqual(allRows[0].id, 42);
+                assert.strictEqual(String(allRows[0].pg_id), '100');
+                assert.strictEqual(allRows[0].sync_uuid, 'remote-uuid-A');
+                assert.strictEqual(allRows[0].pg_synced, 1);
+            }
+
+            // 2. [Astra #3] Per-table vector dimension probe: memory=vector(2), nuggets=vector(4) preserves nugget [1,2,3,4]; reversed nulls it
+            {
+                const mem2Nug4Db = new DatabaseSync(':memory:');
+                const mem4Nug2Db = new DatabaseSync(':memory:');
+                try {
+                    ensureCanonicalSqliteSchema(mem2Nug4Db);
+                    mem2Nug4Db.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, pg_synced) VALUES ('n4', 'proj_dims', 'four-dim', 'project', '[1,2,3,4]', 0)`).run();
+                    let sentVecN4 = undefined;
+                    const poolMem2Nug4 = {
+                        connect: async () => ({
+                            release() {},
+                            query: async (sql, params) => {
+                                if (sql.includes('information_schema.columns')) return { rows: baseSchemaRows };
+                                if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                                if (sql.includes('format_type(a.atttypid')) {
+                                    return {
+                                        rows: [
+                                            { table_name: 'ide_agent_memory', vec_type: 'vector(2)' },
+                                            { table_name: 'ide_agent_nuggets', vec_type: 'vector(4)' }
+                                        ]
+                                    };
+                                }
+                                if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                                    sentVecN4 = params[4];
+                                    return { rows: [{ id: 1 }], rowCount: 1 };
+                                }
+                                return { rows: [], rowCount: 0 };
+                            }
+                        })
+                    };
+                    const r1 = await pushProjectMemory('proj_dims', mem2Nug4Db, poolMem2Nug4);
+                    assert.strictEqual(r1.ok, true);
+                    assert.strictEqual(sentVecN4, '[1,2,3,4]', 'Nugget embedding must NOT be nulled based on ide_agent_memory vector(2)');
+
+                    ensureCanonicalSqliteSchema(mem4Nug2Db);
+                    mem4Nug2Db.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, pg_synced) VALUES ('n2', 'proj_dims', 'mismatch-dim', 'project', '[1,2,3,4]', 0)`).run();
+                    let sentVecN2 = undefined;
+                    let probedNuggetTable = false;
+                    const poolMem4Nug2 = {
+                        connect: async () => ({
+                            release() {},
+                            query: async (sql, params) => {
+                                if (sql.includes('information_schema.columns')) return { rows: baseSchemaRows };
+                                if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                                if (sql.includes('format_type(a.atttypid')) {
+                                    if (sql.includes("c.relname = 'ide_agent_nuggets'")) {
+                                        probedNuggetTable = true;
+                                        return { rows: [{ vec_type: 'vector(2)' }] };
+                                    }
+                                    return {
+                                        rows: [
+                                            { table_name: 'ide_agent_memory', vec_type: 'vector(4)' },
+                                            { table_name: 'ide_agent_nuggets', vec_type: 'vector(2)' }
+                                        ]
+                                    };
+                                }
+                                if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                                    sentVecN2 = params[4];
+                                    return { rows: [{ id: 2 }], rowCount: 1 };
+                                }
+                                return { rows: [], rowCount: 0 };
+                            }
+                        })
+                    };
+                    const r2 = await pushProjectMemory('proj_dims', mem4Nug2Db, poolMem4Nug2);
+                    assert.strictEqual(r2.ok, true);
+                    assert.strictEqual(probedNuggetTable, true, 'Mismatch refresh must probe ide_agent_nuggets specifically');
+                    assert.strictEqual(sentVecN2, null, 'Incompatible nugget embedding must be nulled after conclusive ide_agent_nuggets probe');
+                } finally {
+                    mem2Nug4Db.close();
+                    mem4Nug2Db.close();
+                }
+            }
+
+            // 3. [Carbon #1, Astra #8] Tombstone SQL uses IS NOT DISTINCT FROM so untombstoned global row sharing project key survives 3VL
+            {
+                setStorageMode('postgres');
+                process.env.SQLITE_PATH = path.join(tmpDir, 'tomb3vl.db');
+                closeAllDatabases();
+                const db3vl = await getProjectDb('proj_3vl');
+                db3vl.prepare(`INSERT INTO ide_agent_nugget_tombstones (key, project, deleted_at) VALUES ('shared_key', 'proj_3vl', CURRENT_TIMESTAMP)`).run();
+
+                let capturedSql = '';
+                const pgStore = [
+                    { key: 'shared_key', project: 'proj_3vl', value: 'deleted-proj-val', kind: 'project', distance: 0.01, created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:00:00Z', source: 'global' },
+                    { key: 'shared_key', project: null, value: 'alive-global-val', kind: 'user', distance: 0.02, created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:00:00Z', source: 'global' }
+                ];
+                const pool3vl = {
+                    connect: async () => ({
+                        release() {},
+                        query: async (sql, params) => {
+                            if (sql.includes('ORDER BY embedding')) {
+                                capturedSql = sql;
+                                // Simulate exact PostgreSQL 3VL filtering for NOT (project = $p ...) vs NOT (project IS NOT DISTINCT FROM $p ...)
+                                const usesNullSafe = sql.includes('IS NOT DISTINCT FROM');
+                                const projParam = params[1];
+                                const tombKeys = params[2] || [];
+                                const filtered = pgStore.filter((row) => {
+                                    if (tombKeys.includes(row.key)) {
+                                        if (usesNullSafe) {
+                                            const matchesProj = row.project === projParam;
+                                            return !matchesProj;
+                                        }
+                                        // 3VL: NULL = 'proj_3vl' => NULL => NOT (NULL AND TRUE) => NULL (row dropped!)
+                                        if (row.project === null) return false;
+                                        return row.project !== projParam;
+                                    }
+                                    return true;
+                                });
+                                return { rows: filtered };
+                            }
+                            return { rows: [] };
+                        }
+                    })
+                };
+                const res3vl = await nuggetNudges({
+                    query: 'shared',
+                    project: 'proj_3vl',
+                    kinds: ['user'],
+                    limit: 3,
+                    _embedding: [1, 0, 0, 0],
+                    _pool: pool3vl
+                });
+                assert.ok(capturedSql.includes('IS NOT DISTINCT FROM'), `Expected null-safe tombstone exclusion SQL, got: ${capturedSql}`);
+                assert.ok(res3vl.content[0].text.includes('alive-global-val'), 'Global row sharing a tombstoned project key must NOT be dropped by SQL 3VL');
+                assert.equal(res3vl.content[0].text.includes('deleted-proj-val'), false);
+            }
+
+            // 4. [Carbon #2] genChanged compares against snapDb rather than null initialDb
+            {
+                setStorageMode('postgres');
+                const validFbPath = path.join(tmpDir, 'fb_gen.db');
+                const blockerFile = path.join(tmpDir, 'not_a_dir_blocker');
+                fs.writeFileSync(blockerFile, 'x', 'utf8');
+                const badFbPath = path.join(blockerFile, 'fb_gen.db');
+                closeAllDatabases();
+
+                const fbStore = new Map();
+                const fbPool = {
+                    connect: async () => ({
+                        release() {},
+                        query: async (sql, params) => {
+                            if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                                fbStore.set(`${params[0] ?? '__global__'}::${params[1]}`, params[2]);
+                                return { rows: [{ id: 1 }], rowCount: 1 };
+                            }
+                            return { rows: [], rowCount: 0 };
+                        }
+                    }),
+                    query: async (sql, params) => {
+                        if (sql.includes('DELETE FROM ide_agent_nuggets')) {
+                            fbStore.delete(`${params[1] ?? '__global__'}::${params[0]}`);
+                            return { rows: [{ key: params[0] }], rowCount: 1 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    }
+                };
+
+                // Step A: bump _nuggetForgetGenFallback via transient ENOTDIR failure
+                process.env.SQLITE_PATH = badFbPath;
+                await nuggetForget({ key: 'k_fb_gen', project: 'proj_fb_gen', _pool: fbPool });
+
+                // Step B: hold null lock for proj_fb_gen, launch nuggetRemember while SQLITE_PATH fails (initialDb = null)
+                let releaseLock;
+                const lockGate = new Promise((resolve) => { releaseLock = resolve; });
+                const holder = withDbSyncLock(null, 'proj_fb_gen', () => lockGate);
+
+                const remPromise = nuggetRemember({
+                    key: 'k_fb_gen',
+                    value: 'fresh-after-reopen',
+                    kind: 'project',
+                    project: 'proj_fb_gen',
+                    _embedding: [1, 0, 0, 0],
+                    _pool: fbPool
+                });
+                await new Promise((r) => setTimeout(r, 20));
+                // Flip SQLITE_PATH back to valid DB before lock releases so ensureOpenProjectDb opens fresh snapDb
+                process.env.SQLITE_PATH = validFbPath;
+                releaseLock();
+                await holder;
+                await remPromise;
+
+                const fbDb = await getProjectDb('proj_fb_gen');
+                const cached = fbDb.prepare(`SELECT value, pg_synced FROM ide_agent_nuggets WHERE key = 'k_fb_gen' AND project = 'proj_fb_gen'`).get();
+                assert.ok(cached, 'nuggetRemember must NOT falsely skip cache write when initialDb was null and snapDb opened fresh');
+                assert.strictEqual(cached.value, 'fresh-after-reopen');
+                assert.strictEqual(cached.pg_synced, 1);
+            }
+
+            // 5. [Astra #4] Evicting SQLite handle during nuggetRemember PG upsert must NOT deadlock a 1-client pool
+            {
+                setStorageMode('postgres');
+                process.env.SQLITE_PATH = path.join(tmpDir, 'one_client_reopen.db');
+                closeAllDatabases();
+                await getProjectDb('proj_1c_reopen');
+
+                let inUse = false;
+                const waiters = [];
+                const acquire = async () => {
+                    if (inUse) {
+                        await new Promise((resolve) => waiters.push(resolve));
+                    }
+                    inUse = true;
+                    return {
+                        release() {
+                            inUse = false;
+                            const next = waiters.shift();
+                            if (next) next();
+                        },
+                        async query(sql, params) {
+                            if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                                // Evict all handles mid-upsert; ensureOpenProjectDb after release must hydrate via this same 1-client pool
+                                closeAllDatabases();
+                                return { rows: [{ id: 1 }], rowCount: 1 };
+                            }
+                            if (sql.includes('information_schema.columns')) return { rows: baseSchemaRows };
+                            if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                            if (sql.includes('format_type(a.atttypid')) return { rows: [{ table_name: 'ide_agent_memory', vec_type: 'vector(4)' }, { table_name: 'ide_agent_nuggets', vec_type: 'vector(4)' }] };
+                            return { rows: [], rowCount: 0 };
+                        }
+                    };
+                };
+                const oneClientPool = { connect: acquire };
+                const timeoutGuard = new Promise((_, reject) => setTimeout(() => reject(new Error('DEADLOCK on 1-client pool')), 2000));
+                const remRes = await Promise.race([
+                    nuggetRemember({
+                        key: 'reopen_1c',
+                        value: 'saved-cleanly',
+                        kind: 'project',
+                        project: 'proj_1c_reopen',
+                        _embedding: [1, 0, 0, 0],
+                        _pool: oneClientPool
+                    }),
+                    timeoutGuard
+                ]);
+                assert.ok(remRes.content[0].text.includes('reopen_1c'));
+                const reopenDb = await getProjectDb('proj_1c_reopen');
+                assert.strictEqual(reopenDb.prepare(`SELECT value FROM ide_agent_nuggets WHERE key = 'reopen_1c'`).get()?.value, 'saved-cleanly');
+            }
+
+            // 6. [Astra #5] Separate project DBs serialize global remember & forget on the shared global lock (no resurrection)
+            {
+                setStorageMode('postgres');
+                delete process.env.SQLITE_PATH;
+                const projRoot = path.join(tmpDir, 'separate_projects');
+                fs.mkdirSync(path.join(projRoot, 'proj_ga'), { recursive: true });
+                fs.mkdirSync(path.join(projRoot, 'proj_gb'), { recursive: true });
+                process.env.KRUSCH_PROJECTS_DIR = projRoot;
+                closeAllDatabases();
+                await getProjectDb('proj_ga');
+                await getProjectDb('proj_gb');
+
+                const globalStore = new Map();
+                let connectEntered;
+                const connectEnteredPromise = new Promise((resolve) => { connectEntered = resolve; });
+                let allowConnect;
+                const allowConnectPromise = new Promise((resolve) => { allowConnect = resolve; });
+                let pausedOnce = false;
+
+                const crossDbPool = {
+                    connect: async () => {
+                        if (!pausedOnce) {
+                            pausedOnce = true;
+                            connectEntered();
+                            await allowConnectPromise;
+                        }
+                        return {
+                            release() {},
+                            query: async (sql, params) => {
+                                if (sql.includes('INSERT INTO ide_agent_nuggets')) {
+                                    globalStore.set(`${params[0] ?? '__global__'}::${params[1]}`, params[2]);
+                                    return { rows: [{ id: 1 }], rowCount: 1 };
+                                }
+                                if (sql.includes('information_schema.columns')) return { rows: baseSchemaRows };
+                                if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                                if (sql.includes('format_type(a.atttypid')) return { rows: [] };
+                                return { rows: [], rowCount: 0 };
+                            }
+                        };
+                    },
+                    query: async (sql, params) => {
+                        if (sql.includes('DELETE FROM ide_agent_nuggets') && sql.includes('project IS NULL')) {
+                            const existed = globalStore.delete(`__global__::${params[0]}`);
+                            return { rows: existed ? [{ key: params[0] }] : [], rowCount: existed ? 1 : 0 };
+                        }
+                        return { rows: [], rowCount: 0 };
+                    }
+                };
+
+                const remGlobal = nuggetRemember({
+                    key: 'g_cross_db',
+                    value: 'should-not-resurrect',
+                    kind: 'user',
+                    project: 'proj_ga',
+                    _embedding: [1, 0, 0, 0],
+                    _pool: crossDbPool
+                });
+                await connectEnteredPromise;
+
+                let forgetFinishedEarly = false;
+                const forgetGlobal = nuggetForget({
+                    key: 'g_cross_db',
+                    project: null,
+                    active_project: 'proj_gb',
+                    _pool: crossDbPool
+                }).then((r) => {
+                    forgetFinishedEarly = !globalStore.has('__global__::g_cross_db');
+                    return r;
+                });
+
+                await new Promise((r) => setTimeout(r, 25));
+                assert.strictEqual(forgetFinishedEarly, false, 'Global forget from proj_gb must wait on shared global lock while proj_ga global remember is in-flight');
+                allowConnect();
+                await Promise.all([remGlobal, forgetGlobal]);
+                assert.strictEqual(globalStore.has('__global__::g_cross_db'), false, 'Deleted global nugget must NOT be resurrected by cross-DB remember');
+            }
+
+            // 7. [Astra #6] Closed SQLite handles reopen before local candidate prepare() in nuggetNudges and on entering nuggetForget critical section
+            {
+                setStorageMode('postgres');
+                delete process.env.KRUSCH_PROJECTS_DIR;
+                process.env.SQLITE_PATH = path.join(tmpDir, 'closed_reopen.db');
+                closeAllDatabases();
+                const closedDb = await getProjectDb('proj_closed_r4');
+                closedDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, pg_synced) VALUES ('k_nudge_local', 'proj_closed_r4', 'local-after-reopen', 'project', '[1,0,0,0]', 0)`).run();
+
+                let closedInNudge = false;
+                let nudgeInUse = false;
+                const nudgeWaiters = [];
+                const nudgeReopenPool = {
+                    connect: async () => {
+                        if (nudgeInUse) await new Promise((resolve) => nudgeWaiters.push(resolve));
+                        nudgeInUse = true;
+                        return {
+                            release() {
+                                nudgeInUse = false;
+                                const next = nudgeWaiters.shift();
+                                if (next) next();
+                            },
+                            async query(sql) {
+                                if (sql.includes('ORDER BY embedding') && !closedInNudge) {
+                                    closedInNudge = true;
+                                    closeAllDatabases();
+                                    return { rows: [] };
+                                }
+                                if (sql.includes('information_schema.columns')) return { rows: baseSchemaRows };
+                                if (sql.includes('pg_indexes')) return { rows: baseIdxRows };
+                                if (sql.includes('format_type(a.atttypid')) return { rows: [] };
+                                return { rows: [] };
+                            }
+                        };
+                    }
+                };
+                const nudgeRes = await nuggetNudges({
+                    query: 'local',
+                    project: 'proj_closed_r4',
+                    limit: 3,
+                    _embedding: [1, 0, 0, 0],
+                    _pool: nudgeReopenPool
+                });
+                assert.ok(nudgeRes.content[0].text.includes('local-after-reopen'), 'nuggetNudges must reopen closed handle before local prepare() without deadlocking 1-client pool');
+
+                // nuggetForget queued behind lock while handle is closed before critical section starts
+                const fDb = await getProjectDb('proj_closed_r4');
+                fDb.prepare(`INSERT INTO ide_agent_nuggets (key, project, value, kind, embedding, pg_synced) VALUES ('k_forget_closed', 'proj_closed_r4', 'to-delete', 'project', '[1,0,0,0]', 1)`).run();
+                let releaseForgetGate;
+                const forgetGate = new Promise((resolve) => { releaseForgetGate = resolve; });
+                const blocker = withDbSyncLock(fDb, 'proj_closed_r4', () => forgetGate);
+                const forgetPool = {
+                    query: async () => ({ rows: [{ key: 'k_forget_closed' }], rowCount: 1 })
+                };
+                const forgetPromise = nuggetForget({ key: 'k_forget_closed', project: 'proj_closed_r4', _pool: forgetPool });
+                await new Promise((r) => setTimeout(r, 15));
+                closeAllDatabases();
+                releaseForgetGate();
+                await blocker;
+                const forgetRes = await forgetPromise;
+                assert.ok(forgetRes.content[0].text.includes('Forgot nugget'), `Expected clean forget after handle reopen, got: ${forgetRes.content[0].text}`);
+                const verifyForgetDb = await getProjectDb('proj_closed_r4');
+                assert.strictEqual(verifyForgetDb.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE key = 'k_forget_closed'`).get(), undefined);
+            }
+
+            // 8. [Astra #9] Late tombstones created during page 0 reload before pagination stop decision and replenish from page 1
+            {
+                setStorageMode('postgres');
+                process.env.SQLITE_PATH = path.join(tmpDir, 'late_page.db');
+                closeAllDatabases();
+                const lpDb = await getProjectDb('proj_late_page');
+                const lpRows = [
+                    { key: 'lpA', project: null, value: 'val-A', kind: 'user', distance: 0.01, created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:00:00Z', source: 'global' },
+                    { key: 'lpB', project: null, value: 'val-B', kind: 'user', distance: 0.02, created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:00:00Z', source: 'global' },
+                    { key: 'lpC', project: null, value: 'val-C-valid', kind: 'user', distance: 0.03, created_at: '2026-06-01T00:00:00Z', updated_at: '2026-06-01T00:00:00Z', source: 'global' }
+                ];
+                let pageQueryCount = 0;
+                const lpPool = {
+                    connect: async () => ({
+                        release() {},
+                        query: async (sql, params) => {
+                            if (sql.includes('ORDER BY embedding')) {
+                                pageQueryCount += 1;
+                                const limMatch = sql.match(/LIMIT \$(\d+)/);
+                                const offMatch = sql.match(/OFFSET \$(\d+)/);
+                                const lim = limMatch ? Number(params[Number(limMatch[1]) - 1]) : lpRows.length;
+                                const off = offMatch ? Number(params[Number(offMatch[1]) - 1]) : 0;
+                                if (off === 0) {
+                                    // Simulate concurrent failed deletes inserting tombstones for A and B during page 0
+                                    lpDb.prepare(`INSERT OR IGNORE INTO ide_agent_nugget_tombstones (key, project, deleted_at) VALUES ('lpA', NULL, CURRENT_TIMESTAMP), ('lpB', NULL, CURRENT_TIMESTAMP)`).run();
+                                }
+                                return { rows: lpRows.slice(off, off + lim) };
+                            }
+                            return { rows: [] };
+                        }
+                    })
+                };
+                const lpRes = await nuggetNudges({ query: 'val', project: 'proj_late_page', limit: 1, _embedding: [1, 0, 0, 0], _pool: lpPool });
+                assert.ok(pageQueryCount >= 2, `Expected pagination to continue past page 0 after late tombstones, got ${pageQueryCount} queries`);
+                assert.ok(lpRes.content[0].text.includes('val-C-valid'), `Expected replenishment candidate C, got: ${lpRes.content[0].text}`);
+                assert.equal(lpRes.content[0].text.includes('val-A'), false);
+                assert.equal(lpRes.content[0].text.includes('val-B'), false);
+            }
+        } finally {
+            setStorageMode(prevMode);
+            closeAllDatabases();
+            if (prevPath === undefined) delete process.env.SQLITE_PATH;
+            else process.env.SQLITE_PATH = prevPath;
+            if (prevProjDir === undefined) delete process.env.KRUSCH_PROJECTS_DIR;
+            else process.env.KRUSCH_PROJECTS_DIR = prevProjDir;
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     });

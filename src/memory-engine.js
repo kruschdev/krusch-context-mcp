@@ -1343,7 +1343,7 @@ export async function backfillMissingEmbeddings({ project, active_project, limit
     const nullRows = db.prepare(`
         SELECT id, content
         FROM ide_agent_memory
-        WHERE status = 'ACTIVE' AND ${nullEmbPred} AND ${scope.sql}
+        WHERE status = 'ACTIVE' AND COALESCE(pg_synced, 0) != -1 AND ${nullEmbPred} AND ${scope.sql}
         ORDER BY id DESC
         LIMIT ?
     `).all(...scope.params, safeLimit);
@@ -1352,7 +1352,7 @@ export async function backfillMissingEmbeddings({ project, active_project, limit
     const updStmt = db.prepare(`
         UPDATE ide_agent_memory
         SET embedding = ?, embedding_blob = ?, pg_synced = 0
-        WHERE id = ? AND status = 'ACTIVE' AND ${nullEmbPred} AND content = ? AND ${scope.sql}
+        WHERE id = ? AND status = 'ACTIVE' AND COALESCE(pg_synced, 0) != -1 AND ${nullEmbPred} AND content = ? AND ${scope.sql}
     `);
 
     for (const row of nullRows) {
@@ -1377,7 +1377,7 @@ export async function backfillMissingEmbeddings({ project, active_project, limit
     const remRow = db.prepare(`
         SELECT count(*) as count
         FROM ide_agent_memory
-        WHERE status = 'ACTIVE' AND ${nullEmbPred} AND ${scope.sql}
+        WHERE status = 'ACTIVE' AND COALESCE(pg_synced, 0) != -1 AND ${nullEmbPred} AND ${scope.sql}
     `).get(...scope.params);
 
     const remCount = remRow ? remRow.count : 0;

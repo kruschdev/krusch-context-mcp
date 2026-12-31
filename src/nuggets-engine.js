@@ -1,7 +1,7 @@
 import { pool } from '../db/pool.js';
 import { getEmbedding } from './embedding-helper.js';
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { getProjectDb, cosineSimilarity, getParsedEmbedding, pushProjectMemory, parseUtcTimestamp, withDbSyncLock } from './sqlite-engine.js';
+import { getProjectDb, cosineSimilarity, getParsedEmbedding, pushProjectMemory, parseUtcTimestamp, withDbSyncLock, withGlobalNuggetLock } from './sqlite-engine.js';
 import { getStorageMode } from './storage-adapter.js';
 import { detectCurrentProject, assertValidExplicitProject, MAX_PROJECT_NAME_LENGTH } from './project-helper.js';
 import { scanForSecretLeak } from './memory-engine.js';
@@ -80,15 +80,20 @@ function clearNuggetTombstone(localDb, key, scopeProject) {
 }
 
 // Per-handle monotonic deletion generation counter keyed by `${scope ?? '__global__'}::${key}`
+// plus a process-wide counter for global (project IS NULL) nuggets across separate project DBs,
 // so an in-flight PG nuggetRemember cannot undo a concurrent nuggetForget that ran during its await.
 const _nuggetForgetGenByDb = new WeakMap();
 const _nuggetForgetGenFallback = new Map();
+const _globalNuggetForgetGen = new Map();
 
 function _nuggetGenKey(scopeProject, key) {
     return `${scopeProject !== null && scopeProject !== undefined ? scopeProject : '__global__'}::${key}`;
 }
 
 function getNuggetForgetGen(localDb, scopeProject, key) {
+    if (scopeProject === null || scopeProject === undefined) {
+        return _globalNuggetForgetGen.get(key) || 0;
+    }
     const gk = _nuggetGenKey(scopeProject, key);
     if (localDb && typeof localDb === 'object') {
         return _nuggetForgetGenByDb.get(localDb)?.get(gk) || 0;
@@ -97,6 +102,10 @@ function getNuggetForgetGen(localDb, scopeProject, key) {
 }
 
 function bumpNuggetForgetGen(localDb, scopeProject, key) {
+    if (scopeProject === null || scopeProject === undefined) {
+        _globalNuggetForgetGen.set(key, (_globalNuggetForgetGen.get(key) || 0) + 1);
+        return;
+    }
     const gk = _nuggetGenKey(scopeProject, key);
     if (localDb && typeof localDb === 'object') {
         let map = _nuggetForgetGenByDb.get(localDb);
@@ -243,10 +252,11 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
         } catch {}
     }
 
-    return withDbSyncLock(initialDb, lockProject, async () => {
-        // Snapshot local cache row, tombstone, and forget generation inside dbSyncLock BEFORE the PG upsert
+    const runLockedRemember = async () => {
+        // Snapshot local cache row, tombstone, and forget generation inside locks BEFORE the PG upsert
         // so pre-existing outage edits/tombstones are cleared on recovery while concurrent edits or forgets survive.
         let localDb = await ensureOpenProjectDb(initialDb, lockProject);
+        const snapDb = localDb;
         let preSnapshot = null;
         let preTombstone = null;
         let forgetGenBefore = 0;
@@ -260,7 +270,7 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                         `SELECT value, kind, embedding, updated_at, pg_synced FROM ide_agent_nuggets WHERE key = ? AND project IS NULL LIMIT 1`
                     ).get(key) || null);
                 preTombstone = readNuggetTombstoneSnapshot(localDb, key, pgProject);
-                forgetGenBefore = getNuggetForgetGen(localDb, pgProject, key);
+                forgetGenBefore = getNuggetForgetGen(snapDb, pgProject, key);
             } catch {}
         }
 
@@ -292,14 +302,25 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                     throw dupErr;
                 }
             }
-            // Refresh local SQLite cache (reopening if evicted/closed during PG await).
+        } catch (err) {
+            pgErr = err;
+        } finally {
+            // Release PG client strictly BEFORE any potentially hydrating ensureOpenProjectDb reopen
+            if (client) {
+                client.release();
+                client = null;
+            }
+        }
+
+        if (!pgErr) {
+            // Refresh local SQLite cache (reopening safely now that PG client is released).
             if (cacheProject) {
                 try {
                     localDb = await ensureOpenProjectDb(localDb, cacheProject);
                     if (localDb) {
                         const genChanged =
-                            getNuggetForgetGen(initialDb, pgProject, key) !== forgetGenBefore ||
-                            (localDb !== initialDb && getNuggetForgetGen(localDb, pgProject, key) !== 0);
+                            getNuggetForgetGen(snapDb, pgProject, key) !== forgetGenBefore ||
+                            (localDb !== snapDb && getNuggetForgetGen(localDb, pgProject, key) !== 0);
                         const forgottenConcurrently =
                             genChanged ||
                             hasNewerNuggetTombstone(localDb, key, pgProject, preTombstone);
@@ -364,13 +385,6 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
                         : `[krusch-context] 🧠 Global Nugget remembered (Postgres): '${key}'`
                 }]
             };
-        } catch (err) {
-            pgErr = err;
-        } finally {
-            if (client) {
-                client.release();
-                client = null;
-            }
         }
 
         if (isPermanentPgError(pgErr)) {
@@ -382,8 +396,8 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
         if (localDb) {
             // Preserve global NULL scope for user/agent nuggets; never coerce them into fallbackProject
             const genChanged =
-                getNuggetForgetGen(initialDb, pgProject, key) !== forgetGenBefore ||
-                (localDb !== initialDb && getNuggetForgetGen(localDb, pgProject, key) !== 0);
+                getNuggetForgetGen(snapDb, pgProject, key) !== forgetGenBefore ||
+                (localDb !== snapDb && getNuggetForgetGen(localDb, pgProject, key) !== 0);
             const forgottenConcurrently =
                 genChanged ||
                 hasNewerNuggetTombstone(localDb, key, pgProject, preTombstone);
@@ -399,6 +413,13 @@ export async function nuggetRemember({ key, value, content, kind = 'project', ac
             return { content: [{ type: "text", text: `[krusch-context] 🧠 Nugget remembered natively in SQLite (.agent/context.db) [PG fallback]: '${key}'` }] };
         }
         throw pgErr;
+    };
+
+    return withDbSyncLock(initialDb, lockProject, () => {
+        if (pgProject === null) {
+            return withGlobalNuggetLock(runLockedRemember);
+        }
+        return runLockedRemember();
     });
 }
 
@@ -483,7 +504,7 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
                     sql += ` AND (project = $${projParamIdx} OR project IS NULL)`;
                     if (tombstonedProjKeys.length > 0) {
                         params.push(tombstonedProjKeys);
-                        sql += ` AND NOT (project = $${projParamIdx} AND key = ANY($${params.length}))`;
+                        sql += ` AND NOT (project IS NOT DISTINCT FROM $${projParamIdx} AND key = ANY($${params.length}))`;
                     }
                 } else {
                     sql += ` AND project IS NULL`;
@@ -500,10 +521,13 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
                 }
 
                 let offset = 0;
-                let eligibleFromPg = 0;
+                const eligiblePgRows = [];
                 const seenPgRawKeys = new Set();
                 const MAX_PAGES = 10;
                 for (let page = 0; page < MAX_PAGES; page++) {
+                    if (!pgClient) {
+                        pgClient = await _pool.connect();
+                    }
                     const pageParams = [...params, fetchLimit];
                     let pageSql = `${sql} ORDER BY embedding <=> $1::vector LIMIT $${pageParams.length}`;
                     if (offset > 0) {
@@ -514,6 +538,19 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
                     const rows = Array.isArray(res?.rows) ? res.rows : [];
                     pgMainQuerySucceeded = true;
                     if (rows.length === 0) break;
+
+                    // Refresh scoped pending tombstones before deciding whether enough eligible candidates exist
+                    if (targetProject) {
+                        if (!isSqliteDbOpen(localDb)) {
+                            pgClient.release();
+                            pgClient = null;
+                            localDb = await ensureOpenProjectDb(localDb, targetProject);
+                        }
+                        if (localDb) {
+                            pendingTombstones = loadPendingNuggetTombstones(localDb, targetProject);
+                        }
+                    }
+
                     let newRawRows = 0;
                     let pageTombstoned = 0;
                     for (const row of rows) {
@@ -526,25 +563,48 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
                             pageTombstoned += 1;
                             continue;
                         }
-                        const idk = nuggetIdentityKey(row);
-                        pgReturnedIdentityKeys.add(idk);
-                        if (targetProject && row.project === targetProject) {
-                            pgReturnedProjShadowKeys.add(row.key);
-                        }
-                        combinedResults.push(row);
-                        eligibleFromPg += 1;
+                        eligiblePgRows.push(row);
                     }
-                    if (newRawRows === 0 || rows.length < fetchLimit || pageTombstoned === 0 || eligibleFromPg >= safeLimit) {
+
+                    let survivingEligibleCount = 0;
+                    for (const row of eligiblePgRows) {
+                        if (!isTombstonedNugget(row, pendingTombstones)) {
+                            survivingEligibleCount += 1;
+                        }
+                    }
+                    const hadTombstoneDrop = pageTombstoned > 0 || survivingEligibleCount < eligiblePgRows.length;
+                    if (newRawRows === 0 || rows.length < fetchLimit || !hadTombstoneDrop || survivingEligibleCount >= safeLimit) {
                         break;
                     }
                     offset += rows.length;
+                }
+
+                for (const row of eligiblePgRows) {
+                    if (isTombstonedNugget(row, pendingTombstones)) continue;
+                    const idk = nuggetIdentityKey(row);
+                    pgReturnedIdentityKeys.add(idk);
+                    if (targetProject && row.project === targetProject) {
+                        pgReturnedProjShadowKeys.add(row.key);
+                    }
+                    combinedResults.push(row);
                 }
             } catch (err) {
                 pgError = err?.message || String(err);
             }
         }
 
-        // 3. Fetch from Local SQLite (all valid kinds so kind changes & dirty global edits participate before authority resolution)
+        // 3. Reopen handle if evicted/closed during PG awaits (releasing pgClient first to avoid 1-client pool deadlock),
+        //    then fetch from Local SQLite (all valid kinds so kind changes & dirty global edits participate before authority resolution)
+        if (targetProject && shouldQueryLocalSqlite(targetProject, kinds) && !isSqliteDbOpen(localDb)) {
+            if (pgClient) {
+                pgClient.release();
+                pgClient = null;
+            }
+            localDb = await ensureOpenProjectDb(localDb, targetProject);
+            if (localDb) {
+                pendingTombstones = loadPendingNuggetTombstones(localDb, targetProject);
+            }
+        }
         if (localDb && shouldQueryLocalSqlite(targetProject, kinds)) {
             const sql = `SELECT key, project, value, kind, created_at, updated_at, pg_synced, embedding FROM ide_agent_nuggets WHERE (project = ? OR project IS NULL)`;
             const stmt = localDb.prepare(sql);
@@ -587,7 +647,7 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
         // 3b. Reconcile authoritative PG revisions for:
         //  (a) local candidates outside the PG top-K semantic slice (also catches kind changes & remote deletions), and
         //  (b) any global candidate surviving into ranking whose project-scoped override wasn't in PG top-K (incl. unembedded).
-        if (pgClient && !pgError && pgMainQuerySucceeded) {
+        if (!pgError && pgMainQuerySucceeded) {
             const missingKeysSet = new Set();
             for (const row of localRows) {
                 const idk = nuggetIdentityKey(row);
@@ -604,6 +664,9 @@ export async function nuggetNudges({ query, context, kinds, limit = 3, active_pr
             }
             if (missingKeysSet.size > 0) {
                 try {
+                    if (!pgClient) {
+                        pgClient = await _pool.connect();
+                    }
                     const embeddingStr = `[${embeddingArray.join(',')}]`;
                     const missingKeys = [...missingKeysSet];
                     const recParams = [embeddingStr];
@@ -745,45 +808,63 @@ export async function nuggetForget({ key, active_project, project, _pool = pool 
     let pgError = null;
 
     const sqliteLookupProject = targetProject || detectCurrentProject() || 'default';
-    const localDb = sqliteLookupProject ? await getProjectDb(sqliteLookupProject) : null;
+    let initialDb = null;
+    if (sqliteLookupProject) {
+        try {
+            initialDb = await getProjectDb(sqliteLookupProject);
+        } catch {}
+    }
     const isEphemeralDefaultPool = _pool === pool && /^(test_|smoke_)/i.test(String(targetProject || sqliteLookupProject || ''));
     const shouldDeletePg = !isEphemeralDefaultPool && (mode === 'postgres' || isPgEnvConfigured() || _pool !== pool);
 
-    // Serialize deletion on the same DB sync lock as push/pull/remember, bump forget generation, and persist tombstone until acknowledged
-    await withDbSyncLock(localDb, sqliteLookupProject, async () => {
-        bumpNuggetForgetGen(localDb, targetProject, key);
-        if (localDb) {
-            const res = targetProject
-                ? localDb.prepare(`DELETE FROM ide_agent_nuggets WHERE key = ? AND project = ?`).run(key, targetProject)
-                : localDb.prepare(`DELETE FROM ide_agent_nuggets WHERE key = ? AND project IS NULL`).run(key);
-            if (res.changes > 0) {
-                deletedSqlite = true;
+    // Serialize deletion on DB sync lock (preserving order across replacement handles) and on the
+    // process-wide global lock when deleting global (project IS NULL) nuggets, bump forget generation,
+    // and persist tombstone until PG delete is acknowledged.
+    await withDbSyncLock(initialDb, sqliteLookupProject, async () => {
+        const activeDb = await ensureOpenProjectDb(initialDb, sqliteLookupProject);
+        const executeForget = async () => {
+            bumpNuggetForgetGen(activeDb, targetProject, key);
+            if (targetProject !== null && initialDb && activeDb !== initialDb) {
+                bumpNuggetForgetGen(initialDb, targetProject, key);
             }
+            if (activeDb) {
+                const res = targetProject
+                    ? activeDb.prepare(`DELETE FROM ide_agent_nuggets WHERE key = ? AND project = ?`).run(key, targetProject)
+                    : activeDb.prepare(`DELETE FROM ide_agent_nuggets WHERE key = ? AND project IS NULL`).run(key);
+                if (res.changes > 0) {
+                    deletedSqlite = true;
+                }
+                if (shouldDeletePg) {
+                    try {
+                        activeDb.prepare(`
+                            INSERT INTO ide_agent_nugget_tombstones (key, project, deleted_at)
+                            VALUES (?, ?, CURRENT_TIMESTAMP)
+                            ON CONFLICT (COALESCE(project, ''), key) DO UPDATE SET deleted_at = CURRENT_TIMESTAMP
+                        `).run(key, targetProject);
+                    } catch {}
+                }
+            }
+
             if (shouldDeletePg) {
                 try {
-                    localDb.prepare(`
-                        INSERT INTO ide_agent_nugget_tombstones (key, project, deleted_at)
-                        VALUES (?, ?, CURRENT_TIMESTAMP)
-                        ON CONFLICT (COALESCE(project, ''), key) DO UPDATE SET deleted_at = CURRENT_TIMESTAMP
-                    `).run(key, targetProject);
-                } catch {}
-            }
-        }
-
-        if (shouldDeletePg) {
-            try {
-                const res = targetProject
-                    ? await _pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project = $2 RETURNING key`, [key, targetProject])
-                    : await _pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL RETURNING key`, [key]);
-                if (res && res.rowCount > 0) {
-                    deletedPg = true;
+                    const res = targetProject
+                        ? await _pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project = $2 RETURNING key`, [key, targetProject])
+                        : await _pool.query(`DELETE FROM ide_agent_nuggets WHERE key = $1 AND project IS NULL RETURNING key`, [key]);
+                    if (res && res.rowCount > 0) {
+                        deletedPg = true;
+                    }
+                    const postDeleteDb = await ensureOpenProjectDb(activeDb, sqliteLookupProject);
+                    clearNuggetTombstone(postDeleteDb, key, targetProject);
+                } catch (err) {
+                    pgError = err?.message || String(err);
                 }
-                const activeDb = await ensureOpenProjectDb(localDb, sqliteLookupProject);
-                clearNuggetTombstone(activeDb, key, targetProject);
-            } catch (err) {
-                pgError = err?.message || String(err);
             }
+        };
+        const runWithGlobal = targetProject === null ? () => withGlobalNuggetLock(executeForget) : executeForget;
+        if (activeDb && activeDb !== initialDb) {
+            return withDbSyncLock(activeDb, sqliteLookupProject, runWithGlobal);
         }
+        return runWithGlobal();
     });
 
     if (deletedSqlite && pgError) {

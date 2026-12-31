@@ -1193,6 +1193,54 @@ test('Memory Engine: Closed Taxonomy, Duplicate Guard & Provenance Suite', async
     }
   });
 
+  await t.test('Dual-Audit R04 Lens 2 (Astra #2): backfillMissingEmbeddings excludes quarantined (pg_synced = -1) rows', async () => {
+    const { backfillMissingEmbeddings } = await import('../src/memory-engine.js');
+    const { getProjectDb } = await import('../src/sqlite-engine.js');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r04-backfill-'));
+    const prevSqlitePath = process.env.SQLITE_PATH;
+    process.env.SQLITE_PATH = path.join(tmpDir, 'backfill.db');
+    closeAllDatabases();
+    try {
+      const db = await getProjectDb('proj_r04_bf');
+      db.prepare(`
+        INSERT INTO ide_agent_memory (project, category, content, status, embedding, embedding_blob, pg_synced)
+        VALUES ('proj_r04_bf', 'lesson', 'quarantined unembedded row', 'ACTIVE', NULL, NULL, -1)
+      `).run();
+      db.prepare(`
+        INSERT INTO ide_agent_memory (project, category, content, status, embedding, embedding_blob, pg_synced)
+        VALUES ('proj_r04_bf', 'lesson', 'normal unembedded row', 'ACTIVE', NULL, NULL, 0)
+      `).run();
+
+      const embeddedContents = [];
+      const res = await backfillMissingEmbeddings({
+        project: 'proj_r04_bf',
+        limit: 10,
+        _embedFn: async (text) => {
+          embeddedContents.push(text);
+          return [0.1, 0.2, 0.3, 0.4];
+        }
+      });
+
+      assert.deepEqual(embeddedContents, ['normal unembedded row'], 'Must not embed quarantined pg_synced=-1 rows');
+      assert.equal(res.backfilledCount, 1);
+      assert.equal(res.remainingNullCount, 0);
+
+      const qRow = db.prepare(`SELECT embedding, embedding_blob, pg_synced FROM ide_agent_memory WHERE content = 'quarantined unembedded row'`).get();
+      assert.equal(qRow.embedding, null);
+      assert.equal(qRow.embedding_blob, null);
+      assert.equal(qRow.pg_synced, -1, 'Quarantined row must remain pg_synced=-1 until UUID reconciliation');
+
+      const nRow = db.prepare(`SELECT embedding, pg_synced FROM ide_agent_memory WHERE content = 'normal unembedded row'`).get();
+      assert.ok(nRow.embedding);
+      assert.equal(nRow.pg_synced, 0);
+    } finally {
+      closeAllDatabases();
+      if (prevSqlitePath === undefined) delete process.env.SQLITE_PATH;
+      else process.env.SQLITE_PATH = prevSqlitePath;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   t.after(async () => {
     closeAllDatabases();
     try {

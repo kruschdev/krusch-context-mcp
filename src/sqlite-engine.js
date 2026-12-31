@@ -1168,13 +1168,15 @@ function _openAndCheckProjectDb(dbPath) {
 }
 
 /**
- * Backfills `sync_uuid` (via crypto.randomUUID) on any local memory rows lacking one.
+ * Backfills `sync_uuid` (via crypto.randomUUID) on unmapped local memory rows lacking one.
+ * Legacy rows that already have `pg_id IS NOT NULL` are deferred so pull reconciliation
+ * can adopt the authoritative remote `sync_uuid` in-place without falsely quarantining them.
  * @param {import('node:sqlite').DatabaseSync} db
  */
 function ensureMemorySyncUuids(db) {
-    const missing = db.prepare(`SELECT id FROM ide_agent_memory WHERE sync_uuid IS NULL OR sync_uuid = ''`).all();
+    const missing = db.prepare(`SELECT id FROM ide_agent_memory WHERE (sync_uuid IS NULL OR sync_uuid = '') AND pg_id IS NULL`).all();
     if (missing.length === 0) return;
-    const upd = db.prepare(`UPDATE ide_agent_memory SET sync_uuid = ? WHERE id = ? AND (sync_uuid IS NULL OR sync_uuid = '')`);
+    const upd = db.prepare(`UPDATE ide_agent_memory SET sync_uuid = ? WHERE id = ? AND (sync_uuid IS NULL OR sync_uuid = '') AND pg_id IS NULL`);
     withTransaction(db, () => {
         for (const r of missing) {
             upd.run(crypto.randomUUID(), r.id);
@@ -1470,6 +1472,35 @@ export function searchMemoryFts(
 let _pgSchemaInfoCache = new WeakMap();
 const _dbSyncLocks = new WeakMap();
 const _pushLocks = new Map();
+export const GLOBAL_NUGGET_LOCK_KEY = '__krusch_global_nugget__';
+let _globalNuggetLockChain = Promise.resolve();
+
+/**
+ * Process-wide mutex serializing all global (project IS NULL) nugget writes, forgets,
+ * and global tombstone/nugget replay across different project SQLite handles.
+ */
+export async function withGlobalNuggetLock(fn) {
+    const prev = _globalNuggetLockChain;
+    const current = prev.catch(() => {}).then(fn);
+    const tail = current.then(() => undefined, () => undefined);
+    _globalNuggetLockChain = tail;
+    try {
+        return await current;
+    } finally {
+        if (_globalNuggetLockChain === tail) {
+            _globalNuggetLockChain = Promise.resolve();
+        }
+    }
+}
+
+function _hasPendingGlobalNuggetOps(db) {
+    if (!db) return false;
+    try {
+        if (db.prepare(`SELECT 1 FROM ide_agent_nugget_tombstones WHERE project IS NULL LIMIT 1`).get()) return true;
+        if (db.prepare(`SELECT 1 FROM ide_agent_nuggets WHERE pg_synced = 0 AND project IS NULL LIMIT 1`).get()) return true;
+    } catch {}
+    return false;
+}
 
 export async function withDbSyncLock(db, fallbackKey, fn) {
     if (db && typeof db === 'object') {
@@ -1643,8 +1674,11 @@ function isPgSchemaRetryableError(err) {
     return code === '42P10' || code === '42703' || code === '42P01' || isPgVectorDimError(err);
 }
 
-async function refreshPgEmbedDim(client, schemaInfo, useSavepoint = false) {
+async function refreshPgEmbedDim(client, schemaInfo, useSavepoint = false, tableName = 'ide_agent_memory') {
     const sp = 'sp_dim_probe';
+    const isNuggets = tableName === 'ide_agent_nuggets';
+    const targetTable = isNuggets ? 'ide_agent_nuggets' : 'ide_agent_memory';
+    const dimField = isNuggets ? 'nuggetEmbedDim' : 'embedDim';
     try {
         if (useSavepoint) {
             await client.query(`SAVEPOINT ${sp}`);
@@ -1655,7 +1689,7 @@ async function refreshPgEmbedDim(client, schemaInfo, useSavepoint = false) {
              JOIN pg_class c ON c.oid = a.attrelid
              JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = current_schema()
-               AND c.relname = 'ide_agent_memory'
+               AND c.relname = '${targetTable}'
                AND a.attname = 'embedding'
                AND a.attnum > 0
                AND NOT a.attisdropped
@@ -1667,20 +1701,20 @@ async function refreshPgEmbedDim(client, schemaInfo, useSavepoint = false) {
         const vecType = String(dimRes?.rows?.[0]?.vec_type || '');
         const dimMatch = vecType.match(/^vector\((\d+)\)$/i);
         if (dimMatch) {
-            schemaInfo.embedDim = Number(dimMatch[1]);
-            return { conclusive: true, embedDim: schemaInfo.embedDim };
+            schemaInfo[dimField] = Number(dimMatch[1]);
+            return { conclusive: true, embedDim: schemaInfo[dimField] };
         }
         if (vecType === 'vector') {
-            schemaInfo.embedDim = null;
+            schemaInfo[dimField] = null;
             return { conclusive: true, embedDim: null };
         }
-        return { conclusive: false, embedDim: schemaInfo.embedDim };
+        return { conclusive: false, embedDim: schemaInfo[dimField] };
     } catch {
         if (useSavepoint) {
             try { await client.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
             try { await client.query(`RELEASE SAVEPOINT ${sp}`); } catch {}
         }
-        return { conclusive: false, embedDim: schemaInfo.embedDim };
+        return { conclusive: false, embedDim: schemaInfo[dimField] };
     }
 }
 
@@ -1781,23 +1815,31 @@ async function getPgSchemaInfo(client, poolRef = pool) {
         }
 
         let embedDim = null;
+        let nuggetEmbedDim = null;
         try {
             const dimRes = await client.query(
-                `SELECT format_type(a.atttypid, a.atttypmod) AS vec_type
+                `SELECT c.relname AS table_name, format_type(a.atttypid, a.atttypmod) AS vec_type
                  FROM pg_attribute a
                  JOIN pg_class c ON c.oid = a.attrelid
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  WHERE n.nspname = current_schema()
-                   AND c.relname = 'ide_agent_memory'
+                   AND c.relname IN ('ide_agent_memory', 'ide_agent_nuggets')
                    AND a.attname = 'embedding'
                    AND a.attnum > 0
-                   AND NOT a.attisdropped
-                 LIMIT 1`
+                   AND NOT a.attisdropped`
             );
-            const vecType = String(dimRes?.rows?.[0]?.vec_type || '');
-            const dimMatch = vecType.match(/^vector\((\d+)\)$/i);
-            if (dimMatch) {
-                embedDim = Number(dimMatch[1]);
+            const dimRows = Array.isArray(dimRes?.rows) ? dimRes.rows : [];
+            for (const r of dimRows) {
+                const tbl = r?.table_name ? String(r.table_name) : 'ide_agent_memory';
+                const vecType = String(r?.vec_type || '');
+                const dimMatch = vecType.match(/^vector\((\d+)\)$/i);
+                const parsedDim = dimMatch ? Number(dimMatch[1]) : (vecType === 'vector' ? null : undefined);
+                if (parsedDim === undefined) continue;
+                if (tbl === 'ide_agent_memory') {
+                    embedDim = parsedDim;
+                } else if (tbl === 'ide_agent_nuggets') {
+                    nuggetEmbedDim = parsedDim;
+                }
             }
         } catch {
             // Optional vector dimension probe
@@ -1819,6 +1861,7 @@ async function getPgSchemaInfo(client, poolRef = pool) {
             hasSyncUuidUniqueIndex,
             hasNuggetsProjectKeyIndex,
             embedDim,
+            nuggetEmbedDim,
             tagsIsArray: cols.get('tags') === 'ARRAY'
         };
         let poolMap = _pgSchemaInfoCache.get(cacheOwner);
@@ -2677,7 +2720,12 @@ async function _pullProjectMemoryImpl(projectName, db, _pool = pool, options = {
  * Serialized on the same DB-scoped lock as pullProjectMemory so pushes and pulls never race.
  */
 export async function pushProjectMemory(projectName, db, _pool = pool) {
-    return withDbSyncLock(db, projectName, () => _pushProjectMemoryImpl(projectName, db, _pool));
+    return withDbSyncLock(db, projectName, async () => {
+        if (_hasPendingGlobalNuggetOps(db)) {
+            return withGlobalNuggetLock(() => _pushProjectMemoryImpl(projectName, db, _pool));
+        }
+        return _pushProjectMemoryImpl(projectName, db, _pool);
+    });
 }
 
 async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetried = false) {
@@ -2740,6 +2788,8 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
         let spSeq = 0;
         let dimRefreshedForPush = false;
         let dimRefreshConclusive = false;
+        let nuggetDimRefreshedForPush = false;
+        let nuggetDimRefreshConclusive = false;
 
         // 1a. Push unsynced new episodic memories + any dirty rows whose legacy pg_id mismatches PG id type
         // Exclude quarantined displaced clean rows (pg_synced = -1) awaiting partial-page UUID reconciliation.
@@ -3281,14 +3331,14 @@ async function _pushProjectMemoryImpl(projectName, db, _pool = pool, _schemaRetr
             if (embedStr && !embedStr.startsWith('[')) {
                 embedStr = `[${embedStr}]`;
             }
-            if (embedStr && !isVectorDimCompatible(embedStr, schema.embedDim)) {
-                if (!dimRefreshedForPush) {
-                    const probe = await refreshPgEmbedDim(client, schema, true);
-                    dimRefreshedForPush = true;
-                    dimRefreshConclusive = Boolean(probe?.conclusive);
+            if (embedStr && !isVectorDimCompatible(embedStr, schema.nuggetEmbedDim)) {
+                if (!nuggetDimRefreshedForPush) {
+                    const probe = await refreshPgEmbedDim(client, schema, true, 'ide_agent_nuggets');
+                    nuggetDimRefreshedForPush = true;
+                    nuggetDimRefreshConclusive = Boolean(probe?.conclusive);
                 }
-                if (!isVectorDimCompatible(embedStr, schema.embedDim)) {
-                    if (!dimRefreshConclusive) {
+                if (!isVectorDimCompatible(embedStr, schema.nuggetEmbedDim)) {
+                    if (!nuggetDimRefreshConclusive) {
                         skippedRows.push({
                             table: 'ide_agent_nuggets',
                             key: nug.key,
